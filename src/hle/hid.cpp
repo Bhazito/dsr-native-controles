@@ -38,7 +38,7 @@ void SetTouch(uint64_t buttons, float lx, float ly, float rx, float ry) {
     g_touch_rx = rx;
     g_touch_ry = ry;
 }
-std::atomic<bool> g_touch_swipe{true};  // touch_camera_mode defaults to swipe
+std::atomic<bool> g_touch_swipe{false};  // the touch controls use a camera stick
 void SetTouchSwipe(bool on) { g_touch_swipe = on; }
 bool TouchSwipeActive() {
     if (!g_touch_swipe.load(std::memory_order_relaxed)) return false;

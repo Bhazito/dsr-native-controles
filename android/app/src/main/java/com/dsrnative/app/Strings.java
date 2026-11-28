@@ -1498,6 +1498,34 @@ final class Strings {
                 "지난번에 이 치트들이 시작된 직후 게임이 종료되었습니다: %s.\n\n게임이 실행되도록 껐습니다. 다른 버전이나 에디션용 치트(또는 DSR Native가 지원하지 않는 방식으로 코드를 바꾸는 치트)는 자주 게임을 종료시킵니다. 치트 탭에서 다시 켤 수 있습니다.",
                 "上次这些作弊码开始运行后不久游戏就崩溃了：%s。\n\n已将它们关闭，以便游戏可以运行。为其他版本或版本类型制作的作弊码（或以 DSR Native 不支持的方式修改游戏代码的作弊码）经常导致崩溃。可在“作弊码”标签中重新打开。",
                 "上次這些作弊碼開始執行後不久遊戲就當機了：%s。\n\n已將它們關閉，讓遊戲可以執行。為其他版本或版本類型製作的作弊碼（或以 DSR Native 不支援的方式修改遊戲程式碼的作弊碼）經常導致當機。可在「作弊碼」分頁中重新開啟。");
+        // ---- Touch controls: button style, menu mode
+        put("tstyle_t", "Button style", "Style des boutons", "Tastenstil", "Stile dei pulsanti", "Estilo de botones",
+                "Estilo dos botões", "Стиль кнопок", "ボタンのスタイル", "버튼 스타일", "按键样式", "按鍵樣式");
+        put("tstyle_n", "Mobile: big attack button with actions around it, drawer (•••) for the rest. Swipe on ITEM to change slot.",
+                "Mobile : gros bouton d'attaque entouré des actions, tiroir (•••) pour le reste. Glissez sur ITEM pour changer d'emplacement.",
+                "Mobil: großer Angriffsknopf mit Aktionen darum, Schublade (•••) für den Rest. Auf ITEM wischen wechselt den Slot.",
+                "Mobile: grande pulsante d'attacco con le azioni intorno, cassetto (•••) per il resto. Scorri su ITEM per cambiare slot.",
+                "Móvil: botón de ataque grande con las acciones alrededor y un cajón (•••) para el resto. Desliza sobre ITEM para cambiar de ranura.",
+                "Móvel: botão de ataque grande com as ações ao redor e gaveta (•••) para o resto. Deslize em ITEM para trocar de slot.",
+                "Мобильный: большая кнопка атаки, вокруг действия, ящик (•••) для остального. Свайп по ITEM меняет слот.",
+                "モバイル：大きな攻撃ボタンの周りにアクション、残りは引き出し（•••）。ITEM をスワイプでスロット切替。",
+                "모바일: 큰 공격 버튼 주위에 동작, 나머지는 서랍(•••). ITEM을 스와이프하면 슬롯 변경.",
+                "手机式：大攻击键周围排列动作，其余在抽屉（•••）。在 ITEM 上滑动切换栏位。",
+                "手機式：大攻擊鍵周圍排列動作，其餘在抽屜（•••）。在 ITEM 上滑動切換欄位。");
+        put("tstyle_mobile", "Mobile", "Mobile", "Mobil", "Mobile", "Móvil", "Móvel", "Мобильный", "モバイル", "모바일",
+                "手机式", "手機式");
+        put("tstyle_classic", "Gamepad", "Manette", "Gamepad", "Gamepad", "Mando", "Controle", "Геймпад", "ゲームパッド",
+                "게임패드", "手柄式", "手把式");
+        put("skin_souls",
+                "Souls icons (drawn)", null, null, null,
+                "Iconos Souls (dibujados)");
+        put("menu_pad_hint",
+                "Swipe: move  \u00b7  tap: accept  \u00b7  2 fingers: back", null, null, null,
+                "Desliza: mover  \u00b7  toca: aceptar  \u00b7  2 dedos: atrás");
+        put("menu_ok", "A \u00b7 Accept", null, null, null, "A \u00b7 Aceptar");
+        put("menu_back", "B \u00b7 Back", null, null, null, "B \u00b7 Atrás");
+        put("menu_x", "X", "X", "X", "X", "X");
+        put("menu_y", "Y", "Y", "Y", "Y", "Y");
         // ---- First launch
         put("tip_t", "Settings menu", "Menu des paramètres", "Einstellungsmenü", "Menu impostazioni", "Menú de ajustes",
                 "Menu de configurações", "Меню настроек", "設定メニュー", "설정 메뉴", "设置菜单", "設定選單");

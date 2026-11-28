@@ -102,8 +102,7 @@ public final class SettingsMenu {
             writeSetting("geo_cache_mb", "96");
         Strings.setLanguage(v.containsKey("language") ? v.get("language") : "en-US");
         TouchControls.sRecenter = !"0".equals(v.get("touch_camera_recenter"));
-        TouchControls.sSwipe = !"stick".equals(v.get("touch_camera_mode"));  // swipe by default
-        TouchControls.sGpuDraw = "gpu".equals(v.get("touch_draw"));
+        TouchControls.sMobile = !"classic".equals(v.get("touch_style"));
         TouchControls.setLayout(v.get("touch_layout"));
         TouchControls.prepareSkinsDir(settingsPath);
         TouchControls.setSkin(activity, v.get("touch_skin"), settingsPath);
@@ -887,21 +886,21 @@ public final class SettingsMenu {
         section(Strings.t("sec_touch"));
         toggle("touch_controls", Strings.t("touch_t"), Strings.t("changes_now") + " " + Strings.t("tip_swipe"), "1",
                 "0", "1");
-        toggle("touch_gpu", Strings.t("touchgpu_t"), Strings.t("touchgpu_n") + " " + Strings.t("changes_next"), "1",
-                "0", "1");
+        choice("touch_style", Strings.t("tstyle_t"), Strings.t("tstyle_n"), new String[] {"mobile", "classic"},
+                new String[] {Strings.t("tstyle_mobile"), Strings.t("tstyle_classic")}, "mobile");
         List<String> folders = TouchControls.folderSkins(sSettingsPath);
-        String[] skinValues = new String[2 + folders.size()], skinLabels = new String[2 + folders.size()];
-        skinValues[0] = TouchControls.SKIN_DEFAULT;
-        skinLabels[0] = Strings.t("skin_ds");
-        skinValues[1] = TouchControls.SKIN_CLASSIC;
-        skinLabels[1] = Strings.t("skin_classic");
-        for (int i = 0; i < folders.size(); i++) skinValues[2 + i] = skinLabels[2 + i] = folders.get(i);
+        String[] skinValues = new String[3 + folders.size()], skinLabels = new String[3 + folders.size()];
+        skinValues[0] = TouchControls.SKIN_VECTOR;
+        skinLabels[0] = Strings.t("skin_souls");
+        skinValues[1] = TouchControls.SKIN_DEFAULT;
+        skinLabels[1] = Strings.t("skin_ds");
+        skinValues[2] = TouchControls.SKIN_CLASSIC;
+        skinLabels[2] = Strings.t("skin_classic");
+        for (int i = 0; i < folders.size(); i++) skinValues[3 + i] = skinLabels[3 + i] = folders.get(i);
         choice("touch_skin", Strings.t("skin_t"), Strings.t("skin_n"), skinValues, skinLabels,
-                TouchControls.SKIN_DEFAULT);
+                TouchControls.SKIN_VECTOR);
         choice("touch_opacity", Strings.t("opacity_t"), null, new String[] {"0.3", "0.5", "0.7", "1.0"},
                 new String[] {"30%", "50%", "70%", "100%"}, "0.7");
-        choice("touch_camera_mode", Strings.t("cammode_t"), Strings.t("cammode_n"), new String[] {"stick", "swipe"},
-                new String[] {Strings.t("cammode_stick"), Strings.t("cammode_swipe")}, "swipe");
         choice("touch_camera_speed", Strings.t("camspeed_t"), null, new String[] {"0.5", "0.75", "1.0", "1.5", "2.0"},
                 new String[] {Strings.t("speed_vslow"), Strings.t("speed_slow"), Strings.t("speed_normal"), Strings.t("speed_fast"),
                         Strings.t("speed_faster")}, "1.0");
@@ -1568,10 +1567,10 @@ public final class SettingsMenu {
         } else if (key.equals("touch_camera_recenter")) {
             TouchControls.sRecenter = !"0".equals(value);
             now = true;
-        } else if (key.equals("touch_camera_mode")) {
-            TouchControls.sSwipe = "swipe".equals(value);
+        } else if (key.equals("touch_style")) {
+            TouchControls.setStyle(value);
             now = true;
-        } else if (key.startsWith("touch_") && !key.equals("touch_camera_invert") && !key.equals("touch_gpu")) {
+        } else if (key.startsWith("touch_") && !key.equals("touch_camera_invert")) {
             boolean on = !"0".equals(mValues.get("touch_controls"));
             TouchControls.applySettings(mA, on, parse(mValues.get("touch_opacity"), 0.7f),
                     parse(mValues.get("touch_camera_speed"), 1.0f));
