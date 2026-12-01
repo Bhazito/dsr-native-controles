@@ -9502,7 +9502,7 @@ private:
             HudLeftInPlace(0, why ? why : "unreadable", vs_hash, p.count, 0.0f, 0.0f, 0.0f, 0.0f);
             return -1;
         }
-        if (HudMenuPanel(x0, x1, y0, y1)) {
+        if (HudMenuPanel(x0, x1, y0, y1, p.count)) {
             hud_menu_seen_ = true;
             return -1;
         }
@@ -9528,13 +9528,29 @@ private:
         }
         return g;
     }
-    // A menu is open: a 2D draw covering a large part of the screen (the inventory's parchment, ~1180x660; a
-    // full-screen fade) comes before its contents. Only a full-screen quad counted before, so the inventory's
-    // pieces in the corner zones were moved and its text batches split between zones (the jumbled menu). The HUD's
-    // own parts are small (bars, icons, a boss bar 1000 wide but thin).
-    static bool HudMenuPanel(float x0, float x1, float y0, float y1) {
-        return (x1 - x0) * (y1 - y0) >= 0.4f * 1280.0f * 720.0f;
+    // A menu is open: a 2D draw covering a large part of the screen but not all of it (the inventory's parchment,
+    // ~1180x660) comes before its contents. Only a full-screen quad counted before, so the inventory's pieces in the
+    // corner zones were moved and its text batches split between zones (the jumbled menu). The HUD's own parts are
+    // small (bars, icons, a boss bar 1000 wide but thin).
+    // A quad covering the whole screen is not one: at 100% the game's frame is put on screen by a full-screen 2D
+    // quad whose projection is then 1280x720 like the HUD's (below 100% it is the render size and was never looked
+    // at), and every HUD draw after it was left in place (Thor 14:16 log: 6,369 a 10 s, 210 moved). Each new kind
+    // that marks a menu is logged.
+    bool HudMenuPanel(float x0, float x1, float y0, float y1, int count) {
+        if (x0 <= 2.0f && x1 >= 1278.0f && y0 <= 2.0f && y1 >= 718.0f) return false;  // the whole screen
+        const float cx0 = std::max(x0, 0.0f), cx1 = std::min(x1, 1280.0f), cy0 = std::max(y0, 0.0f),
+                    cy1 = std::min(y1, 720.0f);
+        if (cx1 <= cx0 || cy1 <= cy0 || (cx1 - cx0) * (cy1 - cy0) < 0.4f * 1280.0f * 720.0f) return false;
+        const uint64_t vs = st_.program[0] ? st_.program[0]->hash : 0;
+        const uint64_t key = vs ^ (uint64_t(int(x0) & 0xFFFF) << 16) ^ (uint64_t(int(y0) & 0xFFFF) << 32) ^ uint64_t(count);
+        if (hud_menu_logged_.size() < 12 && hud_menu_logged_.insert(key).second)
+            LOGI(kTag, "hud layout: a menu (or full-screen) draw: %.0f..%.0f x %.0f..%.0f, %d vertices (vertex shader "
+                       "%016llx, pixel shader %016llx): what follows this frame stays where the game puts it",
+                 x0, x1, y0, y1, count, (unsigned long long)vs,
+                 (unsigned long long)(st_.program[1] ? st_.program[1]->hash : 0));
+        return true;
     }
+    std::unordered_set<uint64_t> hud_menu_logged_;
     // Counts a 2D HUD draw that stays where the game puts it (kind 0: its vertices cannot be read, 1: in no zone, 2:
     // drawn after a full-screen draw) and logs the first few different ones: what they are decides whether
     // letters are being left behind.
@@ -9589,7 +9605,7 @@ private:
                 blind = true;
             }
         }
-        if (HudMenuPanel(ax0, ax1, ay0, ay1)) {  // a menu's backing (or a full-screen quad): what follows stays put
+        if (HudMenuPanel(ax0, ax1, ay0, ay1, p.count)) {  // a menu's backing (or a full-screen quad): what follows stays put
             hud_menu_seen_ = true;
             return false;
         }
