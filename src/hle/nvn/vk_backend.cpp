@@ -833,14 +833,41 @@ public:
                              (unsigned long long)dst->addr, src ? src->width : 0, src ? src->height : 0,
                              src ? src->nvn_format : 0, (unsigned long long)c.copy->src.addr,
                              src ? (src->written ? "drawn/uploaded" : "empty") : "no image", (unsigned long long)list_counter_);
+                    // Brightness investigation: copies of small textures (the exposure reader reads a 16x16 R32F
+                    // that nothing we write back holds), the first 40.
+                    if (small_copy_logs_ < 40 && (c.copy->src.tex.width * c.copy->src.tex.height <= 4096 ||
+                                                  c.copy->dst.tex.width * c.copy->dst.tex.height <= 4096)) {
+                        small_copy_logs_++;
+                        LOGI(kTag, "small copy: %dx%d fmt %d flags 0x%x @%llx (%s) -> %dx%d fmt %d flags 0x%x @%llx (%s), "
+                             "copy flags 0x%x", c.copy->src.tex.width, c.copy->src.tex.height, c.copy->src.tex.format,
+                             c.copy->src.tex.flags, (unsigned long long)c.copy->src.addr, src ? "image" : "no image",
+                             c.copy->dst.tex.width, c.copy->dst.tex.height, c.copy->dst.tex.format, c.copy->dst.tex.flags,
+                             (unsigned long long)c.copy->dst.addr, dst ? "image" : "no image", c.flags);
+                    }
                     if (!src || !dst || src == dst) break;
                     Begin();
                     EndRendering();
                     CopyImage(*src, c.copy->src_region, *dst, c.copy->dst_region, c.flags);
                     break;
                 }
-                case CmdType::CopyBufferToTexture: CopyBufferToTexture(c); break;
-                case CmdType::CopyTextureToBuffer: CopyTextureToBuffer(c); break;
+                case CmdType::CopyBufferToTexture:
+                    if (c.copy && small_copy_logs_ < 40 && c.copy->dst.tex.width * c.copy->dst.tex.height <= 4096) {
+                        small_copy_logs_++;
+                        LOGI(kTag, "small buffer-to-texture copy: buffer @%llx -> %dx%d fmt %d flags 0x%x @%llx",
+                             (unsigned long long)c.src_addr, c.copy->dst.tex.width, c.copy->dst.tex.height,
+                             c.copy->dst.tex.format, c.copy->dst.tex.flags, (unsigned long long)c.copy->dst.addr);
+                    }
+                    CopyBufferToTexture(c);
+                    break;
+                case CmdType::CopyTextureToBuffer:
+                    if (c.copy && t2b_logs_ < 40) {
+                        t2b_logs_++;
+                        LOGI(kTag, "texture-to-buffer copy: %dx%d fmt %d @%llx -> buffer @%llx", c.copy->src.tex.width,
+                             c.copy->src.tex.height, c.copy->src.tex.format, (unsigned long long)c.copy->src.addr,
+                             (unsigned long long)c.dst_addr);
+                    }
+                    CopyTextureToBuffer(c);
+                    break;
                 case CmdType::Report: {
                     Begin();
                     Readback rb{0, c.dst_addr, 0, 0, 1, 0, 0};
@@ -5881,6 +5908,7 @@ private:
     static constexpr size_t kWritebackTexels = 64 * 64;
     std::unordered_set<Image*> small_rts_;
     std::unordered_set<uint64_t> copy_kinds_;  // copies logged (CopyImage)
+    int small_copy_logs_ = 0, t2b_logs_ = 0;  // brightness investigation
     uint64_t image_uids_ = 0, stale_writebacks_ = 0;
     void WriteBackSmallTargets() {
         if (small_rts_.empty()) return;
