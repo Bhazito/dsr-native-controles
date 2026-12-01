@@ -2124,7 +2124,13 @@ private:
         const int64_t done = now + int64_t(gpu_est_ms_ * 1e6);
         const int64_t k = (done + margin - vs + (done + margin >= vs ? vp / 2 : -vp / 2)) / vp;  // nearest refresh
         const int64_t err = done - (vs + k * vp - margin);  // > 0: later than the aim; within half a refresh
-        dsr::ReportPresentSlack(-double(err) / 1e6);
+        // Near half a refresh off, the nearest refresh flips from frame to frame: errors of +8 and -8 ms (the same
+        // moment, at the edge between two refreshes) averaged to nothing and the frame limiter's phase stayed there,
+        // dropping and repeating frames for seconds (Thor, after the intro movie: 13 frames in a row 6-8 ms "late",
+        // 7 dropped and 9 repeated in 10 s). There the error counts as late, whichever side it fell on: the phase
+        // then moves one way (earlier) until frames are back near their aim.
+        const int64_t edge = vp * 3 / 10;
+        dsr::ReportPresentSlack(-double(std::llabs(err) > edge ? std::llabs(err) : err) / 1e6);
         pace_off_us_ += uint64_t(std::llabs(err) / 1000);
         // Diagnostics: a frame finishing over 6 ms after its aim (8 ms more and it misses its refresh) logs what the
         // game's threads ran in the 40 ms before (profiler; at most 20 per 10 s).
