@@ -100,7 +100,7 @@ struct RuntimeConfig {
     int skip_hidden = 0;
     int render_width = 1280;  // the game's render size once aspect_ratio and render_scale are applied
     int render_height = 720;
-    float render_scale = 1.0f;  // settings render_scale: 0.5 - 1.0 of the game's 720-line resolution
+    float render_scale = 1.0f;  // settings render_scale: 0.4 - 1.0 of the game's 720-line resolution
     // GPU driver: settings.txt `gpu_driver` (a file in DSRNative/drivers, or "system"). The Android front end
     // copies (or unzips) it into the app's private folder: gpu_driver_dir (ends in '/') holds gpu_driver_lib.
     // Empty gpu_driver_lib: the system driver.
@@ -195,9 +195,6 @@ struct RuntimeConfig {
     int fast_core_limit = 0;
     // touch_gpu: the touch controls are drawn by the game's GPU driver onto each frame (0 = drawn by Android on the CPU).
     bool touch_gpu = true;
-    // dynamic_rendering (menu: Dynamic rendering, under the FPS cap): lighter post-processing (no bloom, a plain
-    // enlargement instead of FSR / FXAA) while the GPU stays near the frame's budget (vk_backend.cpp).
-    bool dynamic_rendering = false;
     bool record_thread = true;  // record Vulkan commands on a second thread (draw preparation stays on the render thread)
     bool pin_render_thread = false;  // keep the render thread on the fastest CPU core(s) (slower on 8 Gen 2: off)
     float exposure = 1.37f;       // scales the tone-mapping exposure (1.0 = as the game draws it)
@@ -266,10 +263,6 @@ bool LimiterPacedRecently();
 // -1 not known yet (no Vulkan device). The menu turns texture_mip_skip on with performance mode only without BC.
 void SetGpuHasBc(bool has);
 int GpuHasBc();
-// Render scale while the game runs (experimental; the menu's render scale): patches the resolution again and tells
-// the game its display mode changed. False if it could not (the game keeps its resolution).
-bool SetRenderScaleLive(float scale);
-uint32_t TakeNotificationMessage();  // the nn::oe message to hand to the game next (0 = none)
 bool FrameRateAdjustable();  // the frame rate patches are in: config.target_fps may change while the game runs
 // The rate a fixed cap paces at: target_fps (30..60), or with fps = unlocked the screen's refresh rate (60..144).
 inline int FixedFps(const RuntimeConfig& c) {

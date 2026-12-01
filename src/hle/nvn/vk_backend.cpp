@@ -1628,7 +1628,6 @@ public:
     void Present(const TexRef& tex) override {
         std::lock_guard<std::mutex> lk(m_);
         if (Lost() || !EnsureDevice()) return;
-        RenderSizeSync();
         hud_menu_seen_ = false;
         hud_prev_group_ = -1;
         hud_prev_vs_ = 0;
@@ -1715,7 +1714,6 @@ public:
         AdaptiveOutputUpdate();
         if (++presented_ == 1) LOGI(kTag, "first frame on screen");
         SplitAutoCheck();
-        DynamicRenderingStep();
         dsr::platform::CountFrameShown();
         // settings test_gpu_lost: act as if the GPU had been lost, every that many seconds (tests the recovery).
         if (const int every = dsr::GetRuntime().config.test_gpu_lost; every > 0) {
@@ -4895,94 +4893,6 @@ private:
     std::atomic<uint64_t> split_submit_ns_{0}, split_submit_calls_{0};
     std::chrono::steady_clock::time_point split_window_{};
     int split_changes_logged_ = 0;
-    // Dynamic rendering (settings dynamic_rendering, menu: under the FPS cap): when the GPU stays near the frame's
-    // budget, the work after the game's own drawing is made lighter until it has room again: no bloom (its passes
-    // skipped, as with lighter post-processing), and the frame enlarged to the screen by a plain filter instead of
-    // FSR 1 / FXAA. The game's own render size is fixed at start-up (render_scale), so it is not one of the levers.
-    // In: the GPU time of the frame's submissions averaged over ~1 s is over 92% of the frame period for 2 s.
-    // Out: under 70% for 5 s (with the lighter work: the heavier one then still fits).
-    int dyn_level_ = 0, dyn_over_ = 0, dyn_under_ = 0;
-    double dyn_gpu_acc_ = 0, dyn_gpu_avg_ = 0;
-    // Dynamic rendering: under sustained GPU load the game's render resolution goes down while playing, in steps
-    // of 0.85x from the render scale chosen (SetRenderScaleLive: the game is told its display mode changed and makes
-    // its buffers again at the new size; handheld, 50-100% of 720p), and back up when there is room. At the lowest
-    // step, or where the resolution cannot change (docked, or the game build is not known), bloom is left out and
-    // the picture is enlarged with a plain filter instead of FSR / FXAA (dyn_level_).
-    int dyn_step_ = 0;            // render scale steps below the chosen one
-    int dyn_up_need_ms_ = 5000;   // time with room before going back up (doubles when it bounces)
-    int64_t dyn_changed_at_ = 0;  // steady ns of the last change (a change costs the game making its buffers again)
-    int64_t dyn_up_at_ = 0;       // ... of the last step back up
-    float dyn_base_ = 0;          // the chosen scale the steps were taken from
-    static constexpr double kDynStep = 0.85;
-    float DynScale(int step) const { return std::max(0.5f, float(dyn_base_ * std::pow(kDynStep, step))); }
-    int DynMaxStep() const {
-        int n = 0;
-        while (n < 6 && dyn_base_ * std::pow(kDynStep, n + 1) >= 0.5 - 1e-3) n++;
-        return n;
-    }
-    bool DynSetStep(int step, const char* why) {
-        const float scale = DynScale(step);
-        if (!dsr::SetRenderScaleLive(scale)) return false;
-        LOGI(kTag, "dynamic rendering: render scale %.0f%% (%s; GPU %.1f ms a frame of %.1f)", scale * 100.0f, why,
-             dyn_gpu_avg_, 1000.0 / std::max(1, dsr::FrameRateNow()));
-        dyn_step_ = step;
-        dyn_changed_at_ = SteadyNs();
-        return true;
-    }
-    void DynamicRenderingStep() {
-        const double frame = dyn_gpu_acc_;
-        dyn_gpu_acc_ = 0;
-        const dsr::RuntimeConfig& cfg = dsr::GetRuntime().config;
-        if (!cfg.dynamic_rendering) {
-            if (dyn_level_ || dyn_step_) {
-                if (dyn_step_) {
-                    dsr::SetRenderScaleLive(dyn_base_);  // back to the scale chosen
-                    dyn_step_ = 0;
-                }
-                dyn_level_ = 0;
-                LOGI(kTag, "dynamic rendering: off (settings)");
-            }
-            return;
-        }
-        if (dyn_base_ != cfg.render_scale) {  // the scale was chosen again in the menu: the steps start from it
-            dyn_base_ = cfg.render_scale;
-            dyn_step_ = 0;
-        }
-        if (frame <= 0.0 || dsr::platform::IsPaused()) return;
-        dyn_gpu_avg_ += (dyn_gpu_avg_ ? 0.05 : 1.0) * (frame - dyn_gpu_avg_);
-        const double period = 1000.0 / std::max(1, dsr::FrameRateNow());
-        const int64_t now = SteadyNs();
-        const bool settled = now - dyn_changed_at_ > 3'000'000'000;  // the game's buffers made again, GPU time known
-        dyn_over_ = dyn_gpu_avg_ > 0.92 * period ? dyn_over_ + 1 : 0;
-        // Room: bloom and enlargement back under 70% of the frame; a render scale step up costs ~1/0.85^2 = 1.38x
-        // the pixels, so only if that would still be under 85%.
-        const bool room = dyn_level_ ? dyn_gpu_avg_ < 0.70 * period
-                                     : dyn_gpu_avg_ / (kDynStep * kDynStep) < 0.85 * period;
-        dyn_under_ = room && (dyn_level_ || dyn_step_ > 0) ? dyn_under_ + 1 : 0;
-        if (dyn_over_ >= int(2000.0 / period) && settled) {
-            dyn_over_ = dyn_under_ = 0;
-            // Back under load soon after going up (within 30 s): wait twice as long next time.
-            dyn_up_need_ms_ = dyn_up_at_ && now - dyn_up_at_ < 30'000'000'000 ? std::min(dyn_up_need_ms_ * 2, 40000) : 5000;
-            if (dyn_level_ == 0 && dyn_step_ < DynMaxStep() && DynSetStep(dyn_step_ + 1, "GPU under load")) return;
-            if (dyn_level_ == 0) {
-                dyn_level_ = 1;
-                dyn_changed_at_ = now;
-                LOGI(kTag, "dynamic rendering: lighter (GPU %.1f ms a frame of %.1f)%s: no bloom, plain enlargement",
-                     dyn_gpu_avg_, period, dyn_step_ ? ", lowest render scale" : "");
-            }
-        } else if (dyn_under_ >= int(dyn_up_need_ms_ / period) && settled) {
-            dyn_over_ = dyn_under_ = 0;
-            dyn_up_at_ = now;
-            if (dyn_level_) {
-                dyn_level_ = 0;
-                dyn_changed_at_ = now;
-                LOGI(kTag, "dynamic rendering: bloom and enlargement back (GPU %.1f ms a frame of %.1f)", dyn_gpu_avg_,
-                     period);
-            } else if (dyn_step_ > 0) {
-                DynSetStep(dyn_step_ - 1, "room again");
-            }
-        }
-    }
     void SplitAutoCheck() {
         if (dsr::GetRuntime().config.split_submit != 2) return;
         const auto now = std::chrono::steady_clock::now();
@@ -5033,7 +4943,6 @@ private:
             gpu_est_ms_ += (whole > gpu_est_ms_ ? 0.5 : 0.05) * (whole - gpu_est_ms_);
             gpu_partial_ms_ = 0;
             dsr::ReportGpuFrameTime(whole);  // fps = auto weighs it against the frame period
-            dyn_gpu_acc_ += whole;
         }
     }
 
@@ -6542,7 +6451,7 @@ private:
         // upsampling, about ten one-draw passes, ~1.5 ms of GPU time a frame on a Mali-G68) is not drawn; its targets
         // are cleared to black instead (at a pass boundary), so the final combine adds nothing. The game's own
         // switch for it (debug menu "Bloom") is never read.
-        if ((no_bloom_ || dyn_level_ > 0) && st_.program[1] && IsBloomShader(st_.program[1]->hash)) {
+        if (no_bloom_ && st_.program[1] && IsBloomShader(st_.program[1]->hash)) {
             Begin();
             for (int i = 0; i < st_.num_rt && size_t(i) < st_.rts.size(); i++)
                 if (Image* img = GetImage(st_.rts[size_t(i)], false); img && !IsDepthFormat(img->nvn_format))
@@ -10653,7 +10562,7 @@ private:
     // post: the 3D picture is being enlarged (the HUD is about to be drawn on it, or none was): FXAA and FSR 1 apply.
     void SharpEnlarge(Image& src, Image& dst, bool post = true) {
         EndRendering();  // a blit or a pass cannot be recorded inside the open render pass
-        if (post && dyn_level_ == 0 && PostEnlarge(src, dst)) return;  // dynamic rendering: a plain enlargement
+        if (post && PostEnlarge(src, dst)) return;
         Image* sh = &dst;
         Transition(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         Transition(*sh, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -10775,37 +10684,7 @@ private:
         }
         return n;
     }
-    // The render scale was changed while playing (hooks.cpp SetRenderScaleLive; experimental): what was worked out
-    // from the render size at start follows it: the 16:9 box of the HUD and the sharp image's source size.
-    int cfg_rw_ = 0, cfg_rh_ = 0, last_game_w_ = 0, last_game_h_ = 0;
-    void RenderSizeSync() {
-        const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
-        if (!cfg_rw_) {  // first frame: what the game started with
-            cfg_rw_ = c.render_width;
-            cfg_rh_ = c.render_height;
-            return;
-        }
-        if (c.render_width == cfg_rw_ && c.render_height == cfg_rh_) return;
-        cfg_rw_ = c.render_width;
-        cfg_rh_ = c.render_height;
-        const int rw = cfg_rw_, rh = cfg_rh_;
-        LOGI(kTag, "render size changed live: %dx%d (the game's frames follow when it makes its buffers again)", rw, rh);
-        hud_box_w_ = hud_box_h_ = 0;
-        if (rw > 0 && rh > 0 && (rw != 1280 || rh != 720) && c.hud_box) {
-            hud_box_w_ = std::min(rw, rh * 16 / 9);
-            hud_box_h_ = std::min(rh, hud_box_w_ * 9 / 16);
-        }
-        if (sharp_full_h_ > 0 && rw > 0 && rh > 0) {  // the sharp image of the start (its output size stays)
-            sharp_rw_ = rw;
-            sharp_rh_ = rh;
-            sharp_full_w_ = std::min(4096, int(std::lround(double(sharp_full_h_) * rw / rh)) & ~1);
-            sharp_h_ = sharp_full_h_;
-            sharp_w_ = sharp_full_w_;
-            adaptive_level_ = 0;
-            adaptive_low_ = false;
-            SharpDropAll();
-        }
-    }
+    int last_game_w_ = 0, last_game_h_ = 0;  // the game's frame size last presented (logged when it changes)
     // The sharp images of another size go (they are made again, at the size now wanted, when next used).
     void SharpDropAll() {
         for (auto it = sharp_imgs_.begin(); it != sharp_imgs_.end();) {

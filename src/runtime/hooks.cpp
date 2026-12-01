@@ -948,8 +948,6 @@ void EnginePanic(const char* file, int line, const char* fmt, ...) {
 // 16:9 aspect, logs them (with the owner's vtable, to find the code that sets it) and writes the wanted aspect
 // into them, again every second (rescanning every 2 s until cameras are found, then every 10 s).
 float g_aspect = 0;
-int g_live_w = 0, g_live_h = 0;  // the resolution the patched instructions hold (SetRenderScaleLive)
-float g_live_ar = 0;
 void CameraAspectThread() {
     pthread_setname_np(pthread_self(), "dsr-aspect");
     const loader::Module& m = GetRuntime().main;
@@ -1201,7 +1199,7 @@ void InstallGameHooks() {
     // game's half- and quarter-size buffers (640x360, 320x180) keep their 720-line sizes whatever the render
     // resolution, and a 4:3 test at 1280x960 died silently on loading a save. Only the width changes: wider
     // than 16:9 shows more at the sides, narrower (4:3: 960x720) less.
-    // Render scale (settings render_scale, 0.5 - 1.0): the same resolution settings at a lower size, height and
+    // Render scale (settings render_scale, 0.4 - 1.0): the same resolution settings at a lower size, height and
     // width together (the height also has a getter with its own default, main+0x6a193c: main+0x6a1968 mov w2, #720).
     // The game draws less and the frame is enlarged to the screen at the end. Heights stay at or below 720 (the
     // fixed half- and quarter-size buffers are then larger than needed). One half-size target is sized from the
@@ -1222,12 +1220,9 @@ void InstallGameHooks() {
             ar = 16.0f / 9.0f;
             ar_ok = false;
         }
-        const float scale = std::clamp(rt.config.render_scale, 0.5f, 1.0f);
-        const int height = std::clamp(int(std::lround(720.0f * scale / 8.0f)) * 8, 360, 720);
+        const float scale = std::clamp(rt.config.render_scale, 0.4f, 1.0f);
+        const int height = std::clamp(int(std::lround(720.0f * scale / 8.0f)) * 8, 288, 720);
         const int width = std::clamp(int(std::lround(float(height) * ar / 8.0f)) * 8, 320, 1920);
-        g_live_w = 1280;  // what the patches say now (SetRenderScaleLive changes them again while playing)
-        g_live_h = 720;
-        g_live_ar = ar;
         if (width != 1280 || height != 720) {
             std::string err;
             auto mov = [](int rd, int v) { return 0x52800000u | (uint32_t(v) << 5) | uint32_t(rd); };
@@ -1244,8 +1239,6 @@ void InstallGameHooks() {
                 LOGI("hooks", "aspect ratio %s (%.3f), render scale %.2f: the game renders at %dx%d (was 1280x720)",
                      ar_ok ? rt.config.aspect_ratio.c_str() : "16:9", ar, scale, width, height);
                 g_aspect = float(width) / float(height);
-                g_live_w = width;
-                g_live_h = height;
                 rt.config.render_width = width;
                 rt.config.render_height = height;
                 ApplyScreenSizeDefaults(rt, b, width, height);
@@ -1285,71 +1278,4 @@ void InstallGameHooks() {
 }
 
 
-// ---- render scale while the game runs (settings render_scale from the menu; experimental) -----------------------
-// The game reads its render resolution from the instructions patched at start (see above) and sizes its buffers
-// from it when its renderer starts. Here the same instructions are patched again and the game is told, as it is
-// when the console is docked or undocked (nn::oe message OperationModeChanged), to read its display mode again.
-// Whether it then makes its buffers anew is what the log shows (vk_backend.cpp: "render size changed live", "game
-// frame size"). Handheld only; the height stays at or below 720.
-namespace {
-std::atomic<uint32_t> g_notify_msg{0};  // the nn::oe message waiting for TryPopNotificationMessage (0 = none)
-}
-uint32_t TakeNotificationMessage() { return g_notify_msg.exchange(0); }
-
-// Off: the game does not make its buffers again. Its render size is read once at start (main+0x69c638 /
-// 0x69c684 in 1.0.3: a setting, 1280 x 720, kept in two globals the render targets are made from), and
-// OperationModeChanged only switches between two sets of screen buffers made at start, 1280x720 and 1920x1080
-// (main+0x711ff0; the message's handler, main+0x706b78, calls GetOperationMode and picks a set). The patched
-// instructions were never read again (Thor 13:12 log: 0.80 and 0.50 "applied", the picture stayed 720p) while the
-// renderer's own idea of the size followed them. Kept for a renderer-side scaler.
-constexpr bool kRenderScaleLiveWorks = false;
-
-bool SetRenderScaleLive(float scale) {
-    if (!kRenderScaleLiveWorks) return false;
-    Runtime& rt = GetRuntime();
-    if (!g_build || rt.config.docked || g_live_ar <= 0.0f || g_live_w <= 0 || g_live_h <= 0) return false;
-    const GameBuild& b = *g_build;
-    scale = std::clamp(scale, 0.5f, 1.0f);
-    const int height = std::clamp(int(std::lround(720.0f * scale / 8.0f)) * 8, 360, 720);
-    const int width = std::clamp(int(std::lround(float(height) * g_live_ar / 8.0f)) * 8, 320, 1920);
-    if (width == g_live_w && height == g_live_h) return true;
-    auto mov = [](int rd, int v) { return 0x52800000u | (uint32_t(v) << 5) | uint32_t(rd); };
-    std::string err;
-    bool ok = true;
-    if (width != g_live_w)
-        ok = ok && rt.main.PatchInstruction(b.width_cfg, mov(2, g_live_w), mov(2, width), &err) &&
-             rt.main.PatchInstruction(b.width_get, mov(2, g_live_w), mov(2, width), &err) &&
-             rt.main.PatchInstruction(b.display_width, mov(1, g_live_w), mov(1, width), &err);
-    if (height != g_live_h)
-        ok = ok && rt.main.PatchInstruction(b.height_cfg, mov(2, g_live_h), mov(2, height), &err) &&
-             rt.main.PatchInstruction(b.height_get, mov(2, g_live_h), mov(2, height), &err) &&
-             rt.main.PatchInstruction(b.display_height, mov(2, g_live_h), mov(2, height), &err);
-    if (!ok) {
-        LOGW("hooks", "render scale %.2f while playing: patch failed (%s); the game is left as it is", scale, err.c_str());
-        return false;
-    }
-    // The engine's screen size block (see ApplyScreenSizeDefaults), if it still holds the old size.
-    struct ScreenSize {
-        int32_t w, h;
-        float fw, fh;
-        int32_t hw, hh;
-        float fhw, fhh;
-    };
-    auto* ss = reinterpret_cast<ScreenSize*>(rt.main.base() + b.shadow_size + 0x200);
-    if (rt.main.Contains(reinterpret_cast<uintptr_t>(ss)) &&
-        rt.main.Contains(reinterpret_cast<uintptr_t>(ss) + sizeof(ScreenSize) - 1) && ss->w == g_live_w &&
-        ss->h == g_live_h) {
-        const int hw = width / 2, hh = height / 2;
-        *ss = {width, height, float(width), float(height), hw, hh, float(hw), float(hh)};
-    }
-    LOGI("hooks", "render scale %.2f while playing: %dx%d -> %dx%d; telling the game its display mode changed", scale,
-         g_live_w, g_live_h, width, height);
-    g_live_w = width;
-    g_live_h = height;
-    g_aspect = float(width) / float(height);
-    rt.config.render_width = width;  // the renderer follows (vk_backend.cpp, RenderSizeSync)
-    rt.config.render_height = height;
-    g_notify_msg.store(30);  // nn::oe::MessageOperationModeChanged
-    return true;
-}
 }  // namespace dsr

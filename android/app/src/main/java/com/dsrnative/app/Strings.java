@@ -243,8 +243,6 @@ final class Strings {
                 "가벼운 효과, 낮은 해상도의 그림자, 75% 렌더링 배율을 사용합니다 (위 슬라이더는 계속 조절할 수 있습니다).",
                 "更轻的特效、更低分辨率的阴影和 75% 的渲染比例（上方滑块仍可调节）。",
                 "更輕的特效、更低解析度的陰影和 75% 的繪製比例（上方滑桿仍可調整）。");
-        put("dynrender_t", "Dynamic rendering");
-        put("dynrender_n", "Lowers render resolution when GPU is under heavy load to maintain target frame-rate.");
         put("fps_simple", "Simple");
         put("fps_detailed", "Detailed");
         put("fpsgraph_n", "Detailed adds a graph of the last seconds' frame times: the game's frames (white) and, where the driver reports it, when they reached the screen (gold). The lines mark one and two refreshes; a spike is a stutter.");

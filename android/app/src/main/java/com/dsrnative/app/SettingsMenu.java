@@ -515,8 +515,6 @@ public final class SettingsMenu {
                         + Strings.t("changes_now"),
                 new String[] {"30", "45", "60", "auto", "unlocked"},
                 new String[] {"30 fps", "45 fps", "60 fps", Strings.t("fps_auto"), Strings.t("fps_unl")}, "60");
-        toggle("dynamic_rendering", Strings.t("dynrender_t"), Strings.t("dynrender_n") + " " + Strings.t("changes_now"),
-                "1", "0", "0");
         choice("present_mode", Strings.t("present_t"), Strings.t("changes_next"),
                 new String[] {"fifo", "mailbox"},
                 new String[] {Strings.t("present_vsync") + " " + Strings.t("default_mark"), Strings.t("present_mailbox")},
@@ -808,8 +806,8 @@ public final class SettingsMenu {
 
     // ---- render scale -------------------------------------------------------------------------------------------
 
-    private static final float SCALE_MIN = 0.5f, SCALE_STEP = 0.05f;
-    private static final int SCALE_STEPS = 10;  // 0.5 .. 1.0
+    private static final float SCALE_MIN = 0.4f, SCALE_STEP = 0.05f;
+    private static final int SCALE_STEPS = 12;  // 0.4 .. 1.0
 
     /** The screen's long side / short side (what "Fill screen" uses). */
     private float screenAspect() {
@@ -834,8 +832,8 @@ public final class SettingsMenu {
             } catch (NumberFormatException ignored) {
             }
         }
-        float s = Math.max(0.5f, Math.min(1.0f, scale));
-        int h = Math.max(360, Math.min(720, Math.round(720f * s / 8f) * 8));
+        float s = Math.max(SCALE_MIN, Math.min(1.0f, scale));
+        int h = Math.max(288, Math.min(720, Math.round(720f * s / 8f) * 8));
         int w = Math.max(320, Math.min(1920, Math.round(h * aspect / 8f) * 8));
         if (Math.abs(aspect - 16f / 9f) < 0.01f && h == 720) w = 1280;
         return new int[] {w, h};
@@ -964,13 +962,7 @@ public final class SettingsMenu {
                     return;
                 }
                 mValues.put("render_scale", v);
-                boolean now = false;  // experimental: the game is told its display mode changed (hooks.cpp)
-                try {
-                    now = nativeApply("render_scale", v);
-                } catch (UnsatisfiedLinkError e) {
-                    android.util.Log.w("DSRNative", "settings menu: native code not ready", e);
-                }
-                toast(Strings.t(now ? "changes_now" : "changes_next"));
+                toast(Strings.t("changes_next"));
             }
         });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,

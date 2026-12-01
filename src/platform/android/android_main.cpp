@@ -576,7 +576,6 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "fast_cores")) cfg->fast_cores = v != 0;
             else if (!strcmp(key, "cpu_scaling")) cfg->cpu_scaling = std::clamp(v, 0, 2);
             else if (!strcmp(key, "fast_core_limit")) cfg->fast_core_limit = std::clamp(v, 0, 16);
-            else if (!strcmp(key, "dynamic_rendering")) cfg->dynamic_rendering = v != 0;
             else if (!strcmp(key, "touch_gpu")) g_touch_gpu_setting = cfg->touch_gpu = v != 0;
             else if (!strcmp(key, "gpu_compression")) cfg->gpu_compression = v != 0;
             else if (!strcmp(key, "audio_smooth")) cfg->audio_smooth = v != 0;
@@ -598,7 +597,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "game_hooks")) cfg->game_hooks = v != 0;
             else if (!strcmp(key, "skip_intro")) cfg->skip_intro = v != 0;
             else if (!strcmp(key, "render_pass_objects")) cfg->render_pass_objects = v != 0;
-            else if (!strcmp(key, "render_scale")) cfg->render_scale = std::clamp(float(atof(value)), 0.5f, 1.0f);
+            else if (!strcmp(key, "render_scale")) cfg->render_scale = std::clamp(float(atof(value)), 0.4f, 1.0f);
             else if (!strcmp(key, "language")) {
                 // The game's languages (nn::settings codes it recognises); the settings menu lists the same.
                 static const char* const kLanguages[] = {"en-US", "fr", "de", "it", "es", "pt", "ru", "ja", "ko",
@@ -764,8 +763,8 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
          int(cfg->sharp_hud), int(cfg->fsr), int(cfg->fsr_half), cfg->fxaa, cfg->shadow_quality, cfg->anisotropy, cfg->skip_hidden,
          int(cfg->skip_prepass), int(cfg->bc_astc), cfg->astc_block, cfg->mali_bc, int(cfg->bc3_etc2), cfg->tex_cache_mb, cfg->geo_cache_mb, int(cfg->geo_watch),
          int(cfg->performance_mode), int(cfg->late_depth));
-    LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d, dynamic_rendering %d",
-         cfg->cpu_scaling, cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu), int(cfg->dynamic_rendering));
+    LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d", cfg->cpu_scaling,
+         cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu));
     LOGI(kTag, "settings: adaptive_output %d (min %.2f, max %.2f)", int(cfg->adaptive_output), cfg->adaptive_min,
          cfg->adaptive_max);
     if (!g_custom_game_dir.empty()) LOGI(kTag, "settings: game_dir %s", g_custom_game_dir.c_str());
@@ -1225,9 +1224,6 @@ jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
             c.target_fps = c.dynamic_fps || c.unlocked_fps ? 60 : std::clamp(atoi(value.c_str()), 30, 60);
             now = true;
         }
-    } else if (key == "dynamic_rendering") {
-        c.dynamic_rendering = atoi(value.c_str()) != 0;
-        now = true;
     } else if (key == "face_buttons") {
         g_face_by_position = value == "position";
         now = true;
@@ -1248,10 +1244,6 @@ jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
         now = true;
     } else if (key.compare(0, 8, "hud_pos_") == 0) {  // the HUD layout editor: moved and resized zones, at once
         now = dsr::hud::SetFromSetting(key.c_str(), value.c_str());
-    } else if (key == "render_scale") {  // experimental: the game is told its display mode changed (hooks.cpp)
-        const float v = std::clamp(float(atof(value.c_str())), 0.5f, 1.0f);
-        now = dsr::SetRenderScaleLive(v);
-        if (now) c.render_scale = v;  // dynamic rendering steps down from the scale chosen (vk_backend.cpp)
     } else if (key == "exposure") {
         const float e = float(atof(value.c_str()));
         if (e >= 0.25f && e <= 4.0f) {
