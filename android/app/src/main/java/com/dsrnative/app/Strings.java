@@ -244,14 +244,14 @@ final class Strings {
                 "更轻的特效、更低分辨率的阴影和 75% 的渲染比例（上方滑块仍可调节）。",
                 "更輕的特效、更低解析度的陰影和 75% 的繪製比例（上方滑桿仍可調整）。");
         put("dynrender_t", "Dynamic rendering");
-        put("dynrender_n", "When the GPU can barely hold the frame rate, bloom is left out and the picture is enlarged with a plain filter instead of FSR / FXAA, until there is room again.");
+        put("dynrender_n", "Lowers render resolution when GPU is under heavy load to maintain target frame-rate.");
         put("fps_simple", "Simple");
         put("fps_detailed", "Detailed");
         put("fpsgraph_n", "Detailed adds a graph of the last seconds' frame times: the game's frames (white) and, where the driver reports it, when they reached the screen (gold). The lines mark one and two refreshes; a spike is a stutter.");
         put("pacing_t", "Frame pacing");
         put("pacing_n", "Synced: frames are timed to the screen's refreshes (the pacing work since v0.5.0). Classic: the simple 60 FPS limiter of v0.5.0. Compare them with the detailed FPS counter.");
         put("pacing_synced", "Synced to the display");
-        put("pacing_classic", "Classic (v0.5.0)");
+        put("pacing_classic", "Classic");
         put("touchgpu_t", "Draw with the game's GPU driver");
         put("touchgpu_n", "The touch controls are drawn onto each frame by the game's renderer instead of by Android on the CPU (lighter on the CPU). Turn off if they look wrong or go missing.");
         put("split_t", "Split frames for the GPU");
