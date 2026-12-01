@@ -212,7 +212,7 @@ final class Strings {
                 "Límite de fotogramas", "Limite de quadros", "Ограничение частоты кадров", "フレームレート上限",
                 "프레임 속도 제한", "帧率上限", "影格率上限");
         put("fps_auto", "Auto", "Auto", "Auto", "Auto", "Auto", "Auto", "Авто", "自動", "자동", "自动", "自動");
-        put("fps_auto_n", "Auto picks 60, 30 or 20 fps by what your device can hold, and keeps the game at normal speed.",
+        put("fps_auto_n", "Auto picks 60, 30 or 20 fps by what your device can hold, and keeps the game at normal speed. When Android reports the phone is getting hot it stays at 30 (20 when very hot) until it cools down.",
                 "Auto choisit 60, 30 ou 20 IPS selon ce que l'appareil peut tenir, et garde le jeu à vitesse normale.",
                 "Auto wählt 60, 30 oder 20 FPS, je nachdem, was das Gerät schafft, und hält das Spiel auf normaler Geschwindigkeit.",
                 "Auto sceglie 60, 30 o 20 FPS in base a ciò che il dispositivo regge e mantiene il gioco a velocità normale.",
@@ -243,6 +243,8 @@ final class Strings {
                 "가벼운 효과, 낮은 해상도의 그림자, 75% 렌더링 배율을 사용합니다 (위 슬라이더는 계속 조절할 수 있습니다).",
                 "更轻的特效、更低分辨率的阴影和 75% 的渲染比例（上方滑块仍可调节）。",
                 "更輕的特效、更低解析度的陰影和 75% 的繪製比例（上方滑桿仍可調整）。");
+        put("dynrender_t", "Dynamic rendering");
+        put("dynrender_n", "When the GPU can barely hold the frame rate, bloom is left out and the picture is enlarged with a plain filter instead of FSR / FXAA, until there is room again.");
         put("fps_simple", "Simple");
         put("fps_detailed", "Detailed");
         put("fpsgraph_n", "Detailed adds a graph of the last seconds' frame times: the game's frames (white) and, where the driver reports it, when they reached the screen (gold). The lines mark one and two refreshes; a spike is a stutter.");

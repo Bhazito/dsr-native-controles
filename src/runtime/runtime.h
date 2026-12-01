@@ -186,6 +186,9 @@ struct RuntimeConfig {
     int fast_core_limit = 0;
     // touch_gpu: the touch controls are drawn by the game's GPU driver onto each frame (0 = drawn by Android on the CPU).
     bool touch_gpu = true;
+    // dynamic_rendering (menu: Dynamic rendering, under the FPS cap): lighter post-processing (no bloom, a plain
+    // enlargement instead of FSR / FXAA) while the GPU stays near the frame's budget (vk_backend.cpp).
+    bool dynamic_rendering = false;
     bool record_thread = true;  // record Vulkan commands on a second thread (draw preparation stays on the render thread)
     bool pin_render_thread = false;  // keep the render thread on the fastest CPU core(s) (slower on 8 Gen 2: off)
     float exposure = 1.37f;       // scales the tone-mapping exposure (1.0 = as the game draws it)
@@ -229,6 +232,13 @@ void ReportGpuFrameTime(double ms);
 // refresh before the nearest refresh) the frame will finish, in ms, within half a refresh (negative: later). The
 // frame limiter moves the phase of its refresh-grid deadlines by it.
 void ReportPresentSlack(double ms);
+// Display-timed pacing: moves the limiter's phase by `ms` at once (negative: frames start earlier) and resets the
+// smoothed slack to its aim, for a frame that nearly missed (or came far too early for) the compositor.
+void NudgePacingPhase(double ms);
+// fps = auto: Android's thermal status (0 none .. 6 shutdown; -1 unknown), polled by the platform layer. From
+// moderate (2) the automatic rate stays at 30 fps or lower, from critical (4) at 20, until it has been below
+// moderate for 30 s.
+void SetThermalStatus(int status);
 // The display's last refresh (steady_clock / CLOCK_MONOTONIC ns) and refresh period, from the Vulkan backend's
 // AChoreographer thread (present_mode mailbox): the frame limiter then starts frames on the refresh grid.
 void ReportDisplayRefresh(int64_t last_ns, int64_t period_ns);

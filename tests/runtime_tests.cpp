@@ -834,6 +834,31 @@ struct BitWriter {
     }
 };
 static int Interp(int a, int c, int w) { return (a * (64 - w) + c * w + 32) >> 6; }
+// The row-copy BcDecode against the earlier texel-by-texel one: random blocks of every kind, sizes with and without
+// edge blocks.
+static void TestBcDecodeRows() {
+    using dsr::hle::nvn::BcKind;
+    uint32_t seed = 12345;
+    auto rnd = [&] {
+        seed = seed * 1664525u + 1013904223u;
+        return uint8_t(seed >> 24);
+    };
+    const BcKind kinds[] = {BcKind::BC1, BcKind::BC2, BcKind::BC3, BcKind::BC4U, BcKind::BC4S, BcKind::BC5U,
+                            BcKind::BC5S, BcKind::BC6H_U, BcKind::BC6H_S, BcKind::BC7};
+    const int sizes[][2] = {{4, 4}, {16, 8}, {13, 7}, {1, 1}, {5, 9}, {64, 3}};
+    for (BcKind k : kinds)
+        for (auto& sz : sizes) {
+            const int w = sz[0], h = sz[1], bx = (w + 3) / 4, by = (h + 3) / 4;
+            const int bb = (k == BcKind::BC1 || k == BcKind::BC4U || k == BcKind::BC4S) ? 8 : 16;
+            std::vector<uint8_t> blocks(size_t(bx) * by * bb);
+            for (auto& v : blocks) v = rnd();
+            const size_t n = size_t(w) * h * dsr::hle::nvn::BcDecodedBytes(k);
+            std::vector<uint8_t> a(n + 64, 0xAB), b(n + 64, 0xAB);
+            dsr::hle::nvn::BcDecode(k, blocks.data(), bx, by, a.data(), w, h);
+            dsr::hle::nvn::BcDecodeReference(k, blocks.data(), bx, by, b.data(), w, h);
+            CHECK(a == b);  // the same texels, and nothing written past the image
+        }
+}
 static void TestBc7Bc6h() {
     using dsr::hle::nvn::BcDecode;
     using dsr::hle::nvn::BcKind;
@@ -1178,6 +1203,7 @@ int main() {
         {"astc_encode", TestAstcEncode},
         {"astc_block_sizes", TestAstcBlockSizes},
         {"bc7_bc6h", TestBc7Bc6h},
+        {"bc_decode_rows", TestBcDecodeRows},
         {"tex_disk_cache", TestTexDiskCache},
         {"cheats", TestCheats},
 #if defined(__aarch64__)

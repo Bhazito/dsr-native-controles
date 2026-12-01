@@ -509,6 +509,8 @@ public final class SettingsMenu {
                         + Strings.t("changes_now"),
                 new String[] {"30", "45", "60", "auto", "unlocked"},
                 new String[] {"30 fps", "45 fps", "60 fps", Strings.t("fps_auto"), Strings.t("fps_unl")}, "60");
+        toggle("dynamic_rendering", Strings.t("dynrender_t"), Strings.t("dynrender_n") + " " + Strings.t("changes_now"),
+                "1", "0", "0");
         choice("present_mode", Strings.t("present_t"), Strings.t("changes_next"),
                 new String[] {"fifo", "mailbox"},
                 new String[] {Strings.t("present_vsync") + " " + Strings.t("default_mark"), Strings.t("present_mailbox")},

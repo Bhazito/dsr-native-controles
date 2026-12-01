@@ -601,7 +601,9 @@ constexpr double kPacingSlackMs = 1.5;
 std::atomic<int64_t> g_present_slack_at{0};   // steady_clock ns of the last report
 std::atomic<int64_t> g_refresh_last{0}, g_refresh_period{0};  // ReportDisplayRefresh
 std::atomic<int64_t> g_limiter_paced_at{0};
-std::atomic<int64_t> g_frame_start_ns{0};  // LastFrameStartNs  // steady_clock ns of the last frame the limiter paced (LimiterPacedRecently)
+std::atomic<int64_t> g_frame_start_ns{0};  // LastFrameStartNs
+std::atomic<int> g_phase_nudge_us{0};      // NudgePacingPhase, applied by the next paced frame
+std::atomic<int> g_thermal_cap{0};         // SetThermalStatus: the highest rate fps = auto may use (0 = none)  // steady_clock ns of the last frame the limiter paced (LimiterPacedRecently)
 std::atomic<uint64_t> g_lim_grid{0}, g_lim_other{0}, g_lim_slept{0}, g_lim_sleep_ns{0}, g_lim_missed{0},
     g_lim_resync{0};
 std::atomic<int64_t> g_lim_phase_us{0}, g_lim_slack_sum_us{0}, g_lim_miss_sum_us{0};
@@ -730,8 +732,22 @@ void FrameLimiter(uint8_t* self, int /*fps*/) {
         const int64_t vs = g_refresh_last.load(std::memory_order_acquire), vp = g_refresh_period.load(std::memory_order_relaxed);
         static int64_t grid = 0;  // the refresh the previous frame started on
         static double phase_ms = 0;
-        if (vp > 0 && tn - vs < 8 * vp && tn - g_present_slack_at.load(std::memory_order_relaxed) < 500'000'000) {
-            const int64_t spacing = std::max<int64_t>(1, std::llround(double(period.count()) / double(vp)));
+        // Only where the frame period is a whole number of refreshes (within 3%): 60 fps on 60 or 120 Hz, 30 on 60
+        // or 90. Otherwise the grid's rounding changed the frame rate itself (60 fps on a 90 Hz screen became 45,
+        // on 144 Hz 72) and the plain limiter below paces instead.
+        const double per_refresh = vp > 0 ? double(period.count()) / double(vp) : 0.0;
+        const bool grid_ok = per_refresh >= 0.97 && std::fabs(per_refresh - std::round(per_refresh)) <= 0.03 * std::round(per_refresh);
+        {
+            static bool logged_mismatch = false;
+            if (vp > 0 && !grid_ok && !logged_mismatch && tn - g_present_slack_at.load(std::memory_order_relaxed) < 500'000'000) {
+                logged_mismatch = true;
+                LOGI("hooks", "frame pacing: %d fps does not divide into the screen's %.1f Hz: the plain frame limiter "
+                     "paces (a frame rate that divides it, e.g. %d, paces with the screen)", fps, 1e9 / double(vp),
+                     int(std::lround(1e9 / double(vp) / std::max(1.0, std::ceil(per_refresh)))));
+            }
+        }
+        if (grid_ok && tn - vs < 8 * vp && tn - g_present_slack_at.load(std::memory_order_relaxed) < 500'000'000) {
+            const int64_t spacing = std::max<int64_t>(1, std::llround(per_refresh));
             auto on_grid = [&](int64_t t) { return vs + (t > vs ? (t - vs + vp - 1) / vp : 0) * vp; };
             int64_t next = grid ? on_grid(grid + spacing * vp - vp / 2) : 0;
             if (!next || next < tn - 4 * vp) {  // first frame, or after a stall: from now
@@ -739,6 +755,7 @@ void FrameLimiter(uint8_t* self, int /*fps*/) {
                 g_lim_resync.fetch_add(1, std::memory_order_relaxed);
             }
             phase_ms += std::clamp((g_present_slack_ms.load(std::memory_order_relaxed) - kPacingSlackMs) * 0.15, -0.5, 0.5);
+            phase_ms += g_phase_nudge_us.exchange(0, std::memory_order_relaxed) / 1000.0;
             // The phase stays within one refresh: a refresh more of it is the next refresh with none (the slot chain
             // follows the frames, so a frame a refresh later is just as early for its slot). Wrapped with the grid
             // moved the other way, the deadline does not jump.
@@ -763,6 +780,7 @@ void FrameLimiter(uint8_t* self, int /*fps*/) {
             }
         } else {
             grid = 0;
+            g_phase_nudge_us.store(0, std::memory_order_relaxed);  // only the grid has a phase
             g_lim_other.fetch_add(1, std::memory_order_relaxed);
             deadline += period;
             // More than half a period behind (a hitch, a loading stall, a lower rate than before, the game held by
@@ -923,6 +941,42 @@ bool LimiterPacedRecently() {
     return std::chrono::steady_clock::now().time_since_epoch().count() - g_limiter_paced_at.load(std::memory_order_relaxed) <
            100'000'000;
 }
+void NudgePacingPhase(double ms) {
+    g_phase_nudge_us.fetch_add(int(ms * 1000.0), std::memory_order_relaxed);
+    g_present_slack_ms.store(float(kPacingSlackMs), std::memory_order_relaxed);
+}
+void SetThermalStatus(int status) {
+    static int64_t below_since = 0;
+    static int last_status = -2;
+    const int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
+    const int want = status >= 4 ? 20 : status >= 2 ? 30 : 0;
+    const int cur = g_thermal_cap.load(std::memory_order_relaxed);
+    int next = cur;
+    if (want && (!cur || want < cur)) {
+        next = want;  // hotter: at once
+        below_since = 0;
+    } else if (cur && want != cur) {  // cooler: after 30 s below
+        if (!below_since) below_since = now;
+        if (now - below_since >= 30'000'000'000) {
+            next = want;
+            below_since = 0;
+        }
+    } else {
+        below_since = 0;
+    }
+    if (status != last_status) {
+        static const char* kNames[] = {"none", "light", "moderate", "severe", "critical", "emergency", "shutdown"};
+        LOGI("hooks", "thermal status: %s", status >= 0 && status <= 6 ? kNames[status] : "unknown");
+        last_status = status;
+    }
+    if (next != cur) {
+        g_thermal_cap.store(next, std::memory_order_relaxed);
+        if (GetRuntime().config.dynamic_fps)
+            LOGI("hooks", "fps auto: %s", next ? (next == 20 ? "the phone is very hot: at most 20 fps"
+                                                             : "the phone is hot: at most 30 fps")
+                                               : "the phone has cooled down: the heat cap is lifted");
+    }
+}
 int64_t LastFrameStartNs() { return g_frame_start_ns.load(std::memory_order_relaxed); }
 bool DisplayPacingActive() {
     return std::chrono::steady_clock::now().time_since_epoch().count() - g_present_slack_at.load(std::memory_order_relaxed) <
@@ -972,7 +1026,9 @@ int GpuHasBc() { return g_gpu_has_bc.load(); }
 int FrameRateNow() {
     if (MoviePlaying()) return MovieFps();
     const RuntimeConfig& c = GetRuntime().config;
-    return c.dynamic_fps ? g_cap_fps.load(std::memory_order_relaxed) : FixedFps(c);
+    if (!c.dynamic_fps) return FixedFps(c);
+    const int rate = g_cap_fps.load(std::memory_order_relaxed), heat = g_thermal_cap.load(std::memory_order_relaxed);
+    return heat ? std::max(MinFps(), std::min(rate, heat)) : rate;
 }
 
 const char* GameVersion() { return g_build ? g_build->version : nullptr; }

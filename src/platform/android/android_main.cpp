@@ -21,6 +21,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <dlfcn.h>
 #include <jni.h>
 #include <zlib.h>
 
@@ -574,6 +575,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "fast_cores")) cfg->fast_cores = v != 0;
             else if (!strcmp(key, "cpu_scaling")) cfg->cpu_scaling = std::clamp(v, 0, 2);
             else if (!strcmp(key, "fast_core_limit")) cfg->fast_core_limit = std::clamp(v, 0, 16);
+            else if (!strcmp(key, "dynamic_rendering")) cfg->dynamic_rendering = v != 0;
             else if (!strcmp(key, "touch_gpu")) g_touch_gpu_setting = cfg->touch_gpu = v != 0;
             else if (!strcmp(key, "gpu_compression")) cfg->gpu_compression = v != 0;
             else if (!strcmp(key, "audio_smooth")) cfg->audio_smooth = v != 0;
@@ -757,8 +759,8 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
          int(cfg->sharp_hud), int(cfg->fsr), int(cfg->fsr_half), cfg->fxaa, cfg->shadow_quality, cfg->anisotropy, cfg->skip_hidden,
          int(cfg->skip_prepass), int(cfg->bc_astc), cfg->astc_block, cfg->mali_bc, int(cfg->bc3_etc2), cfg->tex_cache_mb, cfg->geo_cache_mb, int(cfg->geo_watch),
          int(cfg->performance_mode), int(cfg->late_depth));
-    LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d", cfg->cpu_scaling,
-         cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu));
+    LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d, dynamic_rendering %d",
+         cfg->cpu_scaling, cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu), int(cfg->dynamic_rendering));
     if (!g_custom_game_dir.empty()) LOGI(kTag, "settings: game_dir %s", g_custom_game_dir.c_str());
     LOGI(kTag, "settings: touch controls %s, opacity %.2f, camera speed %.2f%s", g_touch.enabled ? "on" : "off",
          g_touch.opacity, g_touch.camera_speed, g_touch.camera_invert ? ", camera inverted" : "");
@@ -1216,6 +1218,9 @@ jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
             c.target_fps = c.dynamic_fps || c.unlocked_fps ? 60 : std::clamp(atoi(value.c_str()), 30, 60);
             now = true;
         }
+    } else if (key == "dynamic_rendering") {
+        c.dynamic_rendering = atoi(value.c_str()) != 0;
+        now = true;
     } else if (key == "face_buttons") {
         g_face_by_position = value == "position";
         now = true;
@@ -1498,6 +1503,28 @@ struct StartState {
 StartState g_start;
 bool g_start_retry = false;  // StartGame wants another try on the next poll timeout (folder not writable yet)
 
+// Android's thermal status (AThermal, API 30+), every 2 s, for fps = auto's heat cap (dsr::SetThermalStatus).
+// Looked up at run time: the app's minimum API level is lower.
+void StartThermalWatch() {
+    std::thread([] {
+        pthread_setname_np(pthread_self(), "dsr-thermal");
+        void* lib = dlopen("libandroid.so", RTLD_NOW);
+        using Acquire = void* (*)();
+        using Status = int (*)(void*);
+        auto acquire = lib ? reinterpret_cast<Acquire>(dlsym(lib, "AThermal_acquireManager")) : nullptr;
+        auto status = lib ? reinterpret_cast<Status>(dlsym(lib, "AThermal_getCurrentThermalStatus")) : nullptr;
+        void* mgr = acquire && status ? acquire() : nullptr;
+        if (!mgr) {
+            LOGI(kTag, "thermal status: not available on this Android version (fps auto has no heat cap)");
+            return;
+        }
+        for (;;) {
+            dsr::SetThermalStatus(status(mgr));
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+        }
+    }).detach();
+}
+
 void StartGame(android_app* app) {
     if (g_game_started) return;
     // Wait for the answer to the storage access request (the settings screen is up on a first launch).
@@ -1639,6 +1666,7 @@ void StartGame(android_app* app) {
     StartTouchControls(app);
     StartSettingsMenu(app, base, cfg);
     const dsr::RuntimeConfig run_cfg = cfg;
+    StartThermalWatch();
     std::thread([run_cfg] {
         std::string err;
         if (!dsr::LoadGame(run_cfg, &err)) {

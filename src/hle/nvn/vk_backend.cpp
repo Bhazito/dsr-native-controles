@@ -1697,6 +1697,7 @@ public:
         NextSlot();
         if (++presented_ == 1) LOGI(kTag, "first frame on screen");
         SplitAutoCheck();
+        DynamicRenderingStep();
         dsr::platform::CountFrameShown();
         // settings test_gpu_lost: act as if the GPU had been lost, every that many seconds (tests the recovery).
         if (const int every = dsr::GetRuntime().config.test_gpu_lost; every > 0) {
@@ -1966,6 +1967,8 @@ private:
         shaders_ = {};
         samplers_ = {};
         etc_cache_ = {};
+        etc_order_ = {};
+        etc_cache_bytes_ = 0;
         {
             std::lock_guard<std::mutex> flk(frames_mutex_);
             pending_frames_ = {};
@@ -2239,7 +2242,25 @@ private:
         // this cancels): margin over half a refresh = early, start later; under = late, start earlier.
         dsr::ReportPresentSlack(1.5 + (margin - 0.5 * rd));
         display_fed_at_ = SteadyNs();
+        // Within a fifth of a refresh of either edge: the phase moves 3 ms at once instead of easing over a dozen
+        // frames, then waits 3 shown frames (the feedback's delay) before reacting again. The drops left after
+        // display-timed pacing came in runs (a stretch of heavier GPU frames, 3-5 ms later each: Thor, 08:33 log,
+        // several near misses in a row before the phase had moved); in a simulation of that (GPU-time steps of
+        // 3-8 ms, 1.2 ms noise, 3 frames of feedback delay) a third fewer frames were dropped.
+        if (margin_cooldown_ > 0) {
+            margin_cooldown_--;
+        } else if (margin < 0.2 * rd) {
+            dsr::NudgePacingPhase(-3.0);
+            margin_cooldown_ = 3;
+            margin_nudges_++;
+        } else if (margin > 0.8 * rd) {
+            dsr::NudgePacingPhase(3.0);
+            margin_cooldown_ = 3;
+            margin_nudges_++;
+        }
     }
+    int margin_cooldown_ = 0;
+    std::atomic<uint64_t> margin_nudges_{0};
     // ---- late-frame diagnostics: where the time went for frames that nearly missed the compositor or were never
     // shown. Per frame: the game's own work (its frame start to its present), the render thread (translating it, to
     // its Present), the recorder (to the present's submission), and from there to ready for the compositor (the GPU
@@ -2268,8 +2289,20 @@ private:
         parts[1] = (fr.render_present - fr.game_present) / 1e6;
         parts[2] = (fr.submit - fr.render_present) / 1e6;
         parts[3] = shown_ready ? (shown_ready - fr.submit) / 1e6 : -1.0;
-        const GpuRec& g = gpu_by_seq_[fr.seq % kFrameRecs];
-        parts[4] = g.seq == fr.seq ? g.ms : -1.0;
+        // The frame's GPU time: every submission since the previous frame's present (the game's command lists, then
+        // the present itself).
+        const FrameRec& prev = frame_recs_[(id - 1) % kFrameRecs];
+        parts[4] = -1.0;
+        if (prev.id == id - 1 && prev.seq < fr.seq && fr.seq - prev.seq < kFrameRecs) {
+            double sum = 0;
+            bool all = true;
+            for (uint64_t s = prev.seq + 1; s <= fr.seq; s++) {
+                const GpuRec& g = gpu_by_seq_[s % kFrameRecs];
+                if (g.seq == s) sum += g.ms;
+                else all = false;
+            }
+            if (all) parts[4] = sum;
+        }
         return true;
     }
     void ExplainFrame(const VkPastPresentationTimingGOOGLE& p, uint32_t prev_id, int64_t vp) {
@@ -3771,7 +3804,9 @@ private:
     std::vector<BcTask> bc_tasks_;
     uint64_t bc_decoded_bytes_ = 0;
     std::unordered_map<uint64_t, std::vector<uint8_t>> etc_cache_;
+    std::deque<uint64_t> etc_order_;  // keys, oldest first (eviction)
     size_t etc_cache_bytes_ = 0;
+    uint64_t etc_evicted_ = 0;
     static constexpr size_t kEtcCacheLimit = 96u << 20;
     double bc_convert_ms_ = 0;     // conversion time, for the stats line
     uint64_t bc_cache_hits_ = 0, bc_converted_levels_ = 0;
@@ -3833,11 +3868,24 @@ private:
     void CacheEtc(uint64_t key, const uint8_t* data, size_t bytes, uint64_t tag = 0) {
         if (!key) return;
         if (tag) TexDiskCache::Get().Store(key, tag, data, bytes);  // copied, written on its own thread
-        if (etc_cache_bytes_ + bytes > kEtcCacheLimit) {
-            etc_cache_.clear();
-            etc_cache_bytes_ = 0;
+        // Full: the oldest entries go until this one fits. It used to be emptied at once, and every texture seen
+        // again after that was encoded anew (a burst of conversions right after the cache filled).
+        while (etc_cache_bytes_ + bytes > kEtcCacheLimit && !etc_order_.empty()) {
+            auto old = etc_cache_.find(etc_order_.front());
+            etc_order_.pop_front();
+            if (old == etc_cache_.end()) continue;
+            if (old->first == key) {  // being replaced: it stays, as the newest
+                etc_order_.push_back(key);
+                if (etc_order_.size() == 1) break;
+                continue;
+            }
+            etc_cache_bytes_ -= old->second.size();
+            etc_cache_.erase(old);
+            etc_evicted_++;
         }
-        auto& e = etc_cache_[key];
+        auto [it, fresh] = etc_cache_.try_emplace(key);
+        if (fresh) etc_order_.push_back(key);
+        auto& e = it->second;
         etc_cache_bytes_ += bytes - e.size();
         e.assign(data, data + bytes);
     }
@@ -3878,7 +3926,10 @@ private:
         std::vector<BcJob> jobs;                 // blocks / out point into the vectors above
         std::vector<VkBufferImageCopy> regions;  // bufferOffset: into `out`
         double ms = 0;
+        std::atomic<bool> stale{false};  // the texture was uploaded again meanwhile: the work is thrown away
     };
+    BgConversion* bg_current_ = nullptr;  // the one being converted (bg_mutex_)
+    uint64_t bg_superseded_ = 0;          // conversions skipped or stopped: their texture had new data
     std::mutex bg_mutex_;
     std::condition_variable bg_cv_;
     std::deque<std::unique_ptr<BgConversion>> bg_queue_, bg_done_;
@@ -3888,7 +3939,8 @@ private:
 
     void BgMain() {
         pthread_setname_np(pthread_self(), "dsr-texconv");
-        dsr::platform::UseAllCores();
+        // Light helper threads (cpu_scaling): on the efficiency cores, like the work pool's.
+        if (!dsr::platform::LightHelpers() || !dsr::platform::UseSlowCores()) dsr::platform::UseAllCores();
         std::vector<BcTask> tasks;
         for (;;) {
             std::unique_ptr<BgConversion> c;
@@ -3898,6 +3950,7 @@ private:
                 if (bg_queue_.empty()) return;  // Abandon
                 c = std::move(bg_queue_.front());
                 bg_queue_.pop_front();
+                bg_current_ = c.get();
             }
             const auto t0 = std::chrono::steady_clock::now();
             MakeTasks(c->jobs, &tasks);
@@ -3905,6 +3958,7 @@ private:
             // conversions get their turn between batches.
             const size_t batch = size_t(WorkPool::Get().Workers()) + 1;
             for (size_t first = 0; first < tasks.size(); first += batch) {
+                if (c->stale.load(std::memory_order_relaxed)) break;  // new data for the texture: not worth finishing
                 const size_t n = std::min(batch, tasks.size() - first);
                 WorkPool::Get().Run(n, [&](size_t i) {
                     const BcTask& k = tasks[first + i];
@@ -3913,6 +3967,8 @@ private:
             }
             c->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             std::lock_guard<std::mutex> lk(bg_mutex_);
+            bg_current_ = nullptr;
+            if (c->stale.load(std::memory_order_relaxed)) continue;  // counted when it was marked
             bg_done_.push_back(std::move(c));
         }
     }
@@ -3957,6 +4013,17 @@ private:
             bg_started_ = true;
             std::thread([this] { BgMain(); }).detach();
         }
+        // The same texture uploaded again before its earlier conversion ran (streaming during area loads): the earlier
+        // one is dropped from the queue, or stopped if it is running. It used to be converted in full and then
+        // thrown away when applied (bg_dropped_).
+        for (auto it = bg_queue_.begin(); it != bg_queue_.end();)
+            if ((*it)->addr == c->addr) {
+                it = bg_queue_.erase(it);
+                bg_superseded_++;
+            } else {
+                ++it;
+            }
+        if (bg_current_ && bg_current_->addr == c->addr && !bg_current_->stale.exchange(true)) bg_superseded_++;
         bg_queue_.push_back(std::move(c));
         bg_cv_.notify_one();
     }
@@ -4748,6 +4815,44 @@ private:
     std::atomic<uint64_t> split_submit_ns_{0}, split_submit_calls_{0};
     std::chrono::steady_clock::time_point split_window_{};
     int split_changes_logged_ = 0;
+    // Dynamic rendering (settings dynamic_rendering, menu: under the FPS cap): when the GPU stays near the frame's
+    // budget, the work after the game's own drawing is made lighter until it has room again: no bloom (its passes
+    // skipped, as with lighter post-processing), and the frame enlarged to the screen by a plain filter instead of
+    // FSR 1 / FXAA. The game's own render size is fixed at start-up (render_scale), so it is not one of the levers.
+    // In: the GPU time of the frame's submissions averaged over ~1 s is over 92% of the frame period for 2 s.
+    // Out: under 70% for 5 s (with the lighter work: the heavier one then still fits).
+    int dyn_level_ = 0, dyn_over_ = 0, dyn_under_ = 0;
+    double dyn_gpu_acc_ = 0, dyn_gpu_avg_ = 0;
+    void DynamicRenderingStep() {
+        const double frame = dyn_gpu_acc_;
+        dyn_gpu_acc_ = 0;
+        if (!dsr::GetRuntime().config.dynamic_rendering) {
+            if (dyn_level_) {
+                dyn_level_ = 0;
+                LOGI(kTag, "dynamic rendering: off (settings)");
+            }
+            return;
+        }
+        if (frame <= 0.0) return;
+        dyn_gpu_avg_ += (dyn_gpu_avg_ ? 0.05 : 1.0) * (frame - dyn_gpu_avg_);
+        const double period = 1000.0 / std::max(1, dsr::FrameRateNow());
+        if (dyn_level_ == 0) {
+            dyn_over_ = dyn_gpu_avg_ > 0.92 * period ? dyn_over_ + 1 : 0;
+            if (dyn_over_ >= int(2000.0 / period)) {
+                dyn_level_ = 1;
+                dyn_over_ = dyn_under_ = 0;
+                LOGI(kTag, "dynamic rendering: lighter (GPU %.1f ms a frame of %.1f): no bloom, plain enlargement",
+                     dyn_gpu_avg_, period);
+            }
+        } else {
+            dyn_under_ = dyn_gpu_avg_ < 0.70 * period ? dyn_under_ + 1 : 0;
+            if (dyn_under_ >= int(5000.0 / period)) {
+                dyn_level_ = 0;
+                dyn_over_ = dyn_under_ = 0;
+                LOGI(kTag, "dynamic rendering: full again (GPU %.1f ms a frame of %.1f)", dyn_gpu_avg_, period);
+            }
+        }
+    }
     void SplitAutoCheck() {
         if (dsr::GetRuntime().config.split_submit != 2) return;
         const auto now = std::chrono::steady_clock::now();
@@ -4788,6 +4893,7 @@ private:
             // list still counts whole (fps = auto, and the pacing estimate).
             if (sl.partial) {
                 gpu_partial_ms_ += ms;
+                gpu_by_seq_[sl.seq % kFrameRecs] = {sl.seq, 0.0f};  // counted with the list's last part
                 return;
             }
             // The estimate (pacing without display timing) takes the whole list: with the GPU busy, the earlier
@@ -4797,6 +4903,7 @@ private:
             gpu_est_ms_ += (whole > gpu_est_ms_ ? 0.5 : 0.05) * (whole - gpu_est_ms_);
             gpu_partial_ms_ = 0;
             dsr::ReportGpuFrameTime(whole);  // fps = auto weighs it against the frame period
+            dyn_gpu_acc_ += whole;
         }
     }
 
@@ -6304,7 +6411,7 @@ private:
         // upsampling, about ten one-draw passes, ~1.5 ms of GPU time a frame on a Mali-G68) is not drawn; its targets
         // are cleared to black instead (at a pass boundary), so the final combine adds nothing. The game's own
         // switch for it (debug menu "Bloom") is never read.
-        if (no_bloom_ && st_.program[1] && IsBloomShader(st_.program[1]->hash)) {
+        if ((no_bloom_ || dyn_level_ > 0) && st_.program[1] && IsBloomShader(st_.program[1]->hash)) {
             Begin();
             for (int i = 0; i < st_.num_rt && size_t(i) < st_.rts.size(); i++)
                 if (Image* img = GetImage(st_.rts[size_t(i)], false); img && !IsDepthFormat(img->nvn_format))
@@ -8483,13 +8590,14 @@ private:
                 const uint64_t sn = shown_n_.exchange(0), sl = shown_long_.exchange(0), sm = shown_max_us_.exchange(0),
                                ss = shown_sum_us_.exchange(0);
                 const uint64_t mn = margin_n_.exchange(0), ms_ = margin_sum_us_.exchange(0), me = margin_edge_.exchange(0),
-                               mm = shown_missing_.exchange(0);
+                               mm = shown_missing_.exchange(0), mj = margin_nudges_.exchange(0);
                 LOGI(kTag, "on screen (display timing, last 10 s): %llu frames shown, %.2f ms apart on average; %llu "
                      "came a refresh or more late (a frame repeated or one dropped); %llu never shown (replaced); longest "
                      "gap %.1f ms; ready %.1f ms before the compositor took them on average (%llu within 15%% of a "
-                     "refresh of missing it); frame pacing %s%s",
+                     "refresh of missing it, %llu quick corrections); frame pacing %s%s",
                      (unsigned long long)sn, sn ? ss / 1e3 / double(sn) : 0.0, (unsigned long long)sl,
                      (unsigned long long)mm, sm / 1e3, mn ? ms_ / 1e3 / double(mn) : 0.0, (unsigned long long)me,
+                     (unsigned long long)mj,
                      dsr::GetRuntime().config.mailbox_pacing ? "synced" : "classic",
                      DisplayFed() ? " (steered by display timing)" : "");
                 std::string causes;
@@ -8716,9 +8824,16 @@ private:
                  (unsigned long long)loads_skipped_);
             loads_skipped_ = 0;
         }
-        if (bg_levels_ || bg_dropped_) {
-            LOGI(kTag, "background texture conversion: %llu levels in %.0f ms, %llu dropped (texture replaced)",
-                 (unsigned long long)bg_levels_, bg_ms_, (unsigned long long)bg_dropped_);
+        uint64_t superseded = 0;
+        {
+            std::lock_guard<std::mutex> lk(bg_mutex_);
+            superseded = bg_superseded_;
+            bg_superseded_ = 0;
+        }
+        if (bg_levels_ || bg_dropped_ || superseded) {
+            LOGI(kTag, "background texture conversion: %llu levels in %.0f ms, %llu dropped (texture replaced), %llu "
+                 "skipped or stopped early (new data came first)",
+                 (unsigned long long)bg_levels_, bg_ms_, (unsigned long long)bg_dropped_, (unsigned long long)superseded);
             bg_levels_ = bg_dropped_ = 0;
             bg_ms_ = 0;
         }
@@ -10069,7 +10184,7 @@ private:
     // post: the 3D picture is being enlarged (the HUD is about to be drawn on it, or none was): FXAA and FSR 1 apply.
     void SharpEnlarge(Image& src, Image& dst, bool post = true) {
         EndRendering();  // a blit or a pass cannot be recorded inside the open render pass
-        if (post && PostEnlarge(src, dst)) return;
+        if (post && dyn_level_ == 0 && PostEnlarge(src, dst)) return;  // dynamic rendering: a plain enlargement
         Image* sh = &dst;
         Transition(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         Transition(*sh, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
