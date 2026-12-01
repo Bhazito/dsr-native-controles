@@ -1853,9 +1853,9 @@ public final class TouchControls extends View implements InputManager.InputDevic
         // Stick (the knob stays inside the ring).
         final float bx = mStickBaseX, by = mStickBaseY;
         final boolean stickSel = mEditing && ("stick".equals(mDragGroup) || "stick".equals(mSelGroup));
-        final float sa = stickAlpha();
-        if (sa > 0f) {
-            final int sl = sa < 0.999f ? c.saveLayerAlpha(null, Math.round(255 * sa)) : -1;
+        final float stickA = stickAlpha();
+        if (stickA > 0f) {
+            final int sl = stickA < 0.999f ? c.saveLayerAlpha(null, Math.round(255 * stickA)) : -1;
             drawStickBase(c, skin, bx, by, mStickPointer >= 0, stickSel);
             float[] k = knob();
             drawStickNub(c, skin, k[0], k[1], mStickPointer >= 0);
