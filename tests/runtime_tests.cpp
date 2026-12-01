@@ -483,6 +483,21 @@ static void TestShaderTranslator() {
     CHECK(f.ok && f.info.texture_dim[0] == TexDim::D2 && f.info.cbuf_mask == 0);  // the handle needs no buffer
     CHECK(f.ok && f.info.input_mask == 0x3);
 
+    // The same shader filtering slot 0 itself (a format the GPU cannot filter): four point samples of level 0,
+    // blended, with the image size queried.
+    TranslateOptions mf;
+    mf.manual_filter_mask = 1;
+    TranslateResult m = Translate(fs.data(), fs.size(), mf);
+    if (!m.ok) fprintf(stderr, "  fragment, filtered in the shader: %s\n", m.error.c_str());
+    CHECK(m.ok && m.info.texture_mask == 0x1 && m.spirv.size() > f.spirv.size());
+    auto count_op = [](const std::vector<uint32_t>& w, uint32_t op) {
+        int n = 0;
+        for (size_t i = 5; i < w.size() && (w[i] >> 16); i += w[i] >> 16) n += (w[i] & 0xffff) == op;
+        return n;
+    };
+    CHECK(m.ok && count_op(m.spirv, 88 /* OpImageSampleExplicitLod */) == 4 && count_op(m.spirv, 103 /* QuerySizeLod */) == 1);
+    CHECK(f.ok && count_op(f.spirv, 88) == 0);
+
     // A texture handle that does not come from the binding table is reported, not guessed.
     auto bad = MakeShader(5, 0xF, {Ipa(4, 0x80, 0, 255), TexB(0, 4, 4, 2, 0xF), kExit});
     CHECK(!Translate(bad.data(), bad.size(), TranslateOptions{}).ok);
@@ -836,6 +851,45 @@ struct BitWriter {
 static int Interp(int a, int c, int w) { return (a * (64 - w) + c * w + 32) >> 6; }
 // The row-copy BcDecode against the earlier texel-by-texel one: random blocks of every kind, sizes with and without
 // edge blocks.
+// Game memory checks after pools are destroyed: only the destroyed memory stops being valid, whether the thread's
+// cache entries are carried over or the pool list is rebuilt (more removals than are kept pending).
+static void TestGuestRangeAfterDestroy() {
+    using dsr::hle::nvn::GuestRangeValid;
+    constexpr int kPools = 80;
+    constexpr size_t kSize = 0x1000;
+    alignas(4096) static uint8_t storage[kPools * kSize];
+    static uint8_t builders[kPools][64], pools[kPools][256];
+    for (int i = 0; i < kPools; i++) {
+        Nvn<void (*)(void*)>("nvnMemoryPoolBuilderSetDefaults")(builders[i]);
+        Nvn<void (*)(void*, void*, size_t)>("nvnMemoryPoolBuilderSetStorage")(builders[i], storage + i * kSize, kSize);
+        CHECK(Nvn<bool (*)(void*, const void*)>("nvnMemoryPoolInitialize")(pools[i], builders[i]));
+    }
+    auto at = [&](int i, size_t off = 0) { return uint64_t(reinterpret_cast<uintptr_t>(storage + i * kSize + off)); };
+    // Fill the cache with the whole block, then destroy pool 10.
+    for (int i = 0; i < kPools; i++) CHECK(GuestRangeValid(at(i, 16), 64));
+    CHECK(GuestRangeValid(at(0), kPools * kSize));
+    auto finalize = Nvn<void (*)(void*)>("nvnMemoryPoolFinalize");
+    finalize(pools[10]);
+    CHECK(GuestRangeValid(at(9, 16), 64));
+    CHECK(GuestRangeValid(at(11, 16), 64));
+    CHECK(!GuestRangeValid(at(10, 16), 64));
+    CHECK(!GuestRangeValid(at(9, 16), kSize));  // runs into the destroyed pool
+    CHECK(GuestRangeValid(at(30, 16), 64));
+    CHECK(GuestRangeValid(at(11), (kPools - 11) * kSize));
+    // Many more destroyed at once than are kept pending: the list is rebuilt.
+    for (int i = 20; i < kPools; i += 1)
+        if (i != 70) finalize(pools[i]);
+    CHECK(!GuestRangeValid(at(30, 16), 64));
+    CHECK(GuestRangeValid(at(70, 16), 64));
+    CHECK(GuestRangeValid(at(15, 16), 64));
+    CHECK(!GuestRangeValid(at(69, 16), 64));
+    finalize(pools[70]);
+    CHECK(!GuestRangeValid(at(70, 16), 64));
+    for (int i = 0; i < 20; i++)
+        if (i != 10) finalize(pools[i]);
+    CHECK(!GuestRangeValid(at(0, 16), 64));
+}
+
 static void TestBcDecodeRows() {
     using dsr::hle::nvn::BcKind;
     uint32_t seed = 12345;
@@ -1203,6 +1257,7 @@ int main() {
         {"astc_encode", TestAstcEncode},
         {"astc_block_sizes", TestAstcBlockSizes},
         {"bc7_bc6h", TestBc7Bc6h},
+        {"guest_range_after_destroy", TestGuestRangeAfterDestroy},
         {"bc_decode_rows", TestBcDecodeRows},
         {"tex_disk_cache", TestTexDiskCache},
         {"cheats", TestCheats},

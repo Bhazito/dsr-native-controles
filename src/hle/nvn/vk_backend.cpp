@@ -2238,9 +2238,23 @@ private:
         margin_n_++;
         margin_sum_us_ += uint64_t(margin * 1000);
         if (margin < 0.15 * rd) margin_edge_++;
+        // The aim: half a refresh of margin, more while the GPU time of frames varies. The drops left were frames
+        // 1.5-3.5 ms heavier than typical, coming in runs (a heavier scene: shadow map 1.4 -> 3.5 ms, 200 -> 480
+        // draws; Thor, 09:31 log): an aim that leaves room for the usual upward swings keeps them on their
+        // refresh, at the cost of showing frames that much later (at most a quarter of a refresh: 4 ms at 60 Hz).
+        double parts[5];
+        if (FrameParts(p.presentID, parts, 0) && parts[4] > 0 && parts[4] < 4.0 * rd) {
+            const double g = parts[4];
+            gpu_typ_ = gpu_typ_ > 0 ? gpu_typ_ + 0.05 * (g - gpu_typ_) : g;
+            const double up = std::max(0.0, g - gpu_typ_);  // heavier than typical
+            // Rises quickly (a heavier stretch), falls back over a few seconds.
+            gpu_swing_ = up > gpu_swing_ ? gpu_swing_ + 0.3 * (up - gpu_swing_) : gpu_swing_ + 0.01 * (up - gpu_swing_);
+        }
+        const double aim = 0.5 * rd + std::min(0.25 * rd, 1.5 * gpu_swing_);
+        aim_sum_us_ += uint64_t(aim * 1000);
         // Slack as the limiter takes it (positive: earlier than its aim; it settles at kPacingSlackMs = 1.5, which
-        // this cancels): margin over half a refresh = early, start later; under = late, start earlier.
-        dsr::ReportPresentSlack(1.5 + (margin - 0.5 * rd));
+        // this cancels): margin over the aim = early, start later; under = late, start earlier.
+        dsr::ReportPresentSlack(1.5 + (margin - aim));
         display_fed_at_ = SteadyNs();
         // Within a fifth of a refresh of either edge: the phase moves 3 ms at once instead of easing over a dozen
         // frames, then waits 3 shown frames (the feedback's delay) before reacting again. The drops left after
@@ -2253,14 +2267,15 @@ private:
             dsr::NudgePacingPhase(-3.0);
             margin_cooldown_ = 3;
             margin_nudges_++;
-        } else if (margin > 0.8 * rd) {
+        } else if (margin > std::min(0.95 * rd, aim + 0.3 * rd)) {
             dsr::NudgePacingPhase(3.0);
             margin_cooldown_ = 3;
             margin_nudges_++;
         }
     }
     int margin_cooldown_ = 0;
-    std::atomic<uint64_t> margin_nudges_{0};
+    double gpu_typ_ = 0, gpu_swing_ = 0;  // typical GPU time of a frame, and how far above it frames go (ms)
+    std::atomic<uint64_t> margin_nudges_{0}, aim_sum_us_{0};
     // ---- late-frame diagnostics: where the time went for frames that nearly missed the compositor or were never
     // shown. Per frame: the game's own work (its frame start to its present), the render thread (translating it, to
     // its Present), the recorder (to the present's submission), and from there to ready for the compositor (the GPU
@@ -4351,6 +4366,7 @@ private:
 
     // Formats the GPU cannot filter linearly (32-bit float on Adreno, unlike the Switch): sampling them with a
     // linear sampler is undefined in Vulkan and reads zeros here. Such textures get a nearest sampler.
+    std::unordered_set<uint64_t> manual_filter_logged_;
     bool Filterable(const Image& img) {
         const bool ok = img.features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
         if (!ok && unfilterable_logged_.insert(img.nvn_format).second)
@@ -5977,14 +5993,15 @@ private:
     // shaders, layouts, pipelines
     // ======================================================================================================
     Shader* GetShader(const ShaderCode& code, const shader::TranslateOptions& opt) {
-        const uint32_t parts[6] = {uint32_t(code.hash), uint32_t(code.hash >> 32), opt.int_attrib_mask,
+        const uint32_t parts[7] = {uint32_t(code.hash), uint32_t(code.hash >> 32), opt.int_attrib_mask,
                                    opt.signed_attrib_mask, uint32_t(opt.gl_depth_range),
                                    uint32_t(opt.alpha_func) | (opt.debug_outputs ? 0x100u : 0u) |
-                                       (uint32_t(opt.depth_test_func) << 12)};  // the depth test variant is its own shader
+                                       (uint32_t(opt.depth_test_func) << 12),  // the depth test variant is its own shader
+                                   opt.manual_filter_mask};
         Key64 fk;
         fk.Add(parts, sizeof(parts));
         if (Shader* const* fast = shaders_fast_.Find(fk.h)) return *fast;
-        std::vector<uint32_t> key(parts, parts + 6);
+        std::vector<uint32_t> key(parts, parts + 7);
         auto it = shaders_.find(key);
         if (it != shaders_.end()) {
             shaders_fast_.Insert(fk.h, &it->second);
@@ -6612,6 +6629,7 @@ private:
         // ---- textures (uploads and layout changes happen outside rendering) ---------------------------------
         std::vector<TexWrite>& tex_writes = scratch_tex_writes_;  // members: no allocation per draw
         tex_writes.clear();
+        uint32_t manual_filter = 0;  // fragment texture slots the shader filters itself (TranslateOptions)
         for (int stage = 0; stage < 2; stage++) {
             const shader::ShaderInfo& info = stage == 0 ? vs->info : fs->info;
             for (uint32_t slot = 0; slot < 32; slot++) {
@@ -6728,14 +6746,35 @@ private:
                     if (!view) return Skip("texture view does not match the shader");
                     view_standins_++;
                 }
-                if (plain)
+                if (plain) {
+                    const bool filterable = Filterable(*img);
+                    // Linear filtering asked for on a texture that cannot have it (issue #115: the sky's 32-bit float
+                    // depth copy on Adreno, blocky with point sampling): the fragment shader blends the texels.
+                    if (!filterable && stage == 1 && info.texture_dim[slot] == shader::TexDim::D2 && img->levels == 1 &&
+                        (bt.sampler.mag_filter != 0 || !(bt.sampler.min_filter == 0 || bt.sampler.min_filter == 2 ||
+                                                         bt.sampler.min_filter == 4)))
+                        manual_filter |= 1u << slot;
                     tex_writes.push_back({uint32_t(stage), 32 + slot,
-                                          {Sampler(bt.sampler, false, Filterable(*img)), view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+                                          {Sampler(bt.sampler, false, filterable), view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+                }
                 if (shadow)
                     tex_writes.push_back({uint32_t(stage), 64 + slot,  // point-sampled: the shader filters (2x2 PCF)
                                           {Sampler(bt.sampler, true, info.texture_dim[slot] != shader::TexDim::D2 &&
                                                                          Filterable(*img)),
                                            view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+            }
+        }
+        if (manual_filter && st_.program[1]) {
+            // The variant of the pixel shader that filters those slots itself: same resources, same layout.
+            shader::TranslateOptions mopt = fopt;
+            mopt.manual_filter_mask = manual_filter;
+            Shader* mfs = GetShader(*st_.program[1], mopt);
+            if (mfs->ok) {
+                fs = mfs;
+                if (manual_filter_logged_.insert(st_.program[1]->hash).second && manual_filter_logged_.size() <= 8)
+                    LOGI(kTag, "pixel shader %016llx: texture slots %#x filtered in the shader (the GPU cannot filter "
+                               "their format linearly)",
+                         (unsigned long long)st_.program[1]->hash, manual_filter);
             }
         }
 
@@ -8594,10 +8633,10 @@ private:
                 LOGI(kTag, "on screen (display timing, last 10 s): %llu frames shown, %.2f ms apart on average; %llu "
                      "came a refresh or more late (a frame repeated or one dropped); %llu never shown (replaced); longest "
                      "gap %.1f ms; ready %.1f ms before the compositor took them on average (%llu within 15%% of a "
-                     "refresh of missing it, %llu quick corrections); frame pacing %s%s",
+                     "refresh of missing it, %llu quick corrections; aim %.1f ms); frame pacing %s%s",
                      (unsigned long long)sn, sn ? ss / 1e3 / double(sn) : 0.0, (unsigned long long)sl,
                      (unsigned long long)mm, sm / 1e3, mn ? ms_ / 1e3 / double(mn) : 0.0, (unsigned long long)me,
-                     (unsigned long long)mj,
+                     (unsigned long long)mj, mn ? aim_sum_us_.exchange(0) / 1e3 / double(mn) : 0.0,
                      dsr::GetRuntime().config.mailbox_pacing ? "synced" : "classic",
                      DisplayFed() ? " (steered by display timing)" : "");
                 std::string causes;
@@ -8627,6 +8666,12 @@ private:
                  "every memory pool, %llu replaced another pool's entry (%zu pools: %llu created, %llu destroyed)",
                  (unsigned long long)slow, (unsigned long long)outside, (unsigned long long)evicted, pools,
                  (unsigned long long)added, (unsigned long long)removed);
+            uint64_t kept = 0, dropped = 0;
+            TakeGuestRangeKeepStats(&kept, &dropped);
+            if (kept || dropped)
+                LOGI(kTag, "game memory checks: after pools were destroyed, %llu cached entries kept, %llu dropped "
+                           "(they overlapped a destroyed pool)",
+                     (unsigned long long)kept, (unsigned long long)dropped);
         }
         if (bc_converted_levels_ || bc_cache_hits_ || bc_disk_hits_) {
             LOGI(kTag, "BC textures converted on the CPU: %llu levels in %.0f ms, %llu from the memory cache (%.0f MB)",

@@ -3,6 +3,7 @@
 //
 // Backends: AAudio on Android (blocking writes), or a real-time "null" sink elsewhere.
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <condition_variable>
 #include <vector>
@@ -29,7 +30,6 @@ constexpr uint32_t kOk = 0;
 constexpr uint32_t kAudioInUnavailable = 153u | (1u << 9);
 constexpr int kSampleRate = 48000;
 constexpr int kChannels = 2;
-constexpr int32_t kBufferFrames = 3072;  // host stream buffer: at least 64 ms at 48 kHz
 
 // Guest AudioOutBuffer: our layout within the SDK's struct.
 struct GuestBuffer {
@@ -54,35 +54,81 @@ public:
 
     bool Open() {
 #if defined(__ANDROID__)
-        AAudioStreamBuilder* b = nullptr;
-        if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) return false;
-        AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
-        AAudioStreamBuilder_setChannelCount(b, kChannels);
-        AAudioStreamBuilder_setSampleRate(b, kSampleRate);
-        AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-        AAudioStream* stream = nullptr;
-        aaudio_result_t r = AAudioStreamBuilder_openStream(b, &stream);
-        AAudioStreamBuilder_delete(b);
+        // Low latency is asked for, and Android may refuse it: the Poco X6 (issue #105) gave a normal stream with
+        // 80 ms bursts and 160 ms of buffer, and every sound came a quarter of a second after its action. Tried in
+        // order, the first low-latency stream kept: exclusive (MMAP, the shortest path where the phone has it) at
+        // 48 kHz; shared at 48 kHz; shared at the phone's own rate (a resampled stream is often what is refused:
+        // the samples are converted here instead). With none, the one with the shortest bursts. All marked as a
+        // game's audio (some phones send plain media through their long-buffer path).
+        struct Try {
+            aaudio_sharing_mode_t sharing;
+            int32_t rate;
+        };
+        const Try tries[] = {{AAUDIO_SHARING_MODE_EXCLUSIVE, kSampleRate},
+                             {AAUDIO_SHARING_MODE_SHARED, kSampleRate},
+                             {AAUDIO_SHARING_MODE_SHARED, AAUDIO_UNSPECIFIED}};
+        AAudioStream* best = nullptr;
+        aaudio_result_t last_error = AAUDIO_OK;
+        for (const Try& t : tries) {
+            AAudioStreamBuilder* b = nullptr;
+            if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) break;
+            AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
+            AAudioStreamBuilder_setChannelCount(b, kChannels);
+            AAudioStreamBuilder_setSampleRate(b, t.rate);
+            AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+            AAudioStreamBuilder_setSharingMode(b, t.sharing);
+            AAudioStreamBuilder_setUsage(b, AAUDIO_USAGE_GAME);
+            AAudioStreamBuilder_setContentType(b, AAUDIO_CONTENT_TYPE_SONIFICATION);
+            AAudioStream* s = nullptr;
+            const aaudio_result_t r = AAudioStreamBuilder_openStream(b, &s);
+            AAudioStreamBuilder_delete(b);
+            if (r != AAUDIO_OK || !s) {
+                last_error = r;
+                continue;
+            }
+            const int32_t rate = AAudioStream_getSampleRate(s);
+            if (rate < 8000 || rate > 192000 || AAudioStream_getFormat(s) != AAUDIO_FORMAT_PCM_I16 ||
+                AAudioStream_getChannelCount(s) != kChannels) {
+                AAudioStream_close(s);
+                continue;
+            }
+            const bool low = AAudioStream_getPerformanceMode(s) == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY;
+            if (!best || AAudioStream_getFramesPerBurst(s) * 1000LL / rate <
+                             AAudioStream_getFramesPerBurst(best) * 1000LL / AAudioStream_getSampleRate(best)) {
+                if (best) AAudioStream_close(best);
+                best = s;
+            } else {
+                AAudioStream_close(s);
+            }
+            if (low) break;
+        }
         {
             std::lock_guard<std::mutex> lk(stream_m_);
-            stream_ = r == AAUDIO_OK ? stream : nullptr;
+            stream_ = best;
+            rate_ = best ? AAudioStream_getSampleRate(best) : kSampleRate;
             stream_base_ = written_;  // the new stream's frame counters start at 0 (see Pace)
+            resample_pos_ = 0;
+            resample_prev_[0] = resample_prev_[1] = 0;
         }
-        if (r != AAUDIO_OK) {
-            LOGE(kTag, "AAudio openStream failed: %s", AAudio_convertResultToText(r));
+        if (!best) {
+            LOGE(kTag, "AAudio openStream failed: %s", AAudio_convertResultToText(last_error));
         } else {
-            // A low-latency stream defaults to a buffer of a burst or two (a few ms): the game's buffer is
-            // released only once its samples fit in there, so any delay of the game's audio thread (busy
-            // CPU, e.g. while a video plays) runs the device dry and the sound stutters. Keep ~64 ms queued.
-            // Never below two bursts (a normal-mode stream has bursts of tens of ms: one is not enough).
-            const int32_t cap = AAudioStream_getBufferCapacityInFrames(stream_);
-            const int32_t burst = AAudioStream_getFramesPerBurst(stream_);
-            const int32_t want = std::max({kBufferFrames, 2 * burst, AAudioStream_getBufferSizeInFrames(stream_)});
-            AAudioStream_setBufferSizeInFrames(stream_, std::min(want, cap));
-            LOGI(kTag, "AAudio stream: %d Hz, burst %d frames, buffer %d of %d frames, %s", AAudioStream_getSampleRate(stream_),
-                 AAudioStream_getFramesPerBurst(stream_), AAudioStream_getBufferSizeInFrames(stream_), cap,
-                 AAudioStream_getPerformanceMode(stream_) == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY ? "low latency"
-                                                                                                   : "normal");
+            // The buffer: what is queued ahead of the device. A low-latency stream defaults to a burst or two (a few
+            // ms): any delay of the game's audio thread (busy CPU, e.g. while a video plays) would run it dry, so it
+            // starts at 2 bursts and at least 30 ms (it was 64 ms: that much later sound on every phone). A normal
+            // stream takes a whole burst at a time (tens of ms): one burst and 20 ms more (it was two bursts). On
+            // underruns it grows (Play), as far as the stream allows.
+            const int32_t cap = AAudioStream_getBufferCapacityInFrames(best);
+            const int32_t burst = AAudioStream_getFramesPerBurst(best);
+            const bool low = AAudioStream_getPerformanceMode(best) == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY;
+            const int32_t want = low ? std::max(2 * burst, rate_ * 30 / 1000) : burst + rate_ * 20 / 1000;
+            AAudioStream_setBufferSizeInFrames(best, std::min(want, cap));
+            xruns_seen_ = AAudioStream_getXRunCount(best);
+            LOGI(kTag, "AAudio stream: %d Hz%s, burst %d frames (%.1f ms), buffer %d of %d frames (%.1f ms), %s, %s",
+                 rate_, rate_ != kSampleRate ? " (resampled from 48000)" : "", burst, burst * 1000.0 / rate_,
+                 AAudioStream_getBufferSizeInFrames(best), cap, AAudioStream_getBufferSizeInFrames(best) * 1000.0 / rate_,
+                 low ? "low latency" : "normal (low latency refused by the phone)",
+                 AAudioStream_getSharingMode(best) == AAUDIO_SHARING_MODE_EXCLUSIVE ? "exclusive" : "shared");
         }
 #endif
         return true;
@@ -162,8 +208,7 @@ private:
             const size_t frames = b->data_size / (sizeof(int16_t) * size_t(channels_));
             const int16_t* pcm = ToStereo(static_cast<const int16_t*>(b->data), frames);
             Report(pcm, frames);
-            Play(pcm, frames);
-            written_ += frames;
+            written_ += Play(pcm, frames);  // in the stream's frames (its rate)
             bool now_released = false;
             {
                 std::lock_guard<std::mutex> lk(m_);
@@ -212,7 +257,7 @@ private:
             }
             const auto now = std::chrono::steady_clock::now();
             int64_t read;
-            int32_t burst, buffer;
+            int32_t burst, buffer, rate;
             {
                 // The worker thread may replace the stream (Reopen): read it under the lock. No stream: the
                 // accepted buffers are released at once (Play consumes the samples in real time meanwhile).
@@ -228,6 +273,7 @@ private:
                     if (n) Released(n);
                     continue;
                 }
+                rate = rate_;
                 burst = std::max<int32_t>(1, AAudioStream_getFramesPerBurst(stream_));
                 buffer = std::max<int32_t>(burst, AAudioStream_getBufferSizeInFrames(stream_));
                 read = int64_t(stream_base_) + AAudioStream_getFramesRead(stream_);
@@ -237,7 +283,7 @@ private:
                 last_change = now;
             }
             const double since = std::chrono::duration<double>(now - last_change).count();
-            const double pos = double(read) + std::min(double(burst), since * kSampleRate);
+            const double pos = double(read) + std::min(double(burst), since * rate);
             int n = 0;
             {
                 std::lock_guard<std::mutex> lk(m_);
@@ -312,9 +358,16 @@ private:
         }
     }
 
-    void Play(const int16_t* pcm, size_t frames) {
+    // Plays 48 kHz stereo samples; returns how many frames that was at the stream's rate (written_ counts those).
+    uint64_t Play(const int16_t* pcm, size_t frames) {
+        uint64_t out_frames = frames;
 #if defined(__ANDROID__)
         if (!stream_) Reopen("no stream");  // a reopen that failed earlier: tried again now and then
+        if (stream_ && rate_ != kSampleRate) {
+            pcm = Resample(pcm, frames, &frames);
+            out_frames = frames;
+        }
+        const size_t total = frames;
         while (stream_ && frames) {
             aaudio_result_t n = AAudioStream_write(stream_, pcm, int32_t(frames), 100'000'000);
             if (n >= 0) {
@@ -330,12 +383,71 @@ private:
             // replaced as well, once in a while.
             if (!Reopen(AAudio_convertResultToText(n))) break;
         }
+        if (stream_) GrowOnUnderrun();
+        // Frames not written: consumed in real time below, at the rate they were converted to.
+        if (frames && total)
+            std::this_thread::sleep_for(
+                std::chrono::nanoseconds(uint64_t(frames) * 1'000'000'000ull / uint64_t(std::max(1, rate_))));
+        return out_frames;
 #endif
         (void)pcm;
         // No stream (null sink, or a write that failed): the samples are consumed in real time, so the game's audio
         // thread keeps its pace. Returning at once made it hand over buffers as fast as it could (a busy thread).
         if (frames) std::this_thread::sleep_for(std::chrono::microseconds(frames * 1'000'000 / kSampleRate));
+        return out_frames;
     }
+
+#if defined(__ANDROID__)
+    // 48 kHz -> the stream's rate, linear interpolation between neighbouring frames (the position and the last frame
+    // carried over from buffer to buffer).
+    int32_t rate_ = kSampleRate;
+    double resample_pos_ = 0;  // in input frames, from the previous buffer's last frame (-1 .. 0 = between them)
+    int16_t resample_prev_[2] = {0, 0};
+    std::vector<int16_t> resampled_;
+    const int16_t* Resample(const int16_t* in, size_t frames, size_t* out_frames) {
+        const double step = double(kSampleRate) / double(rate_);
+        resampled_.clear();
+        resampled_.reserve(size_t(double(frames) / step + 4) * 2);
+        double t = resample_pos_;
+        auto at = [&](long i, int c) -> int { return i < 0 ? resample_prev_[c] : in[size_t(i) * 2 + size_t(c)]; };
+        while (frames && t <= double(frames) - 1.0) {
+            const long i = long(std::floor(t));
+            const double f = t - double(i);
+            for (int c = 0; c < 2; c++) {
+                const int a = at(i, c), b = i + 1 < long(frames) ? at(i + 1, c) : a;
+                resampled_.push_back(int16_t(std::lround(a + (b - a) * f)));
+            }
+            t += step;
+        }
+        if (frames) {
+            resample_pos_ = t - double(frames);  // relative to this buffer's last frame, which becomes "previous"
+            resample_prev_[0] = in[(frames - 1) * 2];
+            resample_prev_[1] = in[(frames - 1) * 2 + 1];
+        }
+        *out_frames = resampled_.size() / 2;
+        return resampled_.data();
+    }
+    // Underruns (the device found the buffer empty: a click or a gap): the buffer grows by a burst (at least 5 ms),
+    // up to the stream's capacity and 120 ms.
+    int32_t xruns_seen_ = 0;
+    int grows_logged_ = 0;
+    void GrowOnUnderrun() {
+        const int32_t xr = AAudioStream_getXRunCount(stream_);
+        if (xr <= xruns_seen_) {
+            xruns_seen_ = std::max(xruns_seen_, xr);
+            return;
+        }
+        xruns_seen_ = xr;
+        const int32_t size = AAudioStream_getBufferSizeInFrames(stream_);
+        const int32_t limit = std::min(AAudioStream_getBufferCapacityInFrames(stream_), rate_ * 120 / 1000);
+        if (size >= limit) return;
+        const int32_t grow = std::max(AAudioStream_getFramesPerBurst(stream_), rate_ * 5 / 1000);
+        AAudioStream_setBufferSizeInFrames(stream_, std::min(limit, size + grow));
+        if (grows_logged_++ < 8)
+            LOGI(kTag, "audio underrun (%d so far): stream buffer %.1f -> %.1f ms", xr, size * 1000.0 / rate_,
+                 AAudioStream_getBufferSizeInFrames(stream_) * 1000.0 / rate_);
+    }
+#endif
 
 #if defined(__ANDROID__)
     // Closes the stream and opens a new one on the current output device, at most every 500 ms (a device with no

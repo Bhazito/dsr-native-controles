@@ -208,6 +208,8 @@ bool GuestRangeValidSlow(uint64_t addr, size_t size, GuestRangeCache* cache);
 // pools created / destroyed, cache entries replaced by another pool's.
 void TakeGuestRangeStats(uint64_t* slow, uint64_t* outside, size_t* pools, size_t* blocks, uint64_t* added,
                          uint64_t* removed, uint64_t* evicted);
+// Cached entries carried over / dropped when pools were destroyed (only those overlapping them are dropped).
+void TakeGuestRangeKeepStats(uint64_t* kept, uint64_t* dropped);
 GuestRangeCache* NewGuestRangeCache();
 inline bool GuestRangeValid(uint64_t addr, size_t size) {
     static thread_local GuestRangeCache* cache = nullptr;

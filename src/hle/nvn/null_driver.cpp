@@ -223,6 +223,20 @@ void PoolBuilderSetStorage(void* b, void* mem, size_t size) {
 }
 std::mutex g_pool_range_mutex;
 std::map<uintptr_t, size_t> g_pool_ranges;  // storage base -> size
+// The memory that left the pool list, by the version it was removed under (g_pool_range_mutex): a thread that
+// sees the version change drops only the cached blocks that overlapped it and keeps the rest. Destroying a few
+// hundred pools at once (a level's assets unloaded) emptied every thread's cache, and the render thread then
+// spent ~50 ms finding its pools again. A thread more than kRemovedLog versions behind starts over.
+struct RemovedRange {
+    uint64_t version;
+    uintptr_t lo, hi;
+};
+constexpr size_t kRemovedLog = 4096;
+RemovedRange g_removed_log[kRemovedLog];
+void LogRemoved(uintptr_t lo, uintptr_t hi) {  // g_pool_range_mutex held
+    const uint64_t v = ++g_pool_ranges_version;
+    g_removed_log[v % kRemovedLog] = {v, lo, hi};
+}
 
 bool PoolInitialize(void* pool, const void* b) {
     MemoryPoolState s = g_pool_builders.Copy(b);
@@ -231,7 +245,8 @@ bool PoolInitialize(void* pool, const void* b) {
         std::lock_guard<std::mutex> lk(g_pool_range_mutex);
         auto [it, fresh] = g_pool_ranges.try_emplace(reinterpret_cast<uintptr_t>(s.storage), s.size);
         if (!fresh && it->second != s.size) {  // re-created at the same address without being destroyed
-            if (s.size < it->second) g_pool_ranges_version++;
+            if (s.size < it->second)
+                LogRemoved(it->first + s.size, it->first + it->second);
             it->second = s.size;
         }
         // A new pool leaves every cached answer true: only the pool list is refreshed (on a thread's next miss),
@@ -244,8 +259,11 @@ void PoolFinalize(void* pool) {
     MemoryPoolState s = g_pools.Copy(pool);
     if (s.storage) {
         std::lock_guard<std::mutex> lk(g_pool_range_mutex);
-        g_pool_ranges.erase(reinterpret_cast<uintptr_t>(s.storage));
-        g_pool_ranges_version++;
+        const auto it = g_pool_ranges.find(reinterpret_cast<uintptr_t>(s.storage));
+        if (it != g_pool_ranges.end()) {
+            LogRemoved(it->first, it->first + it->second);
+            g_pool_ranges.erase(it);
+        }
         g_pool_removed_stat.fetch_add(1, std::memory_order_relaxed);
     }
     g_pools.Erase(pool);
@@ -762,7 +780,7 @@ void CheckWatchedTextures() {
     }
 }
 
-std::atomic<uint64_t> g_range_slow{0}, g_range_outside{0};
+std::atomic<uint64_t> g_range_slow{0}, g_range_outside{0}, g_range_kept{0}, g_range_dropped{0};
 std::atomic<size_t> g_range_merged{0};  // the pools merged into contiguous blocks (last rebuild)
 void TakeGuestRangeStats(uint64_t* slow, uint64_t* outside, size_t* pools, size_t* blocks, uint64_t* added,
                          uint64_t* removed, uint64_t* evicted) {
@@ -778,8 +796,49 @@ void TakeGuestRangeStats(uint64_t* slow, uint64_t* outside, size_t* pools, size_
     std::lock_guard<std::mutex> lk(g_pool_range_mutex);
     *pools = g_pool_ranges.size();
 }
+void TakeGuestRangeKeepStats(uint64_t* kept, uint64_t* dropped) {
+    *kept = g_range_kept.exchange(0, std::memory_order_relaxed);
+    *dropped = g_range_dropped.exchange(0, std::memory_order_relaxed);
+}
 // One per thread that checks game memory, kept for the thread's life (a few threads: 320 KB each).
 GuestRangeCache* NewGuestRangeCache() { return new GuestRangeCache(); }
+
+// The pool list went from version `from` to `to` (memory removed): entries of this thread's cache found under
+// `from` that overlap none of the removed ranges are still inside registered memory and are carried over to
+// `to`; the rest are dropped. g_pool_range_mutex held.
+static void KeepCachedBlocks(GuestRangeCache* cache, uint64_t from, uint64_t to) {
+    if (to < from || to - from >= kRemovedLog) return;  // too far behind: every entry is found again
+    thread_local std::vector<std::pair<uintptr_t, uintptr_t>> removed;
+    removed.clear();
+    for (uint64_t v = from + 1; v <= to; v++) {
+        const RemovedRange& r = g_removed_log[v % kRemovedLog];
+        if (r.version != v) return;
+        removed.push_back({r.lo, r.hi});
+    }
+    std::sort(removed.begin(), removed.end());
+    // Running maximum of the ends: the ranges before an entry's end that reach past its start overlap it.
+    thread_local std::vector<uintptr_t> max_hi;
+    max_hi.resize(removed.size());
+    uintptr_t m = 0;
+    for (size_t i = 0; i < removed.size(); i++) max_hi[i] = m = std::max(m, removed[i].second);
+    const uint32_t f = uint32_t(from), t = uint32_t(to);
+    size_t kept = 0, dropped = 0;
+    for (int i = 0; i < GuestRangeCache::kEntries; i++) {
+        if (!cache->hi[i] || cache->version[i] != f) continue;
+        // The last removed range starting before this entry's end.
+        const auto it = std::lower_bound(removed.begin(), removed.end(), std::make_pair(cache->hi[i], uintptr_t(0)));
+        const size_t k = size_t(it - removed.begin());
+        if (k > 0 && max_hi[k - 1] > cache->lo[i]) {
+            cache->hi[i] = 0;
+            dropped++;
+        } else {
+            cache->version[i] = t;
+            kept++;
+        }
+    }
+    g_range_kept.fetch_add(kept, std::memory_order_relaxed);
+    g_range_dropped.fetch_add(dropped, std::memory_order_relaxed);
+}
 
 bool GuestRangeValidSlow(uint64_t addr, size_t size, GuestRangeCache* cache) {
     g_range_slow.fetch_add(1, std::memory_order_relaxed);
@@ -791,13 +850,16 @@ bool GuestRangeValidSlow(uint64_t addr, size_t size, GuestRangeCache* cache) {
     };
     thread_local uint64_t cached_version = 0, cached_added = ~uint64_t(0);
     thread_local std::vector<Range> ranges;
+    // Memory removed since the list was rebuilt: a destroyed pool no longer rebuilds the list (~6,000 pools, once
+    // per pool when the game unloads hundreds at once); answers that touch one of these rebuild it first.
+    constexpr size_t kMaxPending = 64;
+    thread_local std::vector<Range> pending;
     if (addr + size < addr) return false;
-    const uint64_t version = g_pool_ranges_version.load(std::memory_order_acquire);
-    const uint64_t added = g_pool_ranges_added.load(std::memory_order_acquire);
-    if (version != cached_version || added != cached_added) {
-        std::lock_guard<std::mutex> lk(g_pool_range_mutex);
+    const uintptr_t lo = uintptr_t(addr), hi = uintptr_t(addr + size);
+    auto rebuild = [&] {  // g_pool_range_mutex held
         cached_added = g_pool_ranges_added.load(std::memory_order_relaxed);
         ranges.clear();
+        pending.clear();
         // The game places thousands of pools back to back in a few large heap blocks: touching or overlapping
         // pools are merged, so one cache entry covers a whole block (a range spanning two adjacent pools is
         // still inside guest memory the game registered).
@@ -807,28 +869,69 @@ bool GuestRangeValidSlow(uint64_t addr, size_t size, GuestRangeCache* cache) {
             else ranges.push_back({b, e});
         }
         g_range_merged.store(ranges.size(), std::memory_order_relaxed);
-        cached_version = g_pool_ranges_version.load(std::memory_order_relaxed);
+    };
+    const uint64_t version = g_pool_ranges_version.load(std::memory_order_acquire);
+    const uint64_t added = g_pool_ranges_added.load(std::memory_order_acquire);
+    if (version != cached_version || added != cached_added) {
+        std::lock_guard<std::mutex> lk(g_pool_range_mutex);
+        const uint64_t old_version = cached_version;
+        const uint64_t now_version = g_pool_ranges_version.load(std::memory_order_relaxed);
+        if (old_version && now_version != old_version) KeepCachedBlocks(cache, old_version, now_version);
+        bool full = !old_version || g_pool_ranges_added.load(std::memory_order_relaxed) != cached_added ||
+                    now_version < old_version || now_version - old_version >= kRemovedLog;
+        if (!full) {
+            for (uint64_t v = old_version + 1; v <= now_version && !full; v++) {
+                const RemovedRange& rr = g_removed_log[v % kRemovedLog];
+                if (rr.version != v || pending.size() >= kMaxPending) full = true;
+                else pending.push_back({rr.lo, rr.hi});
+            }
+        }
+        if (full) rebuild();
+        cached_version = now_version;
     }
-    const uintptr_t lo = uintptr_t(addr), hi = uintptr_t(addr + size);
-    // The last pool starting at or below addr.
-    size_t l = 0, r = ranges.size();
-    while (l < r) {
-        const size_t m = (l + r) / 2;
-        if (ranges[m].lo <= lo) l = m + 1;
-        else r = m;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        // The last pool starting at or below addr.
+        size_t l = 0, r = ranges.size();
+        while (l < r) {
+            const size_t m = (l + r) / 2;
+            if (ranges[m].lo <= lo) l = m + 1;
+            else r = m;
+        }
+        if (l == 0 || hi > ranges[l - 1].hi) {
+            g_range_outside.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        Range p = ranges[l - 1];
+        // Narrow the block to the part between removed ranges; one that overlaps the question means the list is
+        // out of date there: rebuild it and look again.
+        bool touched = false;
+        for (const Range& d : pending) {
+            if (d.hi <= p.lo || d.lo >= p.hi) continue;
+            if (d.hi <= lo) p.lo = std::max(p.lo, d.hi);
+            else if (d.lo >= hi) p.hi = std::min(p.hi, d.lo);
+            else {
+                touched = true;
+                break;
+            }
+        }
+        if (touched) {
+            if (attempt == 0) {
+                std::lock_guard<std::mutex> lk(g_pool_range_mutex);
+                rebuild();
+                cached_version = g_pool_ranges_version.load(std::memory_order_relaxed);
+                continue;
+            }
+            return false;
+        }
+        const unsigned slot = GuestRangeCache::Slot(lo);
+        if (cache->hi[slot] && cache->version[slot] == uint32_t(cached_version))
+            g_range_evicted.fetch_add(1, std::memory_order_relaxed);
+        cache->lo[slot] = p.lo;
+        cache->hi[slot] = p.hi;
+        cache->version[slot] = uint32_t(cached_version);
+        return true;
     }
-    if (l == 0 || hi > ranges[l - 1].hi) {
-        g_range_outside.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-    const Range& p = ranges[l - 1];
-    const unsigned slot = GuestRangeCache::Slot(lo);
-    if (cache->hi[slot] && cache->version[slot] == uint32_t(cached_version))
-        g_range_evicted.fetch_add(1, std::memory_order_relaxed);
-    cache->lo[slot] = p.lo;
-    cache->hi[slot] = p.hi;
-    cache->version[slot] = uint32_t(cached_version);
-    return true;
+    return false;
 }
 
 TexRef MakeTexRef(const void* nvn_texture) {

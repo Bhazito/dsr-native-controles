@@ -209,6 +209,79 @@ void ApplyGrazeFix(Runtime& rt, float* graze) {
     LOGI("hooks", "sprint frame-rate fix: the wall check and its slow-down follow the time step");
 }
 
+// Camera pitch ease (issue #117: the camera snaps when the stick is pushed diagonally at 60 fps). Every update the
+// camera's pitch (+0x140) moves toward its target by a fixed fraction, +0x238 (0.06: both camera constructors set
+// it, nothing changes it): pitch += (target - pitch) * 0.06, with no time step, so at 60 fps it closed the gap twice
+// as fast per second as the game meant (at 30), and the vertical part of a diagonal push jumped into place. The
+// fraction now comes from the scratch page, set every frame to 1 - (1 - 0.06)^(30 step): the same ease per second at
+// every frame rate (exactly the game's at 30). Two places (the pitch rising and falling), the same code in 1.0.0 and
+// 1.0.3: 
+//   ldr s3,[x20,#0x238] / fmul s3,s3,s0 / fadd s0,s2,s3        -> adrp x8,scratch / ldr s3,[x8,#lo] / fmadd s0,s3,s0,s2
+//     (x8 is set again two instructions later)
+//   ldr s3,[x20,#0x238] / csel x10,x8,x10,mi / ldr s0,[x10] / fsub s0,s0,s2 / fmul s3,s0,s3 / fadd s0,s2,s3
+//                       -> csel / ldr s0,[x10] / adrp x10,scratch / ldr s3,[x10,#lo] / fsub / fmadd s0,s0,s3,s2
+//     (x10 only held the address just loaded from; the loads leave the flags the csel uses alone)
+struct CameraEaseFix {
+    const char* build_id;
+    uint64_t rise, fall;
+};
+const CameraEaseFix kCameraEaseFixes[] = {
+    {"5a797a3a", 0xb16cc, 0xb2268},
+    {"6569410c", 0xaf064, 0xaf0d8},
+    {"df3766a2", 0xaf064, 0xaf0d8},
+};
+float* g_camera_ease = nullptr;
+constexpr float kCameraEase = 0.06f;
+
+void SetCameraEase(float step) {
+    if (!g_camera_ease || !(step > 0.0f)) return;
+    *g_camera_ease = 1.0f - std::pow(1.0f - kCameraEase, 30.0f * step);
+}
+
+void ApplyCameraEaseFix(Runtime& rt, float* ease) {
+    const CameraEaseFix* f = nullptr;
+    for (const CameraEaseFix& c : kCameraEaseFixes)
+        if (rt.main_nso.build_id_hex.rfind(c.build_id, 0) == 0) f = &c;
+    if (!f) return;
+    const uintptr_t at = reinterpret_cast<uintptr_t>(ease);
+    const uint32_t lo = uint32_t(at & 0xfff);
+    auto ldr_s3 = [&](int base) { return 0xBD400000u | ((lo / 4) << 10) | (uint32_t(base) << 5) | 3u; };
+    struct P { uint64_t at; uint32_t from, to; };
+    const std::vector<P> p = {
+        {f->rise, 0xBD423A83, rt.main.EncodeAdrp(f->rise, 8, at)},
+        {f->rise + 4, 0x1E200863, ldr_s3(8)},
+        {f->rise + 8, 0x1E232840, 0x1F000860},  // fmadd s0, s3, s0, s2
+        {f->fall, 0xBD423A83, 0x9A8A410A},       // csel x10, x8, x10, mi
+        {f->fall + 4, 0x9A8A410A, 0xBD400140},   // ldr s0, [x10]
+        {f->fall + 8, 0xBD400140, rt.main.EncodeAdrp(f->fall + 8, 10, at)},
+        {f->fall + 12, 0x1E223800, ldr_s3(10)},
+        {f->fall + 16, 0x1E230803, 0x1E223800},  // fsub s0, s0, s2
+        {f->fall + 20, 0x1E232840, 0x1F030800},  // fmadd s0, s0, s3, s2
+    };
+    for (const P& x : p) {
+        const uint32_t* w = reinterpret_cast<const uint32_t*>(rt.main.base() + x.at);
+        if (*w != x.from) {
+            LOGW("hooks", "camera ease fix not applied: main+0x%lx is %08x, expected %08x", (unsigned long)x.at, *w,
+                 x.from);
+            return;
+        }
+    }
+    *ease = kCameraEase;
+    std::string err;
+    size_t done = 0;
+    for (const P& x : p) {
+        if (!rt.main.PatchInstruction(x.at, x.from, x.to, &err)) break;
+        ++done;
+    }
+    if (done != p.size()) {
+        for (size_t i = done; i-- > 0;) rt.main.PatchInstruction(p[i].at, p[i].to, p[i].from, &err);
+        LOGW("hooks", "camera ease fix not applied (%s)", err.c_str());
+        return;
+    }
+    g_camera_ease = ease;
+    LOGI("hooks", "camera ease fix: the camera's pitch eases toward its aim at the same speed at every frame rate");
+}
+
 // Performance mode: low-quality effects, 1024x1024 shadow maps (see GameBuild); the menu also sets render scale 0.75.
 // Each part is checked before it is changed and is skipped (logged) if the game's code or data is not as expected.
 void ApplyPerformanceMode(Runtime& rt, const GameBuild& b) {
@@ -817,6 +890,7 @@ void FrameLimiter(uint8_t* self, int /*fps*/) {
     if (g_game_step) {
         *g_game_step = float(std::clamp(seconds, 1.0 / fastest, 1.0 / slowest));
         SetGrazeFactors(*g_game_step);
+        SetCameraEase(*g_game_step);
     }
     *reinterpret_cast<int64_t*>(self + b.last_tick) = hle::os::NowTicks();
     self[b.skip_active] = 0;
@@ -1091,6 +1165,7 @@ void InstallGameHooks() {
         if (ok) {
             g_game_step = step;
             ApplyGrazeFix(rt, step + 1);
+            ApplyCameraEaseFix(rt, step + 4);
             if (rt.config.dynamic_fps)
                 LOGI("hooks", "frame rate: own frame limiter, fps auto (60 / 30 / 20 fps, not below %d; changeable in game), "
                      "game time step follows the frame time", MinFps());
