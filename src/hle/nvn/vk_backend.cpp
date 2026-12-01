@@ -1668,6 +1668,7 @@ public:
             frame_h_ = src->height;
             if (swapchain_) swapchain_dirty_ = true;
         }
+        if (swapchain_ && WantFifoHold() != fifo_hold_) swapchain_dirty_ = true;  // the 30 cap was set or lifted
         if (!EnsureSwapchain()) return;
         // Acquire, copy and present run on the recorder after this frame's commands; the render thread goes on.
         BeginCommands();
@@ -2350,7 +2351,9 @@ private:
     // newest frame reported shown, `span` refreshes per frame further on, less half a refresh. Android does not show
     // it before then, and the margin is whole (see FeedDisplayMargin). At 60 fps on 60 Hz this was worse: the next
     // frame, presented 17 ms later while the GPU is 25 ms deep, replaced the held one in the mailbox; with two or
-    // more refreshes a frame the next one comes a whole frame period later than a frame can be held.
+    // more refreshes a frame the next one comes a whole frame period later than a frame can be held. (Not so: a frame
+    // is handed over ~25 ms before the GPU is done, and held frames were replaced at 30 fps too: held only in FIFO,
+    // see WantFifoHold.)
     uint32_t anchor_id_ = 0;
     uint64_t anchor_ns_ = 0;
     static constexpr int kPinned = 64;
@@ -2419,7 +2422,7 @@ private:
             chain_id_ = 0;
             return uint64_t(0);
         };
-        if (pin_off_ || !display_timing_ || !mailbox_ || !dsr::GetRuntime().config.mailbox_pacing) return off();
+        if (pin_off_ || !display_timing_ || !fifo_hold_ || !dsr::GetRuntime().config.mailbox_pacing) return off();
         int64_t vs, vp;
         if (!g_vsync.Get(&vs, &vp) || vp <= 0) return off();
         const double period = 1e9 / std::max(1, dsr::FrameRateNow());
@@ -3221,10 +3224,21 @@ private:
         LOGI(kTag, "window frame rate set to %.0f fps (fixed source): %s", fps, r == 0 ? "ok" : "refused");
     }
     // `present_mode` setting. FIFO is the only mode every device must offer, so it is the fallback.
+    // 30 fps with mailbox and synced pacing: the swapchain is FIFO instead, and each frame is held to its refresh
+    // (PinnedPresentTime). In mailbox a held frame waits in the queue from its present (handed over ~25 ms before
+    // the GPU is done) until its refresh, longer than a frame period once frames aim a refresh early, and the next
+    // present replaced it: up to 121 frames a 10 s never shown, 30 fps on the counter and ~20 on screen (Thor 14:39
+    // log). FIFO never replaces a frame; the frame limiter keeps one frame in it at a time, so it adds no backlog.
+    bool WantFifoHold() const {
+        const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+        return c.present_mode == "mailbox" && c.mailbox_pacing && !c.dynamic_fps && !c.unlocked_fps &&
+               dsr::FixedFps(c) <= 30;
+    }
+    bool fifo_hold_ = false;  // the swapchain is FIFO for that (WantFifoHold when it was made)
     VkPresentModeKHR ChoosePresentMode() {
         const std::string& want = dsr::GetRuntime().config.present_mode;
         VkPresentModeKHR m = VK_PRESENT_MODE_FIFO_KHR;
-        if (want == "mailbox") m = VK_PRESENT_MODE_MAILBOX_KHR;
+        if (want == "mailbox" && !WantFifoHold()) m = VK_PRESENT_MODE_MAILBOX_KHR;
         else if (want == "immediate") m = VK_PRESENT_MODE_IMMEDIATE_KHR;
         else if (want == "fifo_relaxed") m = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
         else if (want != "fifo") LOGW(kTag, "present_mode '%s' not recognised: using fifo", want.c_str());
@@ -3254,7 +3268,7 @@ private:
         }
         return m;
     }
-    bool present_mode_logged_ = false;
+    bool present_mode_logged_ = false, fifo_hold_logged_ = false;
     bool EnsureSwapchain() {
         void* w = dsr::video::GetNativeWindow();
         if (w != window_) {
@@ -3360,7 +3374,14 @@ private:
         }
         swapchain_ = sc;
         swapchain_dirty_ = false;
-        mailbox_ = ci.presentMode == VK_PRESENT_MODE_MAILBOX_KHR && dsr::GetRuntime().config.mailbox_pacing;
+        fifo_hold_ = ci.presentMode == VK_PRESENT_MODE_FIFO_KHR && WantFifoHold();
+        if (fifo_hold_ != fifo_hold_logged_) {
+            fifo_hold_logged_ = fifo_hold_;
+            if (fifo_hold_) LOGI(kTag, "present mode: fifo while the frame rate is capped at 30 (each frame held to its refresh)");
+            else LOGI(kTag, "present mode: back to %s", dsr::GetRuntime().config.present_mode.c_str());
+        }
+        // Synced pacing (display timing, the limiter on the refresh grid) for mailbox, and for the FIFO of a 30 cap.
+        mailbox_ = (ci.presentMode == VK_PRESENT_MODE_MAILBOX_KHR || fifo_hold_) && dsr::GetRuntime().config.mailbox_pacing;
         if (mailbox_) g_vsync.Start();
         sc_extent_ = extent;
         sc_format_ = fmt.format;
