@@ -1629,6 +1629,7 @@ public:
         std::lock_guard<std::mutex> lk(m_);
         if (Lost() || !EnsureDevice()) return;
         hud_menu_seen_ = false;
+        frame_world_draws_ = 0;
         hud_prev_group_ = -1;
         hud_prev_vs_ = 0;
         FinishUploads();
@@ -6643,10 +6644,11 @@ private:
                 }
             }
         }
+        if (depth && depth->width >= 256 && (st_.depth.depth_test || st_.depth.depth_write)) frame_world_draws_++;
         // The player's HUD layout: a 2D draw whose triangles belong to different zones is drawn in pieces (HudSplit).
         // The game's frame buffers are 1920x1080 (the docked limit) with the game drawing into the render size's
         // corner: at 100% the frame is larger than the render size (only the sharp image, below 100%, is that size).
-        if (dsr::hud::Active() && !hud_splitting_ && !colors.empty() && colors[0] &&
+        if (dsr::hud::Active() && HudInWorld() && !hud_splitting_ && !colors.empty() && colors[0] &&
             int(colors[0]->height) >= dsr::GetRuntime().config.render_height &&
             int(colors[0]->width) >= dsr::GetRuntime().config.render_width && HudSplit(p, vin))
             return;
@@ -7285,7 +7287,7 @@ private:
         }
         // The player's HUD layout (settings hud_pos_*, "Edit HUD" in the settings menu): the zone a HUD draw is in
         // moves and grows by its viewport and scissor, in the frame's own size (the sharp image scaling follows).
-        if (dsr::hud::Active() && int(dyn_extent.height) >= dsr::GetRuntime().config.render_height &&
+        if (dsr::hud::Active() && HudInWorld() && int(dyn_extent.height) >= dsr::GetRuntime().config.render_height &&
             int(dyn_extent.width) >= dsr::GetRuntime().config.render_width && (!hud_box_w_ || hud_boxed_now))
             HudLayoutApply(p, vin,
                            VkExtent2D{uint32_t(dsr::GetRuntime().config.render_width),
@@ -9551,6 +9553,11 @@ private:
         return true;
     }
     std::unordered_set<uint64_t> hud_menu_logged_;
+    // The player's HUD layout is for play only: loading screens and the title screen draw no 3D world (no
+    // depth-tested draws into a full-size depth buffer) and their text and effects, some in the corner zones, were
+    // moved and bunched up. The HUD comes after the world in a frame, so the count is known by then.
+    uint64_t frame_world_draws_ = 0;
+    bool HudInWorld() const { return frame_world_draws_ >= 64; }
     // Counts a 2D HUD draw that stays where the game puts it (kind 0: its vertices cannot be read, 1: in no zone, 2:
     // drawn after a full-screen draw) and logs the first few different ones: what they are decides whether
     // letters are being left behind.
