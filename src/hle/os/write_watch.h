@@ -39,4 +39,18 @@ struct WatchStats {
 };
 WatchStats WatchTakeStats();
 
+// Read watch (diagnostics, the brightness investigation): who reads the game memory a few small GPU results are
+// written back to. ReadWatchArm makes the page holding [p, p + size) inaccessible (one page; up to 16 at a time);
+// the first access to it faults once, is recorded (program counter, return address, address, thread) and the page
+// made accessible again until it is armed again. Our own writes to an armed page are announced with
+// ReadWatchBeforeWrite. ReadWatchTake hands over the recorded accesses.
+struct ReadWatchHit {
+    uintptr_t pc = 0, lr = 0, addr = 0;
+    int tid = 0;
+    bool in_range = false;  // inside [p, p + size), not just the same page
+};
+bool ReadWatchArm(const void* p, size_t size);
+void ReadWatchBeforeWrite(const void* p, size_t size);
+size_t ReadWatchTake(ReadWatchHit* out, size_t max, uint64_t* lost);
+
 }  // namespace dsr::hle::os

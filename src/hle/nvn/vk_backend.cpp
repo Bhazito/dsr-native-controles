@@ -60,6 +60,7 @@
 #include "runtime/runtime.h"
 #include "hle/nvn/layout.h"
 #include "hle/nvn/hud_layout.h"
+#include "hle/os/write_watch.h"
 #include "hle/os/os.h"
 #include "hle/os/write_watch.h"
 #include "hle/nvn/shader/translator.h"
@@ -5296,9 +5297,19 @@ private:
                 const TextureLayout layout = ComputeLayout(rb.tex);
                 if (layout.levels.empty() || !GuestRangeValid(rb.dst, layout.levels[0].offset + layout.levels[0].size))
                     continue;
-                WriteLevelRegion(reinterpret_cast<uint8_t*>(rb.dst) + layout.levels[0].offset, layout.levels[0],
+                // Brightness investigation (detailed diagnostic files): who reads the R32F light-adaptation results
+                // written back here (ReportReadWatch). The page is opened before our write and closed after it.
+                const bool watch_reads = rb.tex.format == 10 && rb.row * rb.rows <= 4096 &&
+                                         dsr::GetRuntime().config.detailed_logs;
+                uint8_t* const level_dst = reinterpret_cast<uint8_t*>(rb.dst) + layout.levels[0].offset;
+                if (watch_reads) dsr::hle::os::ReadWatchBeforeWrite(level_dst, layout.levels[0].size);
+                WriteLevelRegion(level_dst, layout.levels[0],
                                  layout.linear, 0, 0, 0, uint32_t(rb.row), uint32_t(rb.rows), 1, sl.ptr + rb.off, rb.row,
                                  rb.row * rb.rows);
+                if (watch_reads) {
+                    read_watch_addrs_.insert(uintptr_t(level_dst));
+                    if (!dsr::hle::os::ReadWatchArm(level_dst, layout.levels[0].size)) read_watch_refused_++;
+                }
                 rt_writebacks_++;
                 if (rb.tex.format == 10 && rb.row * rb.rows <= 4096) {  // R32F luminance / exposure (diagnostics)
                     static std::chrono::steady_clock::time_point last;
@@ -5804,6 +5815,58 @@ private:
     uint64_t readbacks_done_ = 0, readbacks_recorded_ = 0, rt_writebacks_ = 0, reports_done_ = 0;
     float tone_exp_min_ = 1e30f, tone_exp_max_ = -1e30f, tone_exp_last_ = 0;  // the game's c3[56].z (report)
     uint64_t tone_exp_n_ = 0;
+    // Read watch report: accesses to the written-back R32F results, by code address, every 10 s.
+    std::set<uintptr_t> read_watch_addrs_;
+    uint64_t read_watch_refused_ = 0;
+    static std::string CodeLabel(uintptr_t a) {
+        if (!a) return "?";
+        const loader::Module& m = dsr::GetRuntime().main;
+        char buf[160];
+        if (m.base() && m.Contains(a)) {
+            snprintf(buf, sizeof(buf), "main+0x%lx", (unsigned long)(a - m.base()));
+            return buf;
+        }
+        Dl_info info{};
+        if (dladdr(reinterpret_cast<void*>(a), &info) && info.dli_fname) {
+            const char* file = strrchr(info.dli_fname, '/');
+            file = file ? file + 1 : info.dli_fname;
+            snprintf(buf, sizeof(buf), "%s+0x%lx%s%s", file, (unsigned long)(a - uintptr_t(info.dli_fbase)),
+                     info.dli_sname ? " " : "", info.dli_sname ? info.dli_sname : "");
+            return buf;
+        }
+        snprintf(buf, sizeof(buf), "0x%lx", (unsigned long)a);
+        return buf;
+    }
+    void ReportReadWatch() {
+        if (read_watch_addrs_.empty()) return;
+        dsr::hle::os::ReadWatchHit hits[256];
+        uint64_t lost = 0;
+        const size_t n = dsr::hle::os::ReadWatchTake(hits, 256, &lost);
+        std::map<std::tuple<uintptr_t, uintptr_t, bool>, std::pair<int, uintptr_t>> by_code;  // -> count, an address
+        for (size_t i = 0; i < n; i++) {
+            auto& e = by_code[{hits[i].pc, hits[i].lr, hits[i].in_range}];
+            e.first++;
+            e.second = hits[i].addr;
+        }
+        std::string s;
+        for (const auto& [k, v] : by_code) {
+            char b[64];
+            snprintf(b, sizeof(b), " x%d @%lx%s]", v.first, (unsigned long)v.second,
+                     std::get<2>(k) ? "" : " (same page, outside the texture)");
+            s += " [" + CodeLabel(std::get<0>(k)) + " from " + CodeLabel(std::get<1>(k)) + b;
+        }
+        std::string where;
+        for (uintptr_t a : read_watch_addrs_) {
+            char b[32];
+            snprintf(b, sizeof(b), " @%lx", (unsigned long)a);
+            where += b;
+        }
+        LOGI(kTag, "read watch (last 10 s) on the written-back light adaptation results (%zu:%s): %zu reads%s%s%s",
+             read_watch_addrs_.size(), where.c_str(), n, n ? ", by code:" : " (nothing read them)", s.c_str(),
+             read_watch_refused_ ? " | some could not be watched (shared page or no free slot)" : "");
+        read_watch_refused_ = 0;
+        (void)lost;
+    }
     // Small render targets (luminance / exposure textures) are copied back to game memory after each list, in
     // the texture's own layout: on Switch the CPU can read what the GPU rendered straight from memory, and the
     // game computes its auto exposure that way (it stayed at its default without it: too dark).
@@ -9199,6 +9262,7 @@ private:
             bg_levels_ = bg_dropped_ = 0;
             bg_ms_ = 0;
         }
+        ReportReadWatch();
         if (tone_exp_n_) {
             LOGI(kTag, "tone mapping (last 10 s): the game's exposure constant %.4f (%.4f to %.4f over %llu frames), "
                  "times the exposure setting %.2f", tone_exp_last_, tone_exp_min_, tone_exp_max_,
