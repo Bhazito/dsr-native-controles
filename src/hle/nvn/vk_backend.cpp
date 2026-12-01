@@ -5760,11 +5760,19 @@ private:
         }
         dst.written = dst.written || src.written;
         dst.cpu_source = false;
-        if (copies_logged_ < 16) {
-            copies_logged_++;
-            LOGI(kTag, "copy %dx%d (format %d) -> %dx%d (format %d), flags 0x%x", sw, sh, src.nvn_format, dw, dh,
-                 dst.nvn_format, flags);
-        }
+        // A small texture copied into is written back to game memory too, like a small render target: the game may
+        // read a GPU result from a copy of it on the CPU (the light adaptation: the game's exposure stayed at its
+        // default 1.3 while the adapted value moved 1.0-1.9, and nothing read the render target's own memory, Thor
+        // 17:02 log).
+        if (size_t(dst.width) * size_t(dst.height) <= kWritebackTexels && dst.type == VK_IMAGE_TYPE_2D &&
+            !IsDepthFormat(dst.nvn_format))
+            small_rts_.insert(&dst);
+        // Each kind of copy once (sizes and formats), up to 64 kinds.
+        const uint64_t kind = uint64_t(sw) << 48 ^ uint64_t(sh) << 32 ^ uint64_t(dw) << 16 ^ uint64_t(dh) ^
+                              uint64_t(src.nvn_format) << 24 ^ uint64_t(dst.nvn_format) << 40;
+        if (copy_kinds_.size() < 64 && copy_kinds_.insert(kind).second)
+            LOGI(kTag, "copy %dx%d (format %d) -> %dx%d (format %d) @%llx -> @%llx, flags 0x%x", sw, sh, src.nvn_format,
+                 dw, dh, dst.nvn_format, (unsigned long long)src.addr, (unsigned long long)dst.addr, flags);
     }
 
     // Linear buffer data (row stride from SetCopyRowStride, 0 = tight) into a texture region.
@@ -5872,6 +5880,7 @@ private:
     // game computes its auto exposure that way (it stayed at its default without it: too dark).
     static constexpr size_t kWritebackTexels = 64 * 64;
     std::unordered_set<Image*> small_rts_;
+    std::unordered_set<uint64_t> copy_kinds_;  // copies logged (CopyImage)
     uint64_t image_uids_ = 0, stale_writebacks_ = 0;
     void WriteBackSmallTargets() {
         if (small_rts_.empty()) return;
