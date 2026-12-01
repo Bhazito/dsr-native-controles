@@ -1668,7 +1668,8 @@ public:
             frame_h_ = src->height;
             if (swapchain_) swapchain_dirty_ = true;
         }
-        if (swapchain_ && WantFifoHold() != fifo_hold_) swapchain_dirty_ = true;  // the 30 cap was set or lifted
+        if (swapchain_ && WantFifoHold() != fifo_switched_) swapchain_dirty_ = true;  // the 30 cap was set or lifted
+        if (swapchain_) UpdatePacingMode();
         if (!EnsureSwapchain()) return;
         // Acquire, copy and present run on the recorder after this frame's commands; the render thread goes on.
         BeginCommands();
@@ -1708,6 +1709,7 @@ public:
         sl.seq = ++submit_seq_;
         pj.seq = sl.seq;
         pj.frame_start = note_frame_start_;
+        pj.frame_slot = note_frame_slot_;
         pj.game_present = note_game_present_;
         pj.render_present = SteadyNs();
         Rec([this, i = slot_, pj](VkCommandBuffer) { PresentSlot(i, pj); });
@@ -2016,10 +2018,12 @@ private:
         int sw = 0, sh = 0;
         uint64_t seq = 0;                                  // the slot's submission (its GPU time)
         int64_t frame_start = 0, game_present = 0, render_present = 0;  // steady ns (late-frame diagnostics)
+        int64_t frame_slot = 0;  // the refresh the frame limiter paced the frame on (0: not on the grid)
     };
-    int64_t note_frame_start_ = 0, note_game_present_ = 0;
+    int64_t note_frame_start_ = 0, note_game_present_ = 0, note_frame_slot_ = 0;
     void NoteGamePresent(int64_t frame_start_ns, int64_t present_ns) override {
         note_frame_start_ = frame_start_ns;
+        note_frame_slot_ = dsr::LastFrameSlotNs();
         note_game_present_ = present_ns;
     }
     // ---- presentation check: twice (presents 300 and 1200), the middle row of what went to the screen and of the
@@ -2131,7 +2135,7 @@ private:
     // Nothing is held here: holding frames on this thread stalled the game behind them (it then waited at its
     // presents, input already read: a refresh of added latency). Each frame's distance from that middle goes to the
     // frame limiter (ReportPresentSlack), which moves its phase.
-    bool mailbox_ = false;
+    std::atomic<bool> mailbox_{false};  // synced pacing is on (mailbox, or FIFO at a 30 cap): UpdatePacingMode
     int64_t mailbox_shown_ = 0;   // the refresh the previous frame was expected on (steady_clock ns)
     double gpu_est_ms_ = 0;       // GPU time of a frame's submission: rises at once, falls slowly
     std::atomic<uint64_t> pace_frames_{0}, pace_off_us_{0}, pace_dropped_{0}, pace_repeated_{0}, pace_held_{0},
@@ -2227,8 +2231,7 @@ private:
                 last_fed_late_ = slot > 0;
                 last_fed_id_ = past_[k].presentID;
                 last_fed_ns_ = t;
-                anchor_id_ = past_[k].presentID;  // the newest frame shown, and when: held frames' refreshes follow it
-                anchor_ns_ = t;
+                PinLearn(past_[k]);
                 FeedDisplayMargin(past_[k], vp, early);
                 ExplainFrame(past_[k], prev, vp, early);
             }
@@ -2354,8 +2357,6 @@ private:
     // more refreshes a frame the next one comes a whole frame period later than a frame can be held. (Not so: a frame
     // is handed over ~25 ms before the GPU is done, and held frames were replaced at 30 fps too: held only in FIFO,
     // see WantFifoHold.)
-    uint32_t anchor_id_ = 0;
-    uint64_t anchor_ns_ = 0;
     static constexpr int kPinned = 64;
     uint32_t pinned_ids_[kPinned] = {};  // present IDs sent with a desired time
     uint64_t pinned_at_[kPinned] = {};   // ... and the refresh each was meant for
@@ -2371,22 +2372,47 @@ private:
             m += double(p.actualPresentTime - p.earliestPresentTime) / 1e6;
         return m;
     }
-    // The refreshes held frames are meant for: a chain of our own, one frame period apart, started from the newest
-    // frame shown and kept on the screen's refreshes by the frames that land on theirs (a tenth of each one's
-    // offset). The first try took every frame's refresh from the newest frame shown: one frame shown late moved all
-    // the next ones a refresh later, though they were ready (Thor 14:26 log: 39-52 a refresh late in 10 s while held,
-    // 9-14 without; after 8 such the holding turned itself off).
-    // What is asked (desiredPresentTime) is the refresh less pin_bias_: Android compares it with its own expected
-    // time of each refresh, which need not be the time it reports a frame shown at. Calibrated as frames land: ready
-    // in time (it waited a refresh or more) yet shown a refresh late = ask a quarter refresh earlier; shown a refresh
-    // early = a quarter later. Frames late because they were not ready do not move it; three in a row move the
-    // chain a refresh later (the frames now come later: following them is one repeat, not one every frame).
-    int64_t chain_ns_ = 0;    // the refresh the last held frame was meant for
-    uint32_t chain_id_ = 0;   // ... its present ID
-    int64_t chain_period_ = 0;
-    int64_t pin_bias_ = 0;    // how much before its refresh a frame is asked for (ns); 0 = not calibrated yet
+    // The refresh a held frame is meant for: the refresh the frame limiter paced it on (its slot on the refresh
+    // grid, LastFrameSlotNs) plus a latency learned once. A chain of its own (each frame's refresh a frame period
+    // after the last one's) drifted from the frames: when the limiter's phase wrapped, every frame moved a refresh
+    // against it, and the frames landed a refresh early and late in turn while the request time swung 4 -> 25 ms
+    // (Thor 14:58 log). Tied to the slot, a frame's refresh moves with it.
+    // The latency: the median of (shown - slot) over 16 frames before holding starts, then followed by the frames
+    // landing on their refresh (a tenth of each one's offset); three in a row late because not ready add a refresh.
+    // What is asked (desiredPresentTime) is the refresh less pin_bias_: Android compares the request with its own
+    // expected time of each refresh. Ready yet shown a refresh late: a quarter refresh earlier; shown early: a
+    // quarter later.
+    static constexpr int kSlotRecs = 64;
+    struct SlotRec {
+        uint32_t id = 0;
+        int64_t slot = 0;
+    } slot_by_id_[kSlotRecs];
+    std::vector<int64_t> lat_samples_;
+    int64_t pin_lat_ = 0;     // shown - slot of a frame on its refresh (ns); 0 = being learned
+    int64_t pin_bias_ = 0;    // how much before its refresh a frame is asked for (ns)
     int pin_late_run_ = 0, pin_bias_max_hits_ = 0;
     std::atomic<uint64_t> pin_on_target_{0}, pin_late_{0}, pin_early_{0}, pin_overheld_n_{0};
+    std::atomic<bool> pin_reset_req_{false};
+    void PinReset() {
+        pin_lat_ = 0;
+        lat_samples_.clear();
+        pin_late_run_ = pin_bias_max_hits_ = 0;
+    }
+    // Every frame shown: before holding starts, the latency is learned from it.
+    void PinLearn(const VkPastPresentationTimingGOOGLE& p) {
+        if (pin_lat_ || !fifo_hold_) return;
+        const SlotRec& r = slot_by_id_[p.presentID % kSlotRecs];
+        if (r.id != p.presentID || !r.slot) return;
+        const int64_t d = int64_t(p.actualPresentTime) - r.slot;
+        if (d <= 0 || d > 200'000'000) return;
+        lat_samples_.push_back(d);
+        if (lat_samples_.size() < 16) return;
+        std::sort(lat_samples_.begin(), lat_samples_.end());
+        pin_lat_ = lat_samples_[lat_samples_.size() / 2];
+        lat_samples_.clear();
+        LOGI(kTag, "frames held to their refresh from now: shown %.1f ms after the refresh they were paced on",
+             pin_lat_ / 1e6);
+    }
     void PinLanded(const VkPastPresentationTimingGOOGLE& p, int64_t vp, bool waited) {
         const int64_t meant = int64_t(pinned_at_[p.presentID % kPinned]);
         const int64_t off = int64_t(p.actualPresentTime) - meant;
@@ -2394,7 +2420,7 @@ private:
         if (refreshes == 0) {
             pin_on_target_++;
             pin_late_run_ = 0;
-            chain_ns_ += off / 10;  // keep the chain on the screen's refreshes
+            pin_lat_ += off / 10;  // follow the screen's refresh times
         } else if (refreshes > 0) {
             pin_late_++;
             if (waited) {  // it was ready: asked for too late
@@ -2407,7 +2433,7 @@ private:
                                "no longer held");
                 }
             } else if (++pin_late_run_ >= 3) {
-                chain_ns_ += refreshes * vp;
+                pin_lat_ += vp;  // frames take longer now: a refresh more
                 pin_late_run_ = 0;
             }
         } else {
@@ -2416,33 +2442,22 @@ private:
             pin_bias_ = std::max<int64_t>(0, pin_bias_ - vp / 4);
         }
     }
-    uint64_t PinnedPresentTime(uint32_t id) {
+    uint64_t PinnedPresentTime(uint32_t id, int64_t slot) {
+        if (pin_reset_req_.exchange(false)) PinReset();
         pinned_ids_[id % kPinned] = 0;
-        auto off = [&] {
-            chain_id_ = 0;
-            return uint64_t(0);
-        };
-        if (pin_off_ || !display_timing_ || !fifo_hold_ || !dsr::GetRuntime().config.mailbox_pacing) return off();
+        slot_by_id_[id % kSlotRecs] = {id, slot};
+        if (pin_off_ || !display_timing_ || !fifo_hold_ || !dsr::GetRuntime().config.mailbox_pacing || !slot ||
+            !pin_lat_)
+            return 0;
         int64_t vs, vp;
-        if (!g_vsync.Get(&vs, &vp) || vp <= 0) return off();
+        if (!g_vsync.Get(&vs, &vp) || vp <= 0) return 0;
         const double period = 1e9 / std::max(1, dsr::FrameRateNow());
         const int64_t span = std::llround(period / double(vp));
-        if (span < 2 || std::fabs(double(span * vp) - period) > 0.03 * period) return off();  // 60 fps at 60 Hz
+        if (span < 2 || std::fabs(double(span * vp) - period) > 0.03 * period) return 0;  // 60 fps at 60 Hz
         if (!pin_bias_) pin_bias_ = vp / 2;
+        const int64_t meant = slot + pin_lat_;
         const int64_t now = SteadyNs();
-        int64_t meant = 0;
-        if (chain_id_ && chain_period_ == span * vp && id > chain_id_ && id - chain_id_ <= 8)
-            meant = chain_ns_ + int64_t(id - chain_id_) * span * vp;
-        // A new chain (start, frame rate changed, after a pause or a stall): from the newest frame shown.
-        if (!meant || meant < now - span * vp || meant > now + 6 * span * vp) {
-            if (!anchor_id_ || id <= anchor_id_ || id - anchor_id_ > 12 || int64_t(anchor_ns_) < now - 500'000'000)
-                return off();
-            meant = int64_t(anchor_ns_) + int64_t(id - anchor_id_) * span * vp;
-            pin_late_run_ = 0;
-        }
-        chain_ns_ = meant;
-        chain_id_ = id;
-        chain_period_ = span * vp;
+        if (meant > now + 8 * span * vp) return 0;  // implausible: as soon as ready
         pinned_ids_[id % kPinned] = id;
         pinned_at_[id % kPinned] = uint64_t(meant);
         pinned_span_ = int(span);
@@ -2630,7 +2645,7 @@ private:
         pi.pSwapchains = &swapchain_;
         pi.pImageIndices = &idx;
         ++present_id_;
-        VkPresentTimeGOOGLE ptime{present_id_, PinnedPresentTime(present_id_)};
+        VkPresentTimeGOOGLE ptime{present_id_, PinnedPresentTime(present_id_, pj.frame_slot)};
         VkPresentTimesInfoGOOGLE ptimes{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};
         if (display_timing_) {
             ptimes.swapchainCount = 1;
@@ -3229,17 +3244,40 @@ private:
     // the GPU is done) until its refresh, longer than a frame period once frames aim a refresh early, and the next
     // present replaced it: up to 121 frames a 10 s never shown, 30 fps on the counter and ~20 on screen (Thor 14:39
     // log). FIFO never replaces a frame; the frame limiter keeps one frame in it at a time, so it adds no backlog.
-    bool WantFifoHold() const {
+    // Frames held to their refresh: a fixed cap of 30 (or less), synced pacing. In FIFO only.
+    static bool HoldWanted() {
         const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
-        return c.present_mode == "mailbox" && c.mailbox_pacing && !c.dynamic_fps && !c.unlocked_fps &&
-               dsr::FixedFps(c) <= 30;
+        return c.mailbox_pacing && !c.dynamic_fps && !c.unlocked_fps && dsr::FixedFps(c) <= 30;
     }
-    bool fifo_hold_ = false;  // the swapchain is FIFO for that (WantFifoHold when it was made)
+    // present_mode mailbox: the swapchain is made FIFO for that, once the screen's refresh times are known (without
+    // them nothing is held and mailbox is better).
+    bool WantFifoHold() const {
+        int64_t vs, vp;
+        return dsr::GetRuntime().config.present_mode == "mailbox" && HoldWanted() && g_vsync.Get(&vs, &vp);
+    }
+    bool sc_fifo_ = false, sc_mailbox_ = false;  // the swapchain's present mode
+    bool fifo_switched_ = false;                 // made FIFO instead of mailbox (WantFifoHold when it was made)
+    std::atomic<bool> fifo_hold_{false};         // frames are held (FIFO and HoldWanted), see UpdatePacingMode
+    // Once per frame (render thread): what the swapchain and the frame rate cap make of the pacing.
+    void UpdatePacingMode() {
+        const bool hold = sc_fifo_ && HoldWanted();
+        const bool synced = (sc_mailbox_ || hold) && dsr::GetRuntime().config.mailbox_pacing;
+        if (synced) g_vsync.Start();
+        mailbox_ = synced;
+        if (hold != fifo_hold_) {
+            fifo_hold_ = hold;
+            pin_reset_req_ = true;  // done on the recorder (PinnedPresentTime), which uses that state
+            LOGI(kTag, hold ? "frame pacing: fifo at a cap of 30, each frame held to its refresh"
+                            : "frame pacing: frames no longer held to their refresh");
+        }
+        dsr::SetPacingHold(hold && synced);
+    }
     VkPresentModeKHR ChoosePresentMode() {
         const std::string& want = dsr::GetRuntime().config.present_mode;
         VkPresentModeKHR m = VK_PRESENT_MODE_FIFO_KHR;
-        if (want == "mailbox" && !WantFifoHold()) m = VK_PRESENT_MODE_MAILBOX_KHR;
-        else if (want == "immediate") m = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        if (want == "mailbox") {
+            if (!WantFifoHold()) m = VK_PRESENT_MODE_MAILBOX_KHR;
+        } else if (want == "immediate") m = VK_PRESENT_MODE_IMMEDIATE_KHR;
         else if (want == "fifo_relaxed") m = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
         else if (want != "fifo") LOGW(kTag, "present_mode '%s' not recognised: using fifo", want.c_str());
         uint32_t n = 0;
@@ -3268,7 +3306,7 @@ private:
         }
         return m;
     }
-    bool present_mode_logged_ = false, fifo_hold_logged_ = false;
+    bool present_mode_logged_ = false;
     bool EnsureSwapchain() {
         void* w = dsr::video::GetNativeWindow();
         if (w != window_) {
@@ -3374,15 +3412,18 @@ private:
         }
         swapchain_ = sc;
         swapchain_dirty_ = false;
-        fifo_hold_ = ci.presentMode == VK_PRESENT_MODE_FIFO_KHR && WantFifoHold();
-        if (fifo_hold_ != fifo_hold_logged_) {
-            fifo_hold_logged_ = fifo_hold_;
-            if (fifo_hold_) LOGI(kTag, "present mode: fifo while the frame rate is capped at 30 (each frame held to its refresh)");
-            else LOGI(kTag, "present mode: back to %s", dsr::GetRuntime().config.present_mode.c_str());
+        sc_fifo_ = ci.presentMode == VK_PRESENT_MODE_FIFO_KHR;
+        sc_mailbox_ = ci.presentMode == VK_PRESENT_MODE_MAILBOX_KHR;
+        const bool switched = sc_fifo_ && WantFifoHold();
+        if (switched != fifo_switched_) {
+            fifo_switched_ = switched;
+            if (switched) LOGI(kTag, "present mode: fifo while the frame rate is capped at 30 (mailbox otherwise)");
+            else LOGI(kTag, "present mode: %s", dsr::GetRuntime().config.present_mode.c_str());
         }
-        // Synced pacing (display timing, the limiter on the refresh grid) for mailbox, and for the FIFO of a 30 cap.
-        mailbox_ = (ci.presentMode == VK_PRESENT_MODE_MAILBOX_KHR || fifo_hold_) && dsr::GetRuntime().config.mailbox_pacing;
-        if (mailbox_) g_vsync.Start();
+        // Synced pacing (display timing, the limiter on the refresh grid) for mailbox, and for FIFO at a 30 cap
+        // (UpdatePacingMode): at 30.00 fps on its own clock against a 59.8 Hz screen (33.44 ms for two refreshes)
+        // frames drifted a refresh every 5 s and landed on the wrong one for a few frames each time (Thor 14:53).
+        UpdatePacingMode();
         sc_extent_ = extent;
         sc_format_ = fmt.format;
         uint32_t ni = 0;

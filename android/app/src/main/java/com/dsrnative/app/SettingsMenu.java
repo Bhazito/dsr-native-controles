@@ -528,6 +528,38 @@ public final class SettingsMenu {
                         + Strings.t("changes_now"), new String[] {"0", "1", "2"},
                 new String[] {Strings.t("off"), Strings.t("fps_simple"), Strings.t("fps_detailed")}, "0");
 
+        section(Strings.t("sec_hud"));
+        note(Strings.t("hud_n"));
+        TextView hudEdit = chip(Strings.t("edit_hud"), false);
+        hudEdit.setGravity(Gravity.CENTER);
+        hudEdit.setOnClickListener(v -> editHud());
+        LinearLayout.LayoutParams lpHud1 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpHud1.topMargin = dp(8);
+        mBody.addView(hudEdit, lpHud1);
+        TextView hudReset = chip(Strings.t("reset_hud"), false);
+        hudReset.setGravity(Gravity.CENTER);
+        hudReset.setOnClickListener(v -> {
+            boolean ok = true;
+            for (String zone : HUD_ZONES) {
+                ok &= writeSetting("hud_pos_" + zone, "");
+                try {
+                    nativeApply("hud_pos_" + zone, "");
+                } catch (UnsatisfiedLinkError e) {
+                    android.util.Log.w("DSRNative", "settings menu: native code not ready", e);
+                }
+            }
+            if (!ok) {
+                cantSave();
+                return;
+            }
+            toast(Strings.t("hud_reset_done"));
+        });
+        LinearLayout.LayoutParams lpHud2 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpHud2.topMargin = dp(8);
+        mBody.addView(hudReset, lpHud2);
+
         section(Strings.t("sec_quality"));
         // Settings with several levels first, then the on / off ones together.
         renderScale();  // performance mode sets 75%; it can be moved freely afterwards
@@ -545,12 +577,6 @@ public final class SettingsMenu {
         toggle("sharp_hud", Strings.t("sharp_t"), Strings.t("sharp_n") + " " + Strings.t("changes_next"), "1", "0", "0");
         toggle("lighter_post_fx", Strings.t("post_t"), Strings.t("post_n") + " " + Strings.t("changes_next"), "1", "0",
                 "0");
-        toggle("adaptive_output", Strings.t("adapt_t"), Strings.t("adapt_n") + " " + Strings.t("changes_now"), "1", "0",
-                "0");
-        choice("adaptive_min", Strings.t("adaptmin_t"), Strings.t("adaptmin_n") + " " + Strings.t("changes_now"),
-                new String[] {"0.50", "0.60", "0.70", "0.85"}, new String[] {"50%", "60%", "70%", "85%"}, "0.50");
-        choice("adaptive_max", Strings.t("adaptmax_t"), Strings.t("adaptmax_n") + " " + Strings.t("changes_now"),
-                new String[] {"1.00", "0.85", "0.75", "0.60"}, new String[] {"100%", "85%", "75%", "60%"}, "1.00");
 
         section(Strings.t("sec_gpu"));
         choice("skip_hidden", Strings.t("hidden_t"), Strings.t("hidden_n") + " " + Strings.t("changes_next"),
@@ -1028,38 +1054,6 @@ public final class SettingsMenu {
         lp2.topMargin = dp(8);
         mBody.addView(reset, lp2);
 
-        section(Strings.t("sec_hud"));
-        note(Strings.t("hud_n"));
-        TextView hudEdit = chip(Strings.t("edit_hud"), false);
-        hudEdit.setGravity(Gravity.CENTER);
-        hudEdit.setOnClickListener(v -> editHud());
-        LinearLayout.LayoutParams lpHud1 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        lpHud1.topMargin = dp(8);
-        mBody.addView(hudEdit, lpHud1);
-        TextView hudReset = chip(Strings.t("reset_hud"), false);
-        hudReset.setGravity(Gravity.CENTER);
-        hudReset.setOnClickListener(v -> {
-            boolean ok = true;
-            for (String zone : HUD_ZONES) {
-                ok &= writeSetting("hud_pos_" + zone, "");
-                try {
-                    nativeApply("hud_pos_" + zone, "");
-                } catch (UnsatisfiedLinkError e) {
-                    android.util.Log.w("DSRNative", "settings menu: native code not ready", e);
-                }
-            }
-            if (!ok) {
-                cantSave();
-                return;
-            }
-            toast(Strings.t("hud_reset_done"));
-        });
-        LinearLayout.LayoutParams lpHud2 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        lpHud2.topMargin = dp(8);
-        mBody.addView(hudReset, lpHud2);
-
         section(Strings.t("sec_presets"));
         note(Strings.t("presets_n"));
         TextView savePreset = chip(Strings.t("preset_save"), false);
@@ -1171,7 +1165,7 @@ public final class SettingsMenu {
         mDialog.dismiss();
         HudEditor.edit(a, () -> {
             try {
-                new SettingsMenu(a).open(TAB_TOUCH);
+                new SettingsMenu(a).open(TAB_GRAPHICS);
             } catch (Exception e) {
                 android.util.Log.w("DSRNative", "settings menu: could not open again", e);
                 sOpen = null;

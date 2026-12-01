@@ -675,6 +675,8 @@ std::atomic<int64_t> g_present_slack_at{0};   // steady_clock ns of the last rep
 std::atomic<int64_t> g_refresh_last{0}, g_refresh_period{0};  // ReportDisplayRefresh
 std::atomic<int64_t> g_limiter_paced_at{0};
 std::atomic<int64_t> g_frame_start_ns{0};  // LastFrameStartNs
+std::atomic<int64_t> g_frame_slot_ns{0};   // LastFrameSlotNs: the refresh the frame was paced on (0: not on the grid)
+std::atomic<bool> g_pacing_hold{false};    // SetPacingHold
 std::atomic<int> g_phase_nudge_us{0};      // NudgePacingPhase, applied by the next paced frame
 std::atomic<int> g_thermal_cap{0};         // SetThermalStatus: the highest rate fps = auto may use (0 = none)  // steady_clock ns of the last frame the limiter paced (LimiterPacedRecently)
 std::atomic<uint64_t> g_lim_grid{0}, g_lim_other{0}, g_lim_slept{0}, g_lim_sleep_ns{0}, g_lim_missed{0},
@@ -831,16 +833,21 @@ void FrameLimiter(uint8_t* self, int /*fps*/) {
             phase_ms += g_phase_nudge_us.exchange(0, std::memory_order_relaxed) / 1000.0;
             // The phase stays within one refresh: a refresh more of it is the next refresh with none (the slot chain
             // follows the frames, so a frame a refresh later is just as early for its slot). Wrapped with the grid
-            // moved the other way, the deadline does not jump.
-            const double vp_ms = double(vp) / 1e6;
+            // moved the other way, the deadline does not jump. With frames held to their refresh (SetPacingHold) the
+            // refresh a frame is held to follows its slot, so the phase stays within the frame's whole period
+            // instead: wrapping at one refresh moved the frames a refresh against their held refreshes (Thor 14:58
+            // log: the phase went 13 -> 2 -> 9 ms, 14-36 frames a 10 s a refresh early and as many late).
+            const double vp_ms = double(vp) / 1e6 * (g_pacing_hold.load(std::memory_order_relaxed) ? double(spacing) : 1.0);
+            const int64_t wrap_ns = int64_t(std::llround(vp_ms * 1e6));
             if (phase_ms >= vp_ms) {
                 phase_ms -= vp_ms;
-                next += vp;
+                next += wrap_ns;
             } else if (phase_ms < 0) {
                 phase_ms += vp_ms;
-                next -= vp;
+                next -= wrap_ns;
             }
             grid = next;
+            g_frame_slot_ns.store(next, std::memory_order_relaxed);
             deadline = clock::time_point(std::chrono::nanoseconds(next + int64_t(phase_ms * 1e6)));
             g_lim_grid.fetch_add(1, std::memory_order_relaxed);
             g_limiter_paced_at.store(tn, std::memory_order_relaxed);
@@ -853,6 +860,7 @@ void FrameLimiter(uint8_t* self, int /*fps*/) {
             }
         } else {
             grid = 0;
+            g_frame_slot_ns.store(0, std::memory_order_relaxed);
             g_phase_nudge_us.store(0, std::memory_order_relaxed);  // only the grid has a phase
             g_lim_other.fetch_add(1, std::memory_order_relaxed);
             deadline += period;
@@ -1052,6 +1060,8 @@ void SetThermalStatus(int status) {
     }
 }
 int64_t LastFrameStartNs() { return g_frame_start_ns.load(std::memory_order_relaxed); }
+int64_t LastFrameSlotNs() { return g_frame_slot_ns.load(std::memory_order_relaxed); }
+void SetPacingHold(bool on) { g_pacing_hold.store(on, std::memory_order_relaxed); }
 bool DisplayPacingActive() {
     return std::chrono::steady_clock::now().time_since_epoch().count() - g_present_slack_at.load(std::memory_order_relaxed) <
            500'000'000;

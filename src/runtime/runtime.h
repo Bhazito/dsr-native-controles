@@ -256,6 +256,11 @@ std::string TakeLimiterReport();
 bool DisplayPacingActive();
 // steady_clock ns when the game's current frame started (the frame limiter let it go): late-frame diagnostics.
 int64_t LastFrameStartNs();
+// The display refresh the last frame was paced on (steady ns, the refresh grid), 0 when not paced on the grid.
+int64_t LastFrameSlotNs();
+// Frames are held to their refresh (vk_backend.cpp, FIFO at a 30 cap): the pacing phase may span the frame's
+// whole period instead of one refresh.
+void SetPacingHold(bool on);
 // The frame limiter paced the last frame itself (it is skipped while the game turns it off: loading screens, some
 // menus); then the present-side pace stands down.
 bool LimiterPacedRecently();

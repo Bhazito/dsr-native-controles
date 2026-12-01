@@ -451,11 +451,9 @@ final class Strings {
                 "16:9 為遊戲原始比例。「填滿螢幕」會依螢幕形狀加寬（或縮窄）視野。下次啟動時生效。");
         put("aspect_fill", "Fill screen", "Plein écran", "Bildschirm füllen", "Riempi schermo", "Llenar pantalla",
                 "Preencher tela", "Во весь экран", "全画面", "전체 화면", "填满屏幕", "填滿螢幕");
-        put("scale_t", "Render scale (experimental)", "Échelle de rendu (expérimental)",
-                "Renderskalierung (experimentell)", "Scala di rendering (sperimentale)",
-                "Escala de renderizado (experimental)", "Escala de renderização (experimental)",
-                "Масштаб рендеринга (экспериментально)", "レンダリングスケール（試験的）", "렌더링 배율(실험적)", "渲染比例（实验性）",
-                "渲染比例（實驗性）");
+        put("scale_t", "Render scale", "Échelle de rendu", "Renderskalierung", "Scala di rendering",
+                "Escala de renderizado", "Escala de renderização", "Масштаб рендеринга", "レンダリングスケール", "렌더링 배율",
+                "渲染比例", "渲染比例");
         put("scale_n",
                 "Draws the game at a lower resolution for more speed; the picture is enlarged to fit the screen. Changes at the next start.",
                 "Dessine le jeu à une résolution plus basse pour gagner en vitesse ; l'image est agrandie pour remplir l'écran. S'applique au prochain lancement.",
@@ -1400,17 +1398,6 @@ final class Strings {
                 "ETC2나 ASTC로 변환한 텍스처를 DSRNative/cache에 저장해, 같은 지역을 다시 방문할 때 변환을 건너뜁니다(로딩 시 멈춤이 짧아짐). BC 텍스처를 지원하지 않는 GPU에서만 사용됩니다.",
                 "将转换为 ETC2 或 ASTC 的纹理保存到 DSRNative/cache，之后再次进入同一区域时跳过转换（加载时卡顿更短）。仅在不支持 BC 纹理的 GPU 上使用。",
                 "將轉換為 ETC2 或 ASTC 的紋理儲存到 DSRNative/cache，之後再次進入同一區域時略過轉換（載入時卡頓更短）。僅在不支援 BC 紋理的 GPU 上使用。");
-        put("adapt_t", "Adaptive output", null, null, null, "Salida adaptativa");
-        put("adapt_n",
-                "Changes the output resolution (the HUD, text and FXAA / FSR image) while you play: it goes down step by step under sustained GPU load and back up when there is headroom; below the last step FXAA / FSR and the sharp HUD are skipped. Needs sharp HUD, FXAA or FSR. The 3D render scale stays as chosen.",
-                null, null, null,
-                "Cambia la resolución de salida (HUD, texto e imagen de FXAA / FSR) mientras juegas: baja por pasos con carga sostenida de la GPU y vuelve a subir cuando hay margen; por debajo del último paso se omiten FXAA / FSR y el HUD nítido. Necesita HUD nítido, FXAA o FSR. La escala de render 3D no cambia.");
-        put("adaptmin_t", "Adaptive output: minimum", null, null, null, "Salida adaptativa: mínimo");
-        put("adaptmin_n", "Lowest output resolution, as a share of the full one (never below the game's render size).", null, null, null,
-                "Resolución de salida más baja, como porcentaje de la completa (nunca por debajo del tamaño de render del juego).");
-        put("adaptmax_t", "Adaptive output: maximum", null, null, null, "Salida adaptativa: máximo");
-        put("adaptmax_n", "Output resolution when the GPU has headroom (100% = the full one).", null, null, null,
-                "Resolución de salida cuando la GPU tiene margen (100% = la completa).");
         put("geo_t",
                 "Geometry cache",
                 "Cache de géométrie",
