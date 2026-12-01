@@ -710,7 +710,16 @@ void FrameLimiter(uint8_t* self, int /*fps*/) {
             profiler::NoteSlowFrame(last.time_since_epoch().count(), tn, work_ms);
         }
     }
-    if (last.time_since_epoch().count() != 0) {
+    if (!rt.config.mailbox_pacing) {
+        // Frame pacing: classic (mailbox_pacing 0): as in v0.5.0. Each frame starts a period after the previous
+        // one began (after the sleep), nothing follows the display's refreshes, and the present keeps its own
+        // 60 fps pace (QueuePresentTexture).
+        if (last.time_since_epoch().count() != 0 && now < last + period) {
+            std::this_thread::sleep_until(last + period);
+            now = clock::now();
+        }
+        deadline = now;
+    } else if (last.time_since_epoch().count() != 0) {
         // present_mode mailbox pacing: frames start on the display's refresh grid (one refresh apart at the cap,
         // so the rate is the screen's exactly: 59.8 Hz on a Thor, where a 60.0 fps schedule drifted against it)
         // plus a phase. Frames ready long before their slot waited there (input read that much earlier), late ones

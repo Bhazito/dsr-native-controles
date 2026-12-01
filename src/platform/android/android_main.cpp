@@ -1262,6 +1262,15 @@ void JNICALL MenuOpen(JNIEnv*, jclass, jboolean open) {
 
 // Frames shown so far, for the FPS counter (SettingsMenu polls it twice a second).
 jlong JNICALL MenuFrames(JNIEnv*, jclass) { return jlong(dsr::platform::FramesShown()); }
+// FPS counter, detailed: the newest frame times of a series (0: the game's frames, 1: on screen) into `out`.
+jint JNICALL MenuFrameGraph(JNIEnv* env, jclass, jint series, jfloatArray out) {
+    if (!out) return 0;
+    float buf[512];
+    const int max = std::min<int>(512, env->GetArrayLength(out));
+    const int n = dsr::platform::FrameGraphCopy(series, buf, max);
+    if (n > 0) env->SetFloatArrayRegion(out, 0, n, buf);
+    return n;
+}
 // 1: the GPU samples BC textures itself, 0: it does not (converted on the CPU), -1: not known yet.
 jint JNICALL MenuGpuHasBc(JNIEnv*, jclass) { return jint(dsr::GpuHasBc()); }
 
@@ -1370,6 +1379,7 @@ void StartSettingsMenu(android_app* app, const std::string& base, const dsr::Run
          reinterpret_cast<void*>(&MenuApply)},
         {const_cast<char*>("nativeMenuOpen"), const_cast<char*>("(Z)V"), reinterpret_cast<void*>(&MenuOpen)},
         {const_cast<char*>("nativeFrames"), const_cast<char*>("()J"), reinterpret_cast<void*>(&MenuFrames)},
+        {const_cast<char*>("nativeFrameGraph"), const_cast<char*>("(I[F)I"), reinterpret_cast<void*>(&MenuFrameGraph)},
         {const_cast<char*>("nativeGpuHasBc"), const_cast<char*>("()I"), reinterpret_cast<void*>(&MenuGpuHasBc)},
         {const_cast<char*>("nativeCheats"), const_cast<char*>("()[B"), reinterpret_cast<void*>(&CheatList)},
         {const_cast<char*>("nativeCheatSet"), const_cast<char*>("(IZ)Z"), reinterpret_cast<void*>(&CheatSet)},

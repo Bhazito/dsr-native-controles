@@ -586,6 +586,7 @@ void QueuePresentTexture(void* queue, void* window, int index) {
     {
         const double ms = std::chrono::duration<double, std::milli>(now - last_present).count();
         last_present = now;
+        if (!was_paused) dsr::platform::FrameGraphAdd(0, float(ms));
         ft_sum += ms;
         ft_max = std::max(ft_max, ms);
         ft_n++;

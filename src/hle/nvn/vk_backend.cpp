@@ -2161,6 +2161,39 @@ private:
             pace_hold_us_ += uint64_t(hold / 1000);
         }
     }
+    // ---- when frames reached the screen (VK_GOOGLE_display_timing) ----
+    bool display_timing_ = false;
+    PFN_vkGetPastPresentationTimingGOOGLE get_past_timing_ = nullptr;
+    uint32_t present_id_ = 0;
+    uint64_t last_shown_ns_ = 0;
+    std::vector<VkPastPresentationTimingGOOGLE> past_;
+    std::atomic<uint64_t> shown_n_{0}, shown_long_{0}, shown_max_us_{0}, shown_sum_us_{0};
+    void CollectDisplayTiming() {
+        if (!display_timing_ || !swapchain_) return;
+        uint32_t n = 0;
+        if (get_past_timing_(device_, swapchain_, &n, nullptr) != VK_SUCCESS || !n) return;
+        past_.resize(n);
+        if (get_past_timing_(device_, swapchain_, &n, past_.data()) < 0) return;
+        int64_t vs = 0, vp = 0;
+        g_vsync.Get(&vs, &vp);
+        const double refresh_ms = vp > 0 ? vp / 1e6 : 1000.0 / std::max(1, dsr::FrameRateNow());
+        for (uint32_t k = 0; k < n; k++) {
+            const uint64_t t = past_[k].actualPresentTime;
+            if (!t) continue;
+            if (last_shown_ns_ && t > last_shown_ns_) {
+                const double ms = double(t - last_shown_ns_) / 1e6;
+                if (ms < 500.0) {  // not a pause
+                    dsr::platform::FrameGraphAdd(1, float(ms));
+                    shown_n_++;
+                    shown_sum_us_ += uint64_t(ms * 1000);
+                    if (ms > 1.5 * refresh_ms * std::max(1.0, std::round(1000.0 / std::max(1, dsr::FrameRateNow()) / refresh_ms)))
+                        shown_long_++;
+                    if (uint64_t(ms * 1000) > shown_max_us_) shown_max_us_ = uint64_t(ms * 1000);
+                }
+            }
+            if (t > last_shown_ns_) last_shown_ns_ = t;
+        }
+    }
     void PresentSlot(int i, const PresentJob& pj) {
         uint32_t idx = 0;
         const auto ta = std::chrono::steady_clock::now();
@@ -2231,9 +2264,17 @@ private:
         pi.swapchainCount = 1;
         pi.pSwapchains = &swapchain_;
         pi.pImageIndices = &idx;
+        VkPresentTimeGOOGLE ptime{++present_id_, 0};
+        VkPresentTimesInfoGOOGLE ptimes{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};
+        if (display_timing_) {
+            ptimes.swapchainCount = 1;
+            ptimes.pTimes = &ptime;
+            pi.pNext = &ptimes;
+        }
         const auto tp = std::chrono::steady_clock::now();
         r = vkQueuePresentKHR(queue_, &pi);
         t_present_.Add(tp);
+        CollectDisplayTiming();
         NoteLost(r, "vkQueuePresentKHR");
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) {
             swapchain_dirty_ = true;
@@ -2376,8 +2417,21 @@ private:
         qci.queueFamilyIndex = family_;
         qci.queueCount = 1;
         qci.pQueuePriorities = &prio;
-        const char* dev_ext[2] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, nullptr};
+        const char* dev_ext[3] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, nullptr, nullptr};
         uint32_t ndev_ext = 1;
+        // VK_GOOGLE_display_timing (Android's swapchain has it): when each frame really reached the screen, for the
+        // frame-time graph and the "on screen" stats (drops and repeats the compositor makes, seen nowhere else).
+        {
+            uint32_t n = 0;
+            vkEnumerateDeviceExtensionProperties(phys_, nullptr, &n, nullptr);
+            std::vector<VkExtensionProperties> exts(n);
+            vkEnumerateDeviceExtensionProperties(phys_, nullptr, &n, exts.data());
+            for (const VkExtensionProperties& e : exts)
+                if (!strcmp(e.extensionName, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) {
+                    dev_ext[ndev_ext++] = VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME;
+                    display_timing_ = true;
+                }
+        }
         // Image format lists (core in 1.2): with them, sRGB/linear-viewable images keep their compression.
         format_list_ = VK_API_VERSION_MINOR(props_.apiVersion) >= 2;
         if (false) {  // VK_KHR_image_format_list on Vulkan 1.1 (Adreno 630): glitches (purple streaks); not used
@@ -2405,6 +2459,12 @@ private:
             return false;
         }
         LoadDeviceFunctions(device_);
+        if (display_timing_) {
+            get_past_timing_ = reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(
+                vkGetDeviceProcAddr(device_, "vkGetPastPresentationTimingGOOGLE"));
+            display_timing_ = get_past_timing_ != nullptr;
+        }
+        LOGI(kTag, "display timing (VK_GOOGLE_display_timing): %s", display_timing_ ? "on" : "not offered");
         ProbePatchedBc();
         // A driver may take BC formats one by one without the global feature (malisx2 0.6 on Mali-G57 does for
         // BC1 / BC3): that GPU has BC too (performance mode then does not force texture_mip_skip on).
@@ -2759,6 +2819,7 @@ private:
     // ======================================================================================================
     void DestroySwapchain(bool and_surface) {
         if (device_) vkDeviceWaitIdle(device_);
+        last_shown_ns_ = 0;
         TouchReleaseSwapchain();
         if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
         swapchain_ = VK_NULL_HANDLE;
@@ -8275,6 +8336,14 @@ private:
                      (unsigned long long)ph, ph ? phu / 1e3 / double(ph) : 0.0, (unsigned long long)pd,
                      (unsigned long long)pr);
                 LOGI(kTag, "%s", dsr::TakeLimiterReport().c_str());
+            }
+            if (display_timing_) {
+                const uint64_t sn = shown_n_.exchange(0), sl = shown_long_.exchange(0), sm = shown_max_us_.exchange(0),
+                               ss = shown_sum_us_.exchange(0);
+                LOGI(kTag, "on screen (display timing, last 10 s): %llu frames shown, %.2f ms apart on average; %llu "
+                     "came a refresh or more late (a frame repeated or one dropped); longest gap %.1f ms; frame pacing %s",
+                     (unsigned long long)sn, sn ? ss / 1e3 / double(sn) : 0.0, (unsigned long long)sl, sm / 1e3,
+                     dsr::GetRuntime().config.mailbox_pacing ? "synced" : "classic");
             }
             drain_ms_ = 0;
             rec_batches_ = 0;

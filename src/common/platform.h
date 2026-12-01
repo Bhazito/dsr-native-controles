@@ -59,6 +59,13 @@ void SetTouchQuads(const float* quads, int count, int view_w, int view_h);
 // atlas version (0: none yet).
 uint64_t TakeTouchOverlay(uint64_t have, std::vector<uint8_t>* atlas, int* aw, int* ah, std::vector<float>* quads,
                           int* view_w, int* view_h);
+// Frame-time graph (FPS counter: detailed). Series 0: the game's frames (present to present); series 1: when frames
+// reached the screen (VK_GOOGLE_display_timing, where the driver has it). Up to 512 kept per series.
+void FrameGraphAdd(int series, float ms);
+// The newest `max` (at most), oldest first; returns how many. Marks the graph as watched (FrameGraphWatched).
+int FrameGraphCopy(int series, float* out, int max);
+bool FrameGraphWatched();  // copied in the last 2 s
+
 // -1: the renderer cannot draw them (Android draws them), 0: not known yet, 1: the renderer draws them.
 void SetTouchGpuState(int state);
 int TouchGpuState();

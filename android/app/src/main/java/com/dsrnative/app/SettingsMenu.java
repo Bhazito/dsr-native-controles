@@ -63,6 +63,7 @@ public final class SettingsMenu {
     static native void nativeMenuOpen(boolean open);
     /** Frames shown on screen so far (the FPS counter). */
     static native long nativeFrames();
+    static native int nativeFrameGraph(int series, float[] out);  // 0: game frames, 1: on screen (ms, oldest first)
 
     /** 1: the GPU samples BC textures itself, 0: it does not (converted on the CPU), -1: not known yet. */
     static native int nativeGpuHasBc();
@@ -107,7 +108,7 @@ public final class SettingsMenu {
         TouchControls.setLayout(v.get("touch_layout"));
         TouchControls.prepareSkinsDir(settingsPath);
         TouchControls.setSkin(activity, v.get("touch_skin"), settingsPath);
-        if ("1".equals(v.get("fps_counter"))) FpsCounter.apply(activity, true);
+        FpsCounter.apply(activity, FpsCounter.mode(v.get("fps_counter")));
         if (!"0".equals(v.get("keep_alive"))) {  // on unless turned off
             KeepAliveService.apply(activity, true);
             KeepAliveService.askNotificationPermission(activity);
@@ -517,8 +518,9 @@ public final class SettingsMenu {
                 new String[] {"16:9 " + Strings.t("default_mark"), Strings.t("aspect_fill"), "4:3", "21:9"}, "16:9");
         choice("exposure", Strings.t("bright_t"), Strings.t("changes_now"), new String[] {"1.0", "1.37", "1.7"},
                 new String[] {Strings.t("bright_orig"), Strings.t("bright_def"), Strings.t("bright_more")}, "1.37");
-        toggle("fps_counter", Strings.t("fpscounter_t"), Strings.t("fpscounter_n") + " " + Strings.t("changes_now"),
-                "1", "0", "0");
+        choice("fps_counter", Strings.t("fpscounter_t"), Strings.t("fpscounter_n") + " " + Strings.t("fpsgraph_n") + " "
+                        + Strings.t("changes_now"), new String[] {"0", "1", "2"},
+                new String[] {Strings.t("off"), Strings.t("fps_simple"), Strings.t("fps_detailed")}, "0");
 
         section(Strings.t("sec_quality"));
         // Settings with several levels first, then the on / off ones together.
@@ -550,6 +552,8 @@ public final class SettingsMenu {
         choice("tex_cache_mb", Strings.t("texc_t"), Strings.t("texc_n") + " " + Strings.t("changes_next"),
                 new String[] {"512", "1024", "256", "0"},
                 new String[] {"512 MB", "1024 MB", "256 MB", Strings.t("off")}, "512");
+        choice("mailbox_pacing", Strings.t("pacing_t"), Strings.t("pacing_n") + " " + Strings.t("changes_next"),
+                new String[] {"1", "0"}, new String[] {Strings.t("pacing_synced"), Strings.t("pacing_classic")}, "1");
         choice("split_submit", Strings.t("split_t"), Strings.t("split_n") + " " + Strings.t("changes_next"),
                 new String[] {"2", "1", "0"}, new String[] {Strings.t("fps_auto"), Strings.t("on"), Strings.t("off")}, "2");
         choice("cpu_scaling", Strings.t("cpuscale_t"), Strings.t("cpuscale_n") + " " + Strings.t("changes_next"),
@@ -1555,7 +1559,7 @@ public final class SettingsMenu {
             android.util.Log.w("DSRNative", "settings menu: nativeApply failed", e);
         }
         if (key.equals("fps_counter")) {
-            FpsCounter.apply(mA, "1".equals(value));
+            FpsCounter.apply(mA, FpsCounter.mode(value));
             now = true;
         } else if (key.equals("keep_alive")) {
             boolean on = "1".equals(value);

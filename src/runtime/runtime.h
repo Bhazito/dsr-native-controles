@@ -44,8 +44,11 @@ struct RuntimeConfig {
     bool late_depth = false;
     bool profile = true;          // diagnostics: sampling CPU profile of the busy threads, logged every 10 s
     float gamma = 1.0f;           // extra display gamma applied through the game's brightness ramp (> 1 lifts shadows)
-    // mailbox_pacing: with present_mode mailbox, each frame is held back to finish half a refresh before the refresh
-    // it is meant for (vk_backend.cpp, MailboxHold): no dropped or repeated frames, still no queue. 0 = plain mailbox.
+    // mailbox_pacing (menu: Frame pacing), every display-pacing change since v0.5.0 together. 1 = synced to the
+    // display: with present_mode mailbox the frame limiter starts frames on the screen's refresh grid with a phase
+    // that centres each frame between two refreshes (hooks.cpp FrameLimiter, vk_backend.cpp MailboxHold), even time
+    // steps, and the present-side pace stands down. 0 = classic, as in v0.5.0: a plain 60 fps limiter and the
+    // present-side pace, nothing tied to the screen's refreshes.
     bool mailbox_pacing = true;
     // split_submit: a frame's command list goes to the GPU in up to three parts, at render pass ends, so the GPU starts
     // drawing while the rest is still being translated (vk_backend.cpp, MaybeSplitSubmit); 0 = one submission,

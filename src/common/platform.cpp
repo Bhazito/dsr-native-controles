@@ -347,6 +347,33 @@ bool UseSlowCores() {
 }
 
 namespace {
+std::mutex g_graph_mutex;
+constexpr int kGraphKeep = 512;
+float g_graph[2][kGraphKeep];
+uint64_t g_graph_n[2] = {0, 0};
+std::atomic<int64_t> g_graph_watched{0};
+int64_t GraphNow() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+}  // namespace
+void FrameGraphAdd(int series, float ms) {
+    if (series < 0 || series > 1) return;
+    std::lock_guard<std::mutex> lk(g_graph_mutex);
+    g_graph[series][g_graph_n[series]++ % kGraphKeep] = ms;
+}
+int FrameGraphCopy(int series, float* out, int max) {
+    g_graph_watched.store(GraphNow(), std::memory_order_relaxed);
+    if (series < 0 || series > 1 || !out || max <= 0) return 0;
+    std::lock_guard<std::mutex> lk(g_graph_mutex);
+    const uint64_t n = g_graph_n[series];
+    const int count = int(std::min<uint64_t>(n, uint64_t(std::min(max, kGraphKeep))));
+    for (int i = 0; i < count; i++) out[i] = g_graph[series][(n - count + i) % kGraphKeep];
+    return count;
+}
+bool FrameGraphWatched() { return GraphNow() - g_graph_watched.load(std::memory_order_relaxed) < 2'000'000'000; }
+
+namespace {
 std::mutex g_touch_mutex;
 std::vector<uint8_t> g_touch_atlas;
 int g_touch_aw = 0, g_touch_ah = 0, g_touch_vw = 1, g_touch_vh = 1;
