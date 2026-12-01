@@ -2124,17 +2124,19 @@ private:
         const int64_t done = now + int64_t(gpu_est_ms_ * 1e6);
         const int64_t k = (done + margin - vs + (done + margin >= vs ? vp / 2 : -vp / 2)) / vp;  // nearest refresh
         const int64_t err = done - (vs + k * vp - margin);  // > 0: later than the aim; within half a refresh
+        // Display timing steers the phase (FeedDisplayMargin): no estimate-based slack and no holding here.
+        const bool fed = DisplayFed();
         // Near half a refresh off, the nearest refresh flips from frame to frame: errors of +8 and -8 ms (the same
         // moment, at the edge between two refreshes) averaged to nothing and the frame limiter's phase stayed there,
         // dropping and repeating frames for seconds (Thor, after the intro movie: 13 frames in a row 6-8 ms "late",
         // 7 dropped and 9 repeated in 10 s). There the error counts as late, whichever side it fell on: the phase
         // then moves one way (earlier) until frames are back near their aim.
         const int64_t edge = vp * 3 / 10;
-        dsr::ReportPresentSlack(-double(std::llabs(err) > edge ? std::llabs(err) : err) / 1e6);
+        if (!fed) dsr::ReportPresentSlack(-double(std::llabs(err) > edge ? std::llabs(err) : err) / 1e6);
         pace_off_us_ += uint64_t(std::llabs(err) / 1000);
         // Diagnostics: a frame finishing over 6 ms after its aim (8 ms more and it misses its refresh) logs what the
         // game's threads ran in the 40 ms before (profiler; at most 20 per 10 s).
-        if (err > 6'000'000) {
+        if (err > 6'000'000 && !fed) {
             static int64_t window = 0;
             static int logged = 0;
             if (now - window > 10'000'000'000) {
@@ -2154,7 +2156,7 @@ private:
         // Early: held back to its aim, at most 3 ms (frames can then aim 1.5 ms early on average, the frame limiter
         // keeping them there, and a late one has that much more room before it misses its refresh). Longer holds
         // stalled the game behind them before.
-        if (err < 0) {
+        if (err < 0 && !fed) {
             const int64_t hold = std::min(-err, kMaxHold);
             std::this_thread::sleep_for(std::chrono::nanoseconds(hold));
             pace_held_++;
@@ -2180,6 +2182,13 @@ private:
         for (uint32_t k = 0; k < n; k++) {
             const uint64_t t = past_[k].actualPresentTime;
             if (!t) continue;
+            // Frames presented but never reported shown: replaced by a newer one before the screen took them.
+            if (last_fed_id_ && past_[k].presentID > last_fed_id_ + 1)
+                shown_missing_ += past_[k].presentID - last_fed_id_ - 1;
+            if (past_[k].presentID > last_fed_id_) {
+                last_fed_id_ = past_[k].presentID;
+                FeedDisplayMargin(past_[k], vp);
+            }
             if (last_shown_ns_ && t > last_shown_ns_) {
                 const double ms = double(t - last_shown_ns_) / 1e6;
                 if (ms < 500.0) {  // not a pause
@@ -2194,6 +2203,31 @@ private:
             if (t > last_shown_ns_) last_shown_ns_ = t;
         }
     }
+    // Frame pacing synced, with display timing: the limiter's phase follows how early each frame was really ready
+    // for the compositor (presentMargin: from the GPU finishing it to the compositor taking it, within a refresh),
+    // aiming at half a refresh. Before, it followed an estimate of when the GPU would finish (the time of the frame's
+    // last submission), which split submissions made wrong: at a GPU-heavy spot on the Thor the estimate said
+    // 1-2 ms while each frame took 13 ms, frames reached the compositor right at its deadline, and a third of them
+    // were dropped (375 of 600 shown in 10 s, every game frame on time). The margin is what decides drops; it is
+    // measured, the same on every phone, and needs no estimate.
+    uint64_t last_fed_id_ = 0;
+    int64_t display_fed_at_ = 0;  // steady ns of the last fed margin (MailboxHold stands down while it is fresh)
+    std::atomic<uint64_t> margin_n_{0}, margin_sum_us_{0}, margin_edge_{0}, shown_missing_{0};
+    void FeedDisplayMargin(const VkPastPresentationTimingGOOGLE& p, int64_t vp) {
+        if (!mailbox_ || vp <= 0 || !p.earliestPresentTime) return;  // no compositor timestamps for it
+        const double rd = vp / 1e6;
+        double margin = double(p.presentMargin) / 1e6;
+        if (!(margin >= 0.0) || margin > 4.0 * rd) return;  // not usable
+        margin = std::fmod(margin, rd);
+        margin_n_++;
+        margin_sum_us_ += uint64_t(margin * 1000);
+        if (margin < 0.15 * rd) margin_edge_++;
+        // Slack as the limiter takes it (positive: earlier than its aim; it settles at kPacingSlackMs = 1.5, which
+        // this cancels): margin over half a refresh = early, start later; under = late, start earlier.
+        dsr::ReportPresentSlack(1.5 + (margin - 0.5 * rd));
+        display_fed_at_ = SteadyNs();
+    }
+    bool DisplayFed() const { return display_fed_at_ && SteadyNs() - display_fed_at_ < 300'000'000; }
     void PresentSlot(int i, const PresentJob& pj) {
         uint32_t idx = 0;
         const auto ta = std::chrono::steady_clock::now();
@@ -2820,6 +2854,7 @@ private:
     void DestroySwapchain(bool and_surface) {
         if (device_) vkDeviceWaitIdle(device_);
         last_shown_ns_ = 0;
+        last_fed_id_ = 0;
         TouchReleaseSwapchain();
         if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
         swapchain_ = VK_NULL_HANDLE;
@@ -4645,14 +4680,15 @@ private:
             gpu_busy_ms_ += ms;
             split_gpu_ms_ += ms;
             // A list split into several submissions (split_submit): its parts' time goes with its last part, so a
-            // list still counts whole (fps = auto); mailbox pacing estimates from the last part alone (the earlier
-            // ones are done or nearly by the time the frame is presented).
+            // list still counts whole (fps = auto, and the pacing estimate).
             if (sl.partial) {
                 gpu_partial_ms_ += ms;
                 return;
             }
-            gpu_est_ms_ += (ms > gpu_est_ms_ ? 0.5 : 0.05) * (ms - gpu_est_ms_);
+            // The estimate (pacing without display timing) takes the whole list: with the GPU busy, the earlier
+            // parts are not done when the last one is submitted (13 ms frames read as 1-2 ms from the last part).
             const double whole = ms + gpu_partial_ms_;
+            gpu_est_ms_ += (whole > gpu_est_ms_ ? 0.5 : 0.05) * (whole - gpu_est_ms_);
             gpu_partial_ms_ = 0;
             dsr::ReportGpuFrameTime(whole);  // fps = auto weighs it against the frame period
         }
@@ -8340,10 +8376,16 @@ private:
             if (display_timing_) {
                 const uint64_t sn = shown_n_.exchange(0), sl = shown_long_.exchange(0), sm = shown_max_us_.exchange(0),
                                ss = shown_sum_us_.exchange(0);
+                const uint64_t mn = margin_n_.exchange(0), ms_ = margin_sum_us_.exchange(0), me = margin_edge_.exchange(0),
+                               mm = shown_missing_.exchange(0);
                 LOGI(kTag, "on screen (display timing, last 10 s): %llu frames shown, %.2f ms apart on average; %llu "
-                     "came a refresh or more late (a frame repeated or one dropped); longest gap %.1f ms; frame pacing %s",
-                     (unsigned long long)sn, sn ? ss / 1e3 / double(sn) : 0.0, (unsigned long long)sl, sm / 1e3,
-                     dsr::GetRuntime().config.mailbox_pacing ? "synced" : "classic");
+                     "came a refresh or more late (a frame repeated or one dropped); %llu never shown (replaced); longest "
+                     "gap %.1f ms; ready %.1f ms before the compositor took them on average (%llu within 15%% of a "
+                     "refresh of missing it); frame pacing %s%s",
+                     (unsigned long long)sn, sn ? ss / 1e3 / double(sn) : 0.0, (unsigned long long)sl,
+                     (unsigned long long)mm, sm / 1e3, mn ? ms_ / 1e3 / double(mn) : 0.0, (unsigned long long)me,
+                     dsr::GetRuntime().config.mailbox_pacing ? "synced" : "classic",
+                     DisplayFed() ? " (steered by display timing)" : "");
             }
             drain_ms_ = 0;
             rec_batches_ = 0;
