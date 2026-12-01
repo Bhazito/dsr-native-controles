@@ -2319,6 +2319,16 @@ private:
         // Held frames (a frame on screen for `span` refreshes): the middle of the time they may be ready in.
         const double aim = pinned ? 0.5 * span * rd : 0.5 * rd + std::min(0.1 * rd, 1.5 * gpu_swing_);
         aim_sum_us_ += uint64_t(aim * 1000);
+        // Held frames do not steer the frame limiter. A held frame waits for its refresh on purpose, so its margin
+        // read "early" and the phase kept moving later (to 33 ms, then wrapping), each move shifting when frames
+        // were ready against the refreshes they were held to, and each wrap moving those refreshes a whole frame:
+        // 40-60 frames a 10 s a refresh early or late in gameplay (Thor 15:19 log). While frames are held the
+        // limiter keeps a fixed phase (SetPacingHold), so the frames' refreshes form a fixed schedule two refreshes
+        // apart; only a frame not ready for its refresh moves it (PinLanded: a refresh later after three).
+        if (pinned) {
+            display_fed_at_ = SteadyNs();
+            return;
+        }
         // Slack as the limiter takes it (positive: earlier than its aim; it settles at kPacingSlackMs = 1.5, which
         // this cancels): margin over the aim = early, start later; under = late, start earlier.
         dsr::ReportPresentSlack(1.5 + (margin - aim));

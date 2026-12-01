@@ -829,8 +829,17 @@ void FrameLimiter(uint8_t* self, int /*fps*/) {
                 next = on_grid(tn);
                 g_lim_resync.fetch_add(1, std::memory_order_relaxed);
             }
-            phase_ms += std::clamp((g_present_slack_ms.load(std::memory_order_relaxed) - kPacingSlackMs) * 0.15, -0.5, 0.5);
-            phase_ms += g_phase_nudge_us.exchange(0, std::memory_order_relaxed) / 1000.0;
+            if (g_pacing_hold.load(std::memory_order_relaxed)) {
+                // Frames held to their refresh (30 fps in FIFO): each frame starts on its refresh, phase fixed at 0,
+                // so the refreshes frames are held to (this slot plus a learned latency) form a schedule that never
+                // moves against them. Steered by the held frames' margins, the phase cycled through 0-33 ms and
+                // frames landed a refresh early or late in turn (Thor 15:19 log).
+                phase_ms = 0;
+                g_phase_nudge_us.store(0, std::memory_order_relaxed);
+            } else {
+                phase_ms += std::clamp((g_present_slack_ms.load(std::memory_order_relaxed) - kPacingSlackMs) * 0.15, -0.5, 0.5);
+                phase_ms += g_phase_nudge_us.exchange(0, std::memory_order_relaxed) / 1000.0;
+            }
             // The phase stays within one refresh: a refresh more of it is the next refresh with none (the slot chain
             // follows the frames, so a frame a refresh later is just as early for its slot). Wrapped with the grid
             // moved the other way, the deadline does not jump. With frames held to their refresh (SetPacingHold) the
