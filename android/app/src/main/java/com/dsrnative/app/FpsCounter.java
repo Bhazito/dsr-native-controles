@@ -152,7 +152,7 @@ public final class FpsCounter {
      * The frame-time graph (fps_counter 2): the last ~4 s of frames, newest at the right. White: the game's frames
      * (present to present). Gold: when frames reached the screen (display timing; only where the driver reports
      * it), which also shows the drops and repeats that happen after the game (the compositor). The dim lines mark
-     * one and two refreshes of the frame rate the game aims for; a spike over them is a stutter.
+     * one and two times the steady on-screen frame time; a spike over 1.5 times it is a stutter.
      */
     private static final class Graph extends View {
         private static final int N = 240;
@@ -181,11 +181,16 @@ public final class FpsCounter {
             } catch (Throwable t) {
                 mGameN = mScreenN = 0;
             }
-            // The steady frame time: the median of the game's last frames (16.7 ms at 60 FPS, 33.3 at 30).
-            if (mGameN > 10) {
-                float[] c = java.util.Arrays.copyOf(mGame, mGameN);
+            // The steady frame time: the median of the frames on screen (16.7 ms at 60 FPS, 33.3 at 30), or of the
+            // game's own frames where the driver does not say when frames were shown. Not the game's frames when it
+            // runs faster than the screen: unlocked at ~115 FPS on 60 Hz every on-screen gap (16.7 ms) was over
+            // 1.5x the game's 8.7 ms, and all 240 frames of the graph counted as stutters.
+            final float[] src = mScreenN > 10 ? mScreen : mGame;
+            final int n = mScreenN > 10 ? mScreenN : mGameN;
+            if (n > 10) {
+                float[] c = java.util.Arrays.copyOf(src, n);
                 java.util.Arrays.sort(c);
-                mTarget = Math.max(4f, c[mGameN / 2]);
+                mTarget = Math.max(4f, c[n / 2]);
             }
             invalidate();
         }

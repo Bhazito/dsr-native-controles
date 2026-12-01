@@ -2225,6 +2225,8 @@ private:
                 last_fed_late_ = slot > 0;
                 last_fed_id_ = past_[k].presentID;
                 last_fed_ns_ = t;
+                anchor_id_ = past_[k].presentID;  // the newest frame shown, and when: held frames' refreshes follow it
+                anchor_ns_ = t;
                 FeedDisplayMargin(past_[k], vp, early);
                 ExplainFrame(past_[k], prev, vp, early);
             }
@@ -2275,9 +2277,26 @@ private:
     void FeedDisplayMargin(const VkPastPresentationTimingGOOGLE& p, int64_t vp, bool early) {
         if (!mailbox_ || vp <= 0 || !p.earliestPresentTime) return;  // no compositor timestamps for it
         const double rd = vp / 1e6;
-        double margin = double(p.presentMargin) / 1e6;
-        if (!(margin >= 0.0) || margin > 4.0 * rd) return;  // not usable
-        margin = std::fmod(margin, rd);
+        const bool pinned = PinnedSlot(p.presentID);
+        const int span = pinned ? std::max(2, pinned_span_) : 1;  // refreshes a frame stays on screen
+        double margin = pinned ? TrueMargin(p) : double(p.presentMargin) / 1e6;
+        if (!(margin >= 0.0) || margin > 4.0 * span * rd) return;  // not usable
+        if (pinned) {
+            // Held to its refresh: it cannot be shown early, so the margin is whole (it waited, it was early).
+            if (margin >= rd) held_++;
+            margin = std::min(margin, (span - 0.01) * rd);
+            // Shown a refresh or more after the one it was meant for although it was ready in time: this
+            // compositor's refresh times differ from what it reports, each held frame would wait too long. After a
+            // few, frames are no longer held (logged once).
+            if (margin >= rd && p.actualPresentTime > pinned_at_[p.presentID % kPinned] + uint64_t(vp / 2) &&
+                ++pin_overheld_ >= 8 && !pin_off_) {
+                pin_off_ = true;
+                LOGW(kTag, "frames held to their refresh were shown a refresh later than meant (%d times): no longer held",
+                     pin_overheld_);
+            }
+        } else {
+            margin = std::fmod(margin, rd);
+        }
         margin_n_++;
         margin_sum_us_ += uint64_t(margin * 1000);
         if (margin < 0.15 * rd) margin_edge_++;
@@ -2296,7 +2315,8 @@ private:
             // Rises quickly (a heavier stretch), falls back over a few seconds.
             gpu_swing_ = up > gpu_swing_ ? gpu_swing_ + 0.3 * (up - gpu_swing_) : gpu_swing_ + 0.01 * (up - gpu_swing_);
         }
-        const double aim = 0.5 * rd + std::min(0.1 * rd, 1.5 * gpu_swing_);
+        // Held frames (a frame on screen for `span` refreshes): the middle of the time they may be ready in.
+        const double aim = pinned ? 0.5 * span * rd : 0.5 * rd + std::min(0.1 * rd, 1.5 * gpu_swing_);
         aim_sum_us_ += uint64_t(aim * 1000);
         // Slack as the limiter takes it (positive: earlier than its aim; it settles at kPacingSlackMs = 1.5, which
         // this cancels): margin over the aim = early, start later; under = late, start earlier.
@@ -2307,7 +2327,7 @@ private:
         // display-timed pacing came in runs (a stretch of heavier GPU frames, 3-5 ms later each: Thor, 08:33 log,
         // several near misses in a row before the phase had moved); in a simulation of that (GPU-time steps of
         // 3-8 ms, 1.2 ms noise, 3 frames of feedback delay) a third fewer frames were dropped.
-        if (early) {
+        if (early && !pinned) {
             // Shown a refresh early, and the frames after it will be too (as light, as soon ready) until the phase
             // moves: at once all the way to the aim before that earlier refresh, instead of 3 ms per 4 frames while
             // they nearly miss it, one after another. (Moving back later would repeat a frame now.)
@@ -2320,11 +2340,60 @@ private:
             dsr::NudgePacingPhase(-3.0);
             margin_cooldown_ = 3;
             margin_nudges_++;
-        } else if (margin > std::min(0.95 * rd, aim + 0.3 * rd)) {
+        } else if (margin > (pinned ? (span - 0.2) * rd : std::min(0.95 * rd, aim + 0.3 * rd))) {
             dsr::NudgePacingPhase(3.0);
             margin_cooldown_ = 3;
             margin_nudges_++;
         }
+    }
+    // ---- frames held to their refresh, at frame rates of two or more refreshes a frame (synced pacing) ----
+    // At 30 fps on 60 Hz each frame is meant to stay two refreshes. In mailbox mode a frame is shown at the first
+    // refresh after it is ready, so one ready more than a refresh before its own was shown a refresh early (16.7 +
+    // 50 ms), and one a little late a refresh late. And with the GPU taking longer than a refresh (17.5 ms a frame:
+    // its clock drops at 30 fps), the margin taken modulo a refresh read "ready 1 ms before" for frames ~18 ms early:
+    // the corrections moved the phase for nothing (3 -> 14 -> 9 ms) until frames changed refresh (Thor 13:57 log:
+    // a stutter every few seconds). Now each present carries the refresh it is meant for (desiredPresentTime): the
+    // newest frame reported shown, `span` refreshes per frame further on, less half a refresh. Android does not show
+    // it before then, and the margin is whole (see FeedDisplayMargin). At 60 fps on 60 Hz this was worse: the next
+    // frame, presented 17 ms later while the GPU is 25 ms deep, replaced the held one in the mailbox; with two or
+    // more refreshes a frame the next one comes a whole frame period later than a frame can be held.
+    uint32_t anchor_id_ = 0;
+    uint64_t anchor_ns_ = 0;
+    static constexpr int kPinned = 64;
+    uint32_t pinned_ids_[kPinned] = {};  // present IDs sent with a desired time
+    uint64_t pinned_at_[kPinned] = {};   // ... and the refresh each was meant for
+    int pinned_span_ = 0;                // refreshes per frame of the last held one
+    int pin_overheld_ = 0;
+    bool pin_off_ = false;
+    std::atomic<uint64_t> held_{0}, pinned_n_{0};
+    bool PinnedSlot(uint32_t id) const { return pinned_ids_[id % kPinned] == id; }
+    // From the frame being ready to the compositor latching it, in ms. Android reports it less whole refreshes
+    // (presentMargin, with earliestPresentTime moved back by as many): those are added back.
+    static double TrueMargin(const VkPastPresentationTimingGOOGLE& p) {
+        double m = double(p.presentMargin) / 1e6;
+        if (p.earliestPresentTime && p.actualPresentTime >= p.earliestPresentTime)
+            m += double(p.actualPresentTime - p.earliestPresentTime) / 1e6;
+        return m;
+    }
+    uint64_t PinnedPresentTime(uint32_t id) {
+        pinned_ids_[id % kPinned] = 0;
+        if (pin_off_ || !display_timing_ || !mailbox_ || !dsr::GetRuntime().config.mailbox_pacing || !anchor_id_ ||
+            id <= anchor_id_ || id - anchor_id_ > 12)
+            return 0;
+        int64_t vs, vp;
+        if (!g_vsync.Get(&vs, &vp) || vp <= 0) return 0;
+        const double period = 1e9 / std::max(1, dsr::FrameRateNow());
+        const int64_t span = std::llround(period / double(vp));
+        if (span < 2 || std::fabs(double(span * vp) - period) > 0.03 * period) return 0;  // 60 fps at 60 Hz: not held
+        const int64_t now = SteadyNs();
+        if (int64_t(anchor_ns_) < now - 500'000'000) return 0;  // stale (a pause)
+        const int64_t want = int64_t(anchor_ns_) + int64_t(id - anchor_id_) * span * vp - vp / 2;
+        if (want <= now || want > now + 4 * span * vp) return 0;  // already due / implausible: as soon as ready
+        pinned_ids_[id % kPinned] = id;
+        pinned_at_[id % kPinned] = uint64_t(want + vp / 2);
+        pinned_span_ = int(span);
+        pinned_n_++;
+        return uint64_t(want);
     }
     int margin_cooldown_ = 0;
     double gpu_typ_ = 0, gpu_swing_ = 0;  // typical GPU time of a frame, and how far above it frames go (ms)
@@ -2376,7 +2445,7 @@ private:
     void ExplainFrame(const VkPastPresentationTimingGOOGLE& p, uint32_t prev_id, int64_t vp, bool early) {
         if (!mailbox_ || vp <= 0 || !p.earliestPresentTime) return;
         const double rd = vp / 1e6;
-        const double margin = std::fmod(double(p.presentMargin) / 1e6, rd);
+        const double margin = PinnedSlot(p.presentID) ? TrueMargin(p) : std::fmod(double(p.presentMargin) / 1e6, rd);
         double parts[5];
         if (!FrameParts(p.presentID, parts, int64_t(p.actualPresentTime) - int64_t(p.presentMargin))) return;
         const bool near_miss = margin < 0.15 * rd;
@@ -2506,7 +2575,8 @@ private:
         pi.swapchainCount = 1;
         pi.pSwapchains = &swapchain_;
         pi.pImageIndices = &idx;
-        VkPresentTimeGOOGLE ptime{++present_id_, 0};
+        ++present_id_;
+        VkPresentTimeGOOGLE ptime{present_id_, PinnedPresentTime(present_id_)};
         VkPresentTimesInfoGOOGLE ptimes{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};
         if (display_timing_) {
             ptimes.swapchainCount = 1;
@@ -6574,9 +6644,11 @@ private:
             }
         }
         // The player's HUD layout: a 2D draw whose triangles belong to different zones is drawn in pieces (HudSplit).
+        // The game's frame buffers are 1920x1080 (the docked limit) with the game drawing into the render size's
+        // corner: at 100% the frame is larger than the render size (only the sharp image, below 100%, is that size).
         if (dsr::hud::Active() && !hud_splitting_ && !colors.empty() && colors[0] &&
-            int(colors[0]->height) == dsr::GetRuntime().config.render_height &&
-            int(colors[0]->width) == dsr::GetRuntime().config.render_width && HudSplit(p, vin))
+            int(colors[0]->height) >= dsr::GetRuntime().config.render_height &&
+            int(colors[0]->width) >= dsr::GetRuntime().config.render_width && HudSplit(p, vin))
             return;
         // ---- skip_hidden (experimental; from PR #47): world draws that covered no pixel lately are left out ----------
         uint64_t occ_key = 0;
@@ -7213,9 +7285,12 @@ private:
         }
         // The player's HUD layout (settings hud_pos_*, "Edit HUD" in the settings menu): the zone a HUD draw is in
         // moves and grows by its viewport and scissor, in the frame's own size (the sharp image scaling follows).
-        if (dsr::hud::Active() && int(dyn_extent.height) == dsr::GetRuntime().config.render_height &&
-            int(dyn_extent.width) == dsr::GetRuntime().config.render_width && (!hud_box_w_ || hud_boxed_now))
-            HudLayoutApply(p, vin, dyn_extent, hud_boxed_now, &d.dyn);
+        if (dsr::hud::Active() && int(dyn_extent.height) >= dsr::GetRuntime().config.render_height &&
+            int(dyn_extent.width) >= dsr::GetRuntime().config.render_width && (!hud_box_w_ || hud_boxed_now))
+            HudLayoutApply(p, vin,
+                           VkExtent2D{uint32_t(dsr::GetRuntime().config.render_width),
+                                      uint32_t(dsr::GetRuntime().config.render_height)},
+                           hud_boxed_now, &d.dyn);
         if (sharp_src) {
             const float kx = float(extent.width) / float(sharp_rw_), ky = float(extent.height) / float(sharp_rh_);
             d.dyn.vp.x *= kx;
@@ -8668,12 +8743,13 @@ private:
                 LOGI(kTag, "on screen (display timing, last 10 s): %llu frames shown, %.2f ms apart on average; %llu "
                      "came a refresh or more late (a frame repeated or one dropped); %llu never shown (replaced); longest "
                      "gap %.1f ms; ready %.1f ms before the compositor took them on average (%llu within 15%% of a "
-                     "refresh of missing it, %llu quick corrections; aim %.1f ms; %llu came a refresh early); "
-                     "frame pacing %s%s",
+                     "refresh of missing it, %llu quick corrections; aim %.1f ms; %llu came a refresh early; %llu held to their "
+                     "refresh, %llu of them waited); frame pacing %s%s",
                      (unsigned long long)sn, sn ? ss / 1e3 / double(sn) : 0.0, (unsigned long long)sl,
                      (unsigned long long)mm, sm / 1e3, mn ? ms_ / 1e3 / double(mn) : 0.0, (unsigned long long)me,
                      (unsigned long long)mj, mn ? aim_sum_us_.exchange(0) / 1e3 / double(mn) : 0.0,
-                     (unsigned long long)early_n_.exchange(0),
+                     (unsigned long long)early_n_.exchange(0), (unsigned long long)pinned_n_.exchange(0),
+                     (unsigned long long)held_.exchange(0),
                      dsr::GetRuntime().config.mailbox_pacing ? "synced" : "classic",
                      DisplayFed() ? " (steered by display timing)" : "");
                 std::string causes;
@@ -9426,7 +9502,7 @@ private:
             HudLeftInPlace(0, why ? why : "unreadable", vs_hash, p.count, 0.0f, 0.0f, 0.0f, 0.0f);
             return -1;
         }
-        if (x0 <= 2.0f && x1 >= 1278.0f && y0 <= 2.0f && y1 >= 718.0f) {
+        if (HudMenuPanel(x0, x1, y0, y1)) {
             hud_menu_seen_ = true;
             return -1;
         }
@@ -9451,6 +9527,13 @@ private:
             HudLeftInPlace(1, "in no zone", vs_hash, p.count, x0, x1, y0, y1);
         }
         return g;
+    }
+    // A menu is open: a 2D draw covering a large part of the screen (the inventory's parchment, ~1180x660; a
+    // full-screen fade) comes before its contents. Only a full-screen quad counted before, so the inventory's
+    // pieces in the corner zones were moved and its text batches split between zones (the jumbled menu). The HUD's
+    // own parts are small (bars, icons, a boss bar 1000 wide but thin).
+    static bool HudMenuPanel(float x0, float x1, float y0, float y1) {
+        return (x1 - x0) * (y1 - y0) >= 0.4f * 1280.0f * 720.0f;
     }
     // Counts a 2D HUD draw that stays where the game puts it (kind 0: its vertices cannot be read, 1: in no zone, 2:
     // drawn after a full-screen draw) and logs the first few different ones: what they are decides whether
@@ -9506,7 +9589,10 @@ private:
                 blind = true;
             }
         }
-        if (ax0 <= 2.0f && ax1 >= 1278.0f && ay0 <= 2.0f && ay1 >= 718.0f) return false;  // a full-screen quad
+        if (HudMenuPanel(ax0, ax1, ay0, ay1)) {  // a menu's backing (or a full-screen quad): what follows stays put
+            hud_menu_seen_ = true;
+            return false;
+        }
         const bool large = ax1 - ax0 >= dsr::hud::ZoneMap::kNearMaxW || ay1 - ay0 >= dsr::hud::ZoneMap::kNearMaxH;
         if (!(many || (first_zone >= 0 && blind && large))) return false;
         // Runs of units with the same zone.
