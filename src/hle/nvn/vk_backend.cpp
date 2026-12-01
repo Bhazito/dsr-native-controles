@@ -1688,6 +1688,10 @@ public:
         sl.pending = true;
         sl.submits_queued++;
         sl.seq = ++submit_seq_;
+        pj.seq = sl.seq;
+        pj.frame_start = note_frame_start_;
+        pj.game_present = note_game_present_;
+        pj.render_present = SteadyNs();
         Rec([this, i = slot_, pj](VkCommandBuffer) { PresentSlot(i, pj); });
         Publish();
         NextSlot();
@@ -1989,7 +1993,14 @@ private:
     struct PresentJob {
         VkImage src = VK_NULL_HANDLE;  // the game's frame (in TRANSFER_SRC layout), or none: black
         int sw = 0, sh = 0;
+        uint64_t seq = 0;                                  // the slot's submission (its GPU time)
+        int64_t frame_start = 0, game_present = 0, render_present = 0;  // steady ns (late-frame diagnostics)
     };
+    int64_t note_frame_start_ = 0, note_game_present_ = 0;
+    void NoteGamePresent(int64_t frame_start_ns, int64_t present_ns) override {
+        note_frame_start_ = frame_start_ns;
+        note_game_present_ = present_ns;
+    }
     // ---- presentation check: twice (presents 300 and 1200), the middle row of what went to the screen and of the
     // game's frame are read back and compared in the log (a black screen with a good frame: the copy to the screen).
     VkBuffer pcheck_buf_ = VK_NULL_HANDLE;
@@ -2186,8 +2197,10 @@ private:
             if (last_fed_id_ && past_[k].presentID > last_fed_id_ + 1)
                 shown_missing_ += past_[k].presentID - last_fed_id_ - 1;
             if (past_[k].presentID > last_fed_id_) {
+                const uint32_t prev = last_fed_id_;
                 last_fed_id_ = past_[k].presentID;
                 FeedDisplayMargin(past_[k], vp);
+                ExplainFrame(past_[k], prev, vp);
             }
             if (last_shown_ns_ && t > last_shown_ns_) {
                 const double ms = double(t - last_shown_ns_) / 1e6;
@@ -2226,6 +2239,89 @@ private:
         // this cancels): margin over half a refresh = early, start later; under = late, start earlier.
         dsr::ReportPresentSlack(1.5 + (margin - 0.5 * rd));
         display_fed_at_ = SteadyNs();
+    }
+    // ---- late-frame diagnostics: where the time went for frames that nearly missed the compositor or were never
+    // shown. Per frame: the game's own work (its frame start to its present), the render thread (translating it, to
+    // its Present), the recorder (to the present's submission), and from there to ready for the compositor (the GPU
+    // finishing its queue; display timing: when it was shown less its margin, so plus a constant), with the GPU
+    // time of the frame. Each part against its typical value (slow average): the part that grew is the cause.
+    struct FrameRec {
+        uint32_t id = 0;
+        uint64_t seq = 0;
+        int64_t frame_start = 0, game_present = 0, render_present = 0, submit = 0;
+    };
+    static constexpr int kFrameRecs = 128;
+    FrameRec frame_recs_[kFrameRecs];
+    struct GpuRec {
+        uint64_t seq = 0;
+        float ms = 0;
+    } gpu_by_seq_[kFrameRecs];
+    double typ_[5] = {0, 0, 0, 0, 0};  // game, render, recorder, to ready, GPU (ms)
+    int explained_ = 0;
+    int64_t explain_window_ = 0;
+    std::atomic<uint64_t> cause_n_[5] = {};
+    static constexpr const char* kPartNames[5] = {"game", "render thread", "recorder", "GPU queue", "GPU time"};
+    bool FrameParts(uint32_t id, double* parts, int64_t shown_ready) {
+        const FrameRec& fr = frame_recs_[id % kFrameRecs];
+        if (fr.id != id || !fr.game_present || !fr.frame_start) return false;
+        parts[0] = (fr.game_present - fr.frame_start) / 1e6;
+        parts[1] = (fr.render_present - fr.game_present) / 1e6;
+        parts[2] = (fr.submit - fr.render_present) / 1e6;
+        parts[3] = shown_ready ? (shown_ready - fr.submit) / 1e6 : -1.0;
+        const GpuRec& g = gpu_by_seq_[fr.seq % kFrameRecs];
+        parts[4] = g.seq == fr.seq ? g.ms : -1.0;
+        return true;
+    }
+    void ExplainFrame(const VkPastPresentationTimingGOOGLE& p, uint32_t prev_id, int64_t vp) {
+        if (!mailbox_ || vp <= 0 || !p.earliestPresentTime) return;
+        const double rd = vp / 1e6;
+        const double margin = std::fmod(double(p.presentMargin) / 1e6, rd);
+        double parts[5];
+        if (!FrameParts(p.presentID, parts, int64_t(p.actualPresentTime) - int64_t(p.presentMargin))) return;
+        const bool near_miss = margin < 0.15 * rd;
+        const bool after_gap = prev_id && p.presentID > prev_id + 1;
+        if (!near_miss && !after_gap) {  // a normal frame: the typical values
+            for (int i = 0; i < 5; i++)
+                if (parts[i] >= 0) typ_[i] = typ_[i] ? typ_[i] + 0.02 * (parts[i] - typ_[i]) : parts[i];
+            return;
+        }
+        if (!typ_[0]) return;
+        auto describe = [&](uint32_t id, const double* v, const char* what) {
+            int worst = -1;
+            double grew = 0;
+            std::string s;
+            for (int i = 0; i < 5; i++) {
+                if (v[i] < 0) continue;
+                const double d = v[i] - typ_[i];
+                if (i != 4 && d > grew) {  // GPU time is inside the GPU queue part
+                    grew = d;
+                    worst = i;
+                }
+                char b[64];
+                snprintf(b, sizeof b, "%s%s %.1f (%+.1f)", s.empty() ? "" : ", ", kPartNames[i], v[i], d);
+                s += b;
+            }
+            if (worst == 3 && v[4] >= 0 && v[4] - typ_[4] > 0.5 * grew) worst = 4;  // the frame's own GPU time grew
+            if (worst >= 0) cause_n_[worst]++;
+            const int64_t now = SteadyNs();
+            if (now - explain_window_ > 10'000'000'000) {
+                explain_window_ = now;
+                explained_ = 0;
+            }
+            if (explained_++ < 12)
+                LOGI(kTag, "frame %u %s: ms (vs typical): %s -> %s", id, what, s.c_str(),
+                     worst >= 0 ? kPartNames[worst] : "nothing grew (the compositor?)");
+        };
+        if (after_gap)
+            for (uint32_t id = prev_id + 1; id < p.presentID; id++) {
+                double v[5];
+                if (FrameParts(id, v, 0)) describe(id, v, "never shown");
+            }
+        if (near_miss) {
+            char what[64];
+            snprintf(what, sizeof what, "nearly missed (ready %.1f ms before the compositor)", margin);
+            describe(p.presentID, parts, what);
+        }
     }
     bool DisplayFed() const { return display_fed_at_ && SteadyNs() - display_fed_at_ < 300'000'000; }
     void PresentSlot(int i, const PresentJob& pj) {
@@ -2291,6 +2387,15 @@ private:
         if (!TouchDraw(idx, sc, sc_layout)) CmdImageBarrier(cmd_, sc, sc_layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         MailboxHold();
         SubmitSlot(i, acquire_sem_, render_sem_);
+        {
+            FrameRec& fr = frame_recs_[(present_id_ + 1) % kFrameRecs];  // the ID this present gets below
+            fr.id = present_id_ + 1;
+            fr.seq = pj.seq;
+            fr.frame_start = pj.frame_start;
+            fr.game_present = pj.game_present;
+            fr.render_present = pj.render_present;
+            fr.submit = SteadyNs();
+        }
         if (check) PresentCheckRead();
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pi.waitSemaphoreCount = 1;
@@ -4688,6 +4793,7 @@ private:
             // The estimate (pacing without display timing) takes the whole list: with the GPU busy, the earlier
             // parts are not done when the last one is submitted (13 ms frames read as 1-2 ms from the last part).
             const double whole = ms + gpu_partial_ms_;
+            gpu_by_seq_[sl.seq % kFrameRecs] = {sl.seq, float(whole)};
             gpu_est_ms_ += (whole > gpu_est_ms_ ? 0.5 : 0.05) * (whole - gpu_est_ms_);
             gpu_partial_ms_ = 0;
             dsr::ReportGpuFrameTime(whole);  // fps = auto weighs it against the frame period
@@ -8386,6 +8492,13 @@ private:
                      (unsigned long long)mm, sm / 1e3, mn ? ms_ / 1e3 / double(mn) : 0.0, (unsigned long long)me,
                      dsr::GetRuntime().config.mailbox_pacing ? "synced" : "classic",
                      DisplayFed() ? " (steered by display timing)" : "");
+                std::string causes;
+                for (int c = 0; c < 5; c++)
+                    if (const uint64_t v = cause_n_[c].exchange(0)) causes += (causes.empty() ? "" : ", ") + std::to_string(v) + " " + kPartNames[c];
+                if (!causes.empty())
+                    LOGI(kTag, "late or dropped frames by cause (last 10 s): %s; typical ms: game %.1f, render thread %.1f, "
+                         "recorder %.1f, GPU queue %.1f, GPU time %.1f", causes.c_str(), typ_[0], typ_[1], typ_[2], typ_[3],
+                         typ_[4]);
             }
             drain_ms_ = 0;
             rec_batches_ = 0;
@@ -10149,6 +10262,7 @@ public:
     const char* Name() const override { return "vulkan"; }
     void Execute(const CmdList& cmds) override { Current()->Execute(cmds); }
     void Present(const TexRef& texture) override { Current()->Present(texture); }
+    void NoteGamePresent(int64_t fs, int64_t gp) override { static_cast<Backend*>(Current())->NoteGamePresent(fs, gp); }
     void RequestCapture(int delay_s) override { cur_.load(std::memory_order_acquire)->RequestCapture(delay_s); }
     void MarkTextureDirty(uint64_t addr) override { cur_.load(std::memory_order_acquire)->MarkTextureDirty(addr); }
     void SetTextureFrame(uint64_t addr, std::shared_ptr<const std::vector<uint8_t>> rgba, int w, int h) override {

@@ -165,6 +165,9 @@ public:
     virtual void Execute(const CmdList& cmds) = 0;
     // Show the window texture (null ref: nothing rendered yet).
     virtual void Present(const TexRef& texture) = 0;
+    // Before Present, on the render thread: when the game's frame started and when it presented (steady ns), for
+    // the late-frame diagnostics.
+    virtual void NoteGamePresent(int64_t /*frame_start_ns*/, int64_t /*present_ns*/) {}
     virtual const char* Name() const = 0;
     // Diagnostics: capture a frame `delay_s` seconds from now (e.g. during a video). Thread-safe.
     virtual void RequestCapture(int /*delay_s*/) {}

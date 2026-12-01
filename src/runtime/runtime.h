@@ -237,6 +237,8 @@ void ReportDisplayRefresh(int64_t last_ns, int64_t period_ns);
 std::string TakeLimiterReport();
 // The frame limiter is pacing to the display's refreshes (present_mode mailbox pacing reports came lately).
 bool DisplayPacingActive();
+// steady_clock ns when the game's current frame started (the frame limiter let it go): late-frame diagnostics.
+int64_t LastFrameStartNs();
 // The frame limiter paced the last frame itself (it is skipped while the game turns it off: loading screens, some
 // menus); then the present-side pace stands down.
 bool LimiterPacedRecently();

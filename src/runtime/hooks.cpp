@@ -600,7 +600,8 @@ std::atomic<float> g_present_slack_ms{0.0f};  // ReportPresentSlack: smoothed, m
 constexpr double kPacingSlackMs = 1.5;
 std::atomic<int64_t> g_present_slack_at{0};   // steady_clock ns of the last report
 std::atomic<int64_t> g_refresh_last{0}, g_refresh_period{0};  // ReportDisplayRefresh
-std::atomic<int64_t> g_limiter_paced_at{0};  // steady_clock ns of the last frame the limiter paced (LimiterPacedRecently)
+std::atomic<int64_t> g_limiter_paced_at{0};
+std::atomic<int64_t> g_frame_start_ns{0};  // LastFrameStartNs  // steady_clock ns of the last frame the limiter paced (LimiterPacedRecently)
 std::atomic<uint64_t> g_lim_grid{0}, g_lim_other{0}, g_lim_slept{0}, g_lim_sleep_ns{0}, g_lim_missed{0},
     g_lim_resync{0};
 std::atomic<int64_t> g_lim_phase_us{0}, g_lim_slack_sum_us{0}, g_lim_miss_sum_us{0};
@@ -789,6 +790,7 @@ void FrameLimiter(uint8_t* self, int /*fps*/) {
         seconds = std::max(1.0, std::round(seconds / p)) * p;
     }
     last = now;
+    g_frame_start_ns.store(now.time_since_epoch().count(), std::memory_order_relaxed);
     // Up to 1/20 s per step (1/min_fps with fps = auto and min_fps 15): slower devices keep the game at normal speed
     // instead of slow motion.
     const double slowest = rt.config.dynamic_fps ? std::min(MinFps(), 20) : 20;
@@ -921,6 +923,7 @@ bool LimiterPacedRecently() {
     return std::chrono::steady_clock::now().time_since_epoch().count() - g_limiter_paced_at.load(std::memory_order_relaxed) <
            100'000'000;
 }
+int64_t LastFrameStartNs() { return g_frame_start_ns.load(std::memory_order_relaxed); }
 bool DisplayPacingActive() {
     return std::chrono::steady_clock::now().time_since_epoch().count() - g_present_slack_at.load(std::memory_order_relaxed) <
            500'000'000;
