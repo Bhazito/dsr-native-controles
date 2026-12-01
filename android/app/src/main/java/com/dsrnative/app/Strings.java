@@ -748,7 +748,7 @@ final class Strings {
         put("haptic_strong", "Strong", "Forte", "Stark", "Forte", "Fuerte", "Forte", "Сильная", "強", "강하게", "强", "強");
         put("dyn_t", "Dynamic stick", "Stick dynamique", "Dynamischer Stick", "Stick dinamico", "Stick dinámico",
                 "Stick dinâmico", "Динамический стик", "ダイナミックスティック", "다이내믹 스틱", "动态摇杆", "動態搖桿");
-        put("dyn_n", "The left stick appears under your finger wherever you touch the left half of the screen.",
+        put("dyn_n", "The left stick appears under your finger wherever you touch the left half of the screen, and fades out after 4 seconds untouched.",
                 "Le stick gauche apparaît sous votre doigt là où vous touchez la moitié gauche de l'écran.",
                 "Der linke Stick erscheint unter dem Finger, wo Sie die linke Bildschirmhälfte berühren.",
                 "Lo stick sinistro compare sotto il dito dove tocchi la metà sinistra dello schermo.",

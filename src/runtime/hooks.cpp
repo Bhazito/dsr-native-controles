@@ -1296,7 +1296,16 @@ std::atomic<uint32_t> g_notify_msg{0};  // the nn::oe message waiting for TryPop
 }
 uint32_t TakeNotificationMessage() { return g_notify_msg.exchange(0); }
 
+// Off: the game does not make its buffers again. Its render size is read once at start (main+0x69c638 /
+// 0x69c684 in 1.0.3: a setting, 1280 x 720, kept in two globals the render targets are made from), and
+// OperationModeChanged only switches between two sets of screen buffers made at start, 1280x720 and 1920x1080
+// (main+0x711ff0; the message's handler, main+0x706b78, calls GetOperationMode and picks a set). The patched
+// instructions were never read again (Thor 13:12 log: 0.80 and 0.50 "applied", the picture stayed 720p) while the
+// renderer's own idea of the size followed them. Kept for a renderer-side scaler.
+constexpr bool kRenderScaleLiveWorks = false;
+
 bool SetRenderScaleLive(float scale) {
+    if (!kRenderScaleLiveWorks) return false;
     Runtime& rt = GetRuntime();
     if (!g_build || rt.config.docked || g_live_ar <= 0.0f || g_live_w <= 0 || g_live_h <= 0) return false;
     const GameBuild& b = *g_build;

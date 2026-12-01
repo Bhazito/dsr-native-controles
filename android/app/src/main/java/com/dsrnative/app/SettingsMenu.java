@@ -109,7 +109,7 @@ public final class SettingsMenu {
         TouchControls.sHaptic = "1".equals(v.get("touch_haptic"));
         TouchControls.setHapticMs(v.get("touch_haptic_ms"));
         TouchControls.setHapticMode(v.get("touch_haptic_mode"));
-        TouchControls.sDynStick = "1".equals(v.get("touch_stick_dynamic"));
+        TouchControls.sDynStick = !"0".equals(v.get("touch_stick_dynamic"));  // on unless turned off
         TouchControls.setLayout(v.get("touch_layout"));
         TouchControls.prepareSkinsDir(settingsPath);
         TouchControls.setSkin(activity, v.get("touch_skin"), settingsPath);
@@ -848,6 +848,68 @@ public final class SettingsMenu {
                 + Strings.t("scale_res", r[0], r[1]));
     }
 
+    /**
+     * A setting kept as a fraction (0.05 .. 1.00) shown as a percentage on a slider, from min% to max% in steps of
+     * step%. Saved and applied as the finger lifts (with a D-pad: at each step).
+     */
+    private void percentSlider(final String key, final String title, final int min, final int max, final int step,
+            final int def) {
+        TextView t = text(title, 15, TEXT, true);
+        t.setPadding(0, dp(10), 0, 0);
+        mBody.addView(t);
+        int cur = Math.round(parse(mValues.get(key), def / 100f) * 100f);
+        cur = Math.max(min, Math.min(max, Math.round((cur - min) / (float) step) * step + min));
+        final TextView label = text(cur + "%", 14, GOLD, true);
+        label.setPadding(0, dp(6), 0, 0);
+        mBody.addView(label);
+        final SeekBar bar = new SeekBar(mA);
+        bar.setMax((max - min) / step);
+        bar.setProgress((cur - min) / step);
+        bar.setFocusable(true);
+        bar.setPadding(dp(18), dp(12), dp(18), dp(12));
+        bar.setProgressTintList(ColorStateList.valueOf(GOLD));
+        bar.setThumbTintList(ColorStateList.valueOf(GOLD));
+        bar.setProgressBackgroundTintList(ColorStateList.valueOf(0xFF555555));
+        StateListDrawable bg = new StateListDrawable();
+        bg.addState(new int[] {android.R.attr.state_focused}, rounded(0xFF3A3A3A, 10, 0xFFFFFFFF));
+        bg.addState(new int[] {}, rounded(CARD, 10, 0));
+        bar.setBackground(bg);
+        final boolean[] touching = {false};
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar b, int progress, boolean fromUser) {
+                label.setText((min + progress * step) + "%");
+                if (fromUser && !touching[0]) save(progress);
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar b) {
+                touching[0] = true;
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar b) {
+                touching[0] = false;
+                save(b.getProgress());
+            }
+
+            private void save(int progress) {
+                String v = String.format(Locale.ROOT, "%.2f", (min + progress * step) / 100f);
+                if (same(v, mValues.get(key))) return;
+                if (!writeSetting(key, v)) {
+                    cantSave();
+                    return;
+                }
+                mValues.put(key, v);
+                applyChoice(key, title, v);
+            }
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(6);
+        mBody.addView(bar, lp);
+    }
+
     private void renderScale() {
         final String title = Strings.t("scale_t");
         TextView t = text(title, 15, TEXT, true);
@@ -934,9 +996,8 @@ public final class SettingsMenu {
         for (int i = 0; i < folders.size(); i++) skinValues[2 + i] = skinLabels[2 + i] = folders.get(i);
         choice("touch_skin", Strings.t("skin_t"), Strings.t("skin_n"), skinValues, skinLabels,
                 TouchControls.SKIN_DEFAULT);
-        choice("touch_opacity", Strings.t("opacity_t"), null, new String[] {"0.3", "0.5", "0.7", "1.0"},
-                new String[] {"30%", "50%", "70%", "100%"}, "0.7");
-        toggle("touch_stick_dynamic", Strings.t("dyn_t"), Strings.t("dyn_n"), "1", "0", "0");
+        percentSlider("touch_opacity", Strings.t("opacity_t"), 5, 100, 5, 70);
+        toggle("touch_stick_dynamic", Strings.t("dyn_t"), Strings.t("dyn_n"), "1", "0", "1");
         toggle("touch_haptic", Strings.t("haptic_t"), Strings.t("haptic_n"), "1", "0", "0");
         choice("touch_haptic_mode", Strings.t("haptic_m"), null, new String[] {"both", "vib", "sys"},
                 new String[] {Strings.t("haptic_both"), Strings.t("haptic_motor"), Strings.t("haptic_sys")}, "both");
@@ -1661,6 +1722,7 @@ public final class SettingsMenu {
             now = true;
         } else if (key.equals("touch_stick_dynamic")) {
             TouchControls.sDynStick = "1".equals(value);
+            TouchControls.dynStickChanged();
             now = true;
         } else if (key.equals("touch_haptic") || key.equals("touch_haptic_ms") || key.equals("touch_haptic_mode")) {
             if (key.equals("touch_haptic")) TouchControls.sHaptic = "1".equals(value);

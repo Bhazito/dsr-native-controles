@@ -193,7 +193,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
     static volatile boolean sEditing;
 
     /** settings.txt touch_stick_dynamic: the left stick starts under the finger (left half of the screen). */
-    static volatile boolean sDynStick = false;
+    static volatile boolean sDynStick = true;
 
     /** settings.txt touch_haptic: a short vibration each time a button is pressed. */
     static volatile boolean sHaptic = false;
@@ -466,7 +466,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
                 v.addTo(activity, 0);
                 return;
             }
-            sView.mOpacity = Math.max(0.1f, Math.min(1.0f, opacity));
+            sView.mOpacity = Math.max(0.05f, Math.min(1.0f, opacity));
             sView.mCameraSpeed = Math.max(0.1f, Math.min(10f, cameraSpeed));
             sView.invalidate();
         });
@@ -574,6 +574,47 @@ public final class TouchControls extends View implements InputManager.InputDevic
 
     // Stick: fixed in place; a finger that comes down on it (or near it) drives it.
     private int mStickPointer = -1;
+    // Dynamic stick: the left stick fades out after STICK_IDLE_MS untouched (STICK_FADE_MS long) and shows again
+    // under the finger. With the stick fixed in place it always stays.
+    private static final long STICK_IDLE_MS = 4000, STICK_FADE_MS = 500;
+    private long mStickIdleSince = android.os.SystemClock.uptimeMillis();
+    private final Runnable mStickFadeTick = new Runnable() {
+        @Override
+        public void run() {
+            final float a = stickAlpha();
+            invalidate();
+            if (a > 0f) postDelayed(this, a < 1f ? 16 : STICK_IDLE_MS - stickIdleMs() + 1);
+        }
+    };
+
+    private long stickIdleMs() {
+        return android.os.SystemClock.uptimeMillis() - mStickIdleSince;
+    }
+
+    /** How visible the left stick is (1 = as set; 0 = faded out). */
+    private float stickAlpha() {
+        if (!sDynStick || mEditing || mStickPointer >= 0) return 1f;
+        final long idle = stickIdleMs();
+        if (idle < STICK_IDLE_MS) return 1f;
+        return Math.max(0f, 1f - (idle - STICK_IDLE_MS) / (float) STICK_FADE_MS);
+    }
+
+    /** Settings menu: the dynamic stick was turned on or off (shown again; fades later if on). */
+    static void dynStickChanged() {
+        final TouchControls v = sView;
+        if (v == null) return;
+        v.post(() -> {
+            v.stickIdleFromNow();
+            v.invalidate();
+        });
+    }
+
+    /** The stick was let go (or shown again): it stays for STICK_IDLE_MS, then fades. */
+    private void stickIdleFromNow() {
+        mStickIdleSince = android.os.SystemClock.uptimeMillis();
+        removeCallbacks(mStickFadeTick);
+        if (sDynStick) postDelayed(mStickFadeTick, STICK_IDLE_MS);
+    }
     private float mStickBaseX, mStickBaseY, mStickX, mStickY, mStickRadius;
     private float mStickHomeX, mStickHomeY;  // where the layout puts the stick (its base moves while it is dynamic)
     private boolean mStickDyn;  // the base is where the finger came down
@@ -732,7 +773,8 @@ public final class TouchControls extends View implements InputManager.InputDevic
         mActivity = activity;
         mCameraSpeed = Math.max(0.1f, Math.min(10f, cameraSpeed));
         mDensity = activity.getResources().getDisplayMetrics().density;
-        mOpacity = Math.max(0.1f, Math.min(1.0f, opacity));
+        mOpacity = Math.max(0.05f, Math.min(1.0f, opacity));
+        stickIdleFromNow();  // a dynamic stick shows for a few seconds, then fades
         mStroke.setStyle(Paint.Style.STROKE);
         mStroke.setColor(0xFFFFFFFF);
         mText.setColor(0xFFFFFFFF);
@@ -1632,6 +1674,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
         if (mKind[id] == K_STICK) {
             mStickPointer = -1;
             endDynStick();
+            stickIdleFromNow();
         }
         if (mKind[id] == K_RSTICK) mRStickPointer = -1;
         mKind[id] = K_NONE;
@@ -1810,9 +1853,14 @@ public final class TouchControls extends View implements InputManager.InputDevic
         // Stick (the knob stays inside the ring).
         final float bx = mStickBaseX, by = mStickBaseY;
         final boolean stickSel = mEditing && ("stick".equals(mDragGroup) || "stick".equals(mSelGroup));
-        drawStickBase(c, skin, bx, by, mStickPointer >= 0, stickSel);
-        float[] k = knob();
-        drawStickNub(c, skin, k[0], k[1], mStickPointer >= 0);
+        final float sa = stickAlpha();
+        if (sa > 0f) {
+            final int sl = sa < 0.999f ? c.saveLayerAlpha(null, Math.round(255 * sa)) : -1;
+            drawStickBase(c, skin, bx, by, mStickPointer >= 0, stickSel);
+            float[] k = knob();
+            drawStickNub(c, skin, k[0], k[1], mStickPointer >= 0);
+            if (sl >= 0) c.restoreToCount(sl);
+        }
         // Camera stick, only while touched, faint: 10% opaque on screen (whatever touch_opacity is). Nothing is
         // drawn for the swipe camera.
         if (mRStickPointer >= 0 && !sSwipe) {
@@ -1997,9 +2045,12 @@ public final class TouchControls extends View implements InputManager.InputDevic
                 int n = 0;
                 final float o = mOpacity;
                 final boolean stickOn = mStickPointer >= 0;
-                n = addQuad(n, stickOn ? SP_BASE_ON : SP_BASE, mStickBaseX, mStickBaseY, o);
-                float[] k = knob();
-                n = addQuad(n, stickOn ? SP_NUB_ON : SP_NUB, k[0], k[1], o);
+                final float so = o * stickAlpha();
+                if (so > 0f) {
+                    n = addQuad(n, stickOn ? SP_BASE_ON : SP_BASE, mStickBaseX, mStickBaseY, so);
+                    float[] k = knob();
+                    n = addQuad(n, stickOn ? SP_NUB_ON : SP_NUB, k[0], k[1], so);
+                }
                 if (mRStickPointer >= 0 && !sSwipe) {
                     final Map<String, Bitmap> skin = sSkin;
                     n = addQuad(n, SP_RING, mRBaseX, mRBaseY, skin.containsKey("ring") ? 0.40f : 0.10f);
