@@ -2295,7 +2295,7 @@ private:
             // corrected for the rest of the session).
             double gpu[5];
             const bool heavy = FrameParts(p.presentID, gpu, 0) && gpu_typ_ > 0 && gpu[4] > gpu_typ_ + 0.2 * rd;
-            PinLanded(p, vp, usable && margin >= 0.9 * rd, usable ? margin : 0.0, span, heavy);
+            PinLanded(p, vp, usable, usable && margin >= 0.9 * rd, span, heavy);
         }
         if (!usable) return;
         if (pinned) {
@@ -2415,7 +2415,7 @@ private:
     int64_t pin_lat_ = 0;     // shown - slot of a frame on its refresh (ns); 0 = being learned
     int64_t pin_bias_ = 0;    // how much before its refresh a frame is asked for (ns)
     int64_t pin_base_ = 0;    // pin_lat_ as learned (the schedule moves back no earlier than this)
-    int pin_late_run_ = 0, pin_early_ready_run_ = 0;
+    int pin_late_run_ = 0, pin_calm_ = 0;
     std::atomic<uint64_t> pin_moves_later_{0}, pin_moves_earlier_{0};
     std::atomic<uint64_t> pin_on_target_{0}, pin_late_{0}, pin_early_{0}, pin_overheld_n_{0};
     std::atomic<bool> pin_reset_req_{false};
@@ -2423,7 +2423,7 @@ private:
         pin_lat_ = pin_base_ = 0;
         pin_bias_ = 0;  // set again on the next held frame (half a refresh)
         lat_samples_.clear();
-        pin_late_run_ = pin_early_ready_run_ = 0;
+        pin_late_run_ = pin_calm_ = 0;
     }
     // Every frame shown: before holding starts, the latency is learned from it.
     void PinLearn(const VkPastPresentationTimingGOOGLE& p) {
@@ -2444,55 +2444,62 @@ private:
     // Late though ready: asked for too late, a quarter refresh earlier from now, at most three quarters. Asked a whole
     // refresh or more early (up to 1.5 refreshes before), a frame is asked for the refresh before its own, and
     // Android stopped reporting usable margins (Thor 15:50 log: 20.9 ms asked, from then on no held frame gave one).
-    // Late again with that much: the schedule moves a refresh later instead. Late in a GPU-heavier stretch (a frame
-    // more than a fifth of a refresh above the typical GPU time), or late and not ready: three in a row move the
-    // schedule a refresh later (Thor 15:50: GPU 16 -> 22-23 ms a frame, frames ready only 0.5-2.4 ms before the
-    // compositor, and three slipped a refresh while what was asked went 8.4 -> 20.9 ms).
-    // Moved later, it comes back: ready over a refresh before its refresh (a refresh would still leave
-    // the frame ready on time) for 5 s in a row, the schedule moves a refresh earlier again, down to what was learned.
-    void PinLanded(const VkPastPresentationTimingGOOGLE& p, int64_t vp, bool waited, double margin_ms, int span,
+    // Late again with that much: the schedule moves a refresh later instead. Late and not ready, or late in a
+    // GPU-heavier stretch (a frame more than a fifth of a refresh above the typical GPU time): three in a row move the
+    // schedule a refresh later (Thor 15:50: GPU 16 -> 22-23 ms a frame, and three slipped a refresh while what was
+    // asked went 8.4 -> 20.9 ms).
+    // A frame whose margin is not usable says nothing of whether it was ready: it counts for neither. (Counted as not
+    // ready, the schedule ran away: the later it was, the earlier frames were ready, the more margins were too long to
+    // use, and every three late ones moved it later again: 32.6 -> 199.6 ms in a minute, Thor 16:16 log.) The
+    // schedule stays within one refresh of what was learned (32.6 ms at most 49 on a Thor), and comes back: 5 s without a frame late and not ready (or
+    // heavy) and it moves a refresh earlier, down to what was learned.
+    void PinLanded(const VkPastPresentationTimingGOOGLE& p, int64_t vp, bool usable, bool waited, int span,
                    bool heavy) {
         const int64_t meant = int64_t(pinned_at_[p.presentID % kPinned]);
         const int64_t off = int64_t(p.actualPresentTime) - meant;
         const int64_t refreshes = (off + (off >= 0 ? vp / 2 : -vp / 2)) / vp;
         const double rd = vp / 1e6;
+        const int calm_frames = int(5000.0 / (span * rd));
         if (refreshes == 0) {
             pin_on_target_++;
             pin_late_run_ = 0;
             pin_lat_ += off / 10;  // follow the screen's refresh times
-            // Ready over 2.2 refreshes before the compositor took it: a refresh sooner would still leave 1.2 (more than
-            // the frames had when the latency was learned, 21-25 ms at 60 Hz).
-            if (pin_lat_ - vp >= pin_base_ - vp / 4 && margin_ms >= 2.2 * rd) {
-                if (++pin_early_ready_run_ >= int(5000.0 / (span * rd))) {
-                    pin_lat_ -= vp;
-                    pin_early_ready_run_ = 0;
-                    pin_moves_earlier_++;
-                }
-            } else {
-                pin_early_ready_run_ = 0;
-            }
         } else if (refreshes > 0) {
             pin_late_++;
-            pin_early_ready_run_ = 0;
-            if (waited && !heavy) {  // it was ready: asked for too late
+            if (!usable) {
+                // not known whether it was ready: neither way
+            } else if (waited && !heavy) {  // it was ready: asked for too late
                 pin_overheld_n_++;
                 if (pin_bias_ < 3 * vp / 4) {
                     pin_bias_ = std::min(pin_bias_ + vp / 4, 3 * vp / 4);
-                } else {
+                } else if (pin_lat_ + vp <= pin_base_ + vp + vp / 4) {
                     pin_lat_ += vp;
                     pin_bias_ = vp / 2;
                     pin_late_run_ = 0;
+                    pin_calm_ = 0;
                     pin_moves_later_++;
                 }
-            } else if (++pin_late_run_ >= 3) {
-                pin_lat_ += vp;  // frames take longer now: a refresh more
-                pin_late_run_ = 0;
-                pin_moves_later_++;
+            } else {
+                pin_calm_ = 0;
+                if (++pin_late_run_ >= 3) {
+                    pin_late_run_ = 0;
+                    if (pin_lat_ + vp <= pin_base_ + vp + vp / 4) {
+                        pin_lat_ += vp;  // frames take longer now: a refresh more
+                        pin_moves_later_++;
+                    }
+                }
             }
         } else {
             pin_early_++;
-            pin_late_run_ = pin_early_ready_run_ = 0;
+            pin_late_run_ = 0;
             pin_bias_ = std::max<int64_t>(0, pin_bias_ - vp / 4);
+        }
+        if (++pin_calm_ >= calm_frames) {
+            pin_calm_ = 0;
+            if (pin_lat_ - vp >= pin_base_ - vp / 4) {
+                pin_lat_ -= vp;
+                pin_moves_earlier_++;
+            }
         }
     }
     uint64_t PinnedPresentTime(uint32_t id, int64_t slot) {
