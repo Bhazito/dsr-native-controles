@@ -634,6 +634,53 @@ void ApplyFxClusterFix(Runtime& rt) {
     LOGI("hooks", "effect cluster fix: effects with more than 384 pieces are drawn in part instead of overwriting memory");
 }
 
+// Brightness investigation (detailed diagnostic files; 1.0.3, build 6569410c): the game's exposure reader. Each
+// frame (message 0x8079 to its entity, main+0x66143c -> 0x6611ac) it may read the light adaptation's 16x16 R32F
+// result on the CPU (main+0x712c9c: the texture's storage, then a callback) and store it where the renderer takes
+// its exposure (+0x1e0); the tone mapping's exposure stays at the game's default 1.3 in our port. The callback
+// (main+0x66134c: the first float, NaN -> 1) is replaced by an identical host function that also notes each read:
+// whether the reader runs at all, what it reads and from where.
+struct ExposureReadArg {
+    uint32_t size;
+    uint32_t pad;
+    const float* ptr;
+};
+std::atomic<uint64_t> g_exposure_reads{0};
+std::atomic<int64_t> g_exposure_logged_ns{0};
+void ExposureReadCallback(const ExposureReadArg* a, float* out) {
+    if (!a || !out) return;
+    float v;
+    memcpy(&v, a->ptr, 4);
+    uint32_t bits;
+    memcpy(&bits, &v, 4);
+    if ((bits & 0x7f800000u) == 0x7f800000u && (bits & 0x7fffffu)) v = 1.0f;
+    *out = v;
+    const uint64_t n = g_exposure_reads.fetch_add(1, std::memory_order_relaxed) + 1;
+    const int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
+    const int64_t last = g_exposure_logged_ns.load(std::memory_order_relaxed);
+    if (n == 1 || now - last > 10'000'000'000) {
+        g_exposure_logged_ns.store(now, std::memory_order_relaxed);
+        LOGI("hooks", "exposure reader: %llu reads so far, the last %.4f from @%llx (%u bytes)", (unsigned long long)n,
+             v, (unsigned long long)uintptr_t(a->ptr), a->size);
+    }
+}
+void ProbeExposureReader(Runtime& rt, const GameBuild& b) {
+    if (!rt.config.detailed_logs || strncmp(b.build_id, "6569410c", 8)) return;
+    constexpr uint64_t kCallback = 0x66134c;
+    constexpr uint32_t kFirst = 0xb4000260;  // cbz x0, ...
+    uint32_t insn;
+    memcpy(&insn, reinterpret_cast<const void*>(rt.main.Addr(kCallback)), 4);
+    std::string err;
+    if (insn != kFirst) {
+        LOGW("hooks", "exposure reader probe: unexpected code at main+0x%lx", (unsigned long)kCallback);
+        return;
+    }
+    if (rt.main.HookFunction(kCallback, reinterpret_cast<void*>(&ExposureReadCallback), &err))
+        LOGI("hooks", "exposure reader probe on (brightness investigation): its reads are logged");
+    else
+        LOGW("hooks", "exposure reader probe: %s", err.c_str());
+}
+
 void SkipIntroLogos(Runtime& rt, const GameBuild& b) {
     const LogoSkip* p = nullptr;
     for (const LogoSkip& l : kLogoSkips)
@@ -1282,6 +1329,7 @@ void InstallGameHooks() {
             LOGW("hooks", "dynamic buffer size not changed (%s)", err.c_str());
     }
     InstallSwipeCamera(rt, b);
+    ProbeExposureReader(rt, b);
     const Hook hooks[] = {
         {b.log, reinterpret_cast<void*>(&EngineLog), "engine log"},
         {b.vlog, reinterpret_cast<void*>(&EngineLogV), "engine vlog"},
