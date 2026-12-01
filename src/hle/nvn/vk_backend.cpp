@@ -2021,9 +2021,12 @@ private:
         int64_t frame_slot = 0;  // the refresh the frame limiter paced the frame on (0: not on the grid)
     };
     int64_t note_frame_start_ = 0, note_game_present_ = 0, note_frame_slot_ = 0;
-    void NoteGamePresent(int64_t frame_start_ns, int64_t present_ns) override {
+    void NoteGamePresent(int64_t frame_start_ns, int64_t present_ns, int64_t frame_slot_ns) override {
         note_frame_start_ = frame_start_ns;
-        note_frame_slot_ = dsr::LastFrameSlotNs();
+        // Taken on the game thread with the frame (read here, the render thread being up to two frames behind,
+        // it was often the next frame's refresh: held frames were then meant for a refresh two away, a refresh
+        // early and late in turn whenever the render thread fell behind or caught up; Thor 15:12 log).
+        note_frame_slot_ = frame_slot_ns;
         note_game_present_ = present_ns;
     }
     // ---- presentation check: twice (presents 300 and 1200), the middle row of what went to the screen and of the
@@ -11097,7 +11100,9 @@ public:
     const char* Name() const override { return "vulkan"; }
     void Execute(const CmdList& cmds) override { Current()->Execute(cmds); }
     void Present(const TexRef& texture) override { Current()->Present(texture); }
-    void NoteGamePresent(int64_t fs, int64_t gp) override { static_cast<Backend*>(Current())->NoteGamePresent(fs, gp); }
+    void NoteGamePresent(int64_t fs, int64_t gp, int64_t slot) override {
+        static_cast<Backend*>(Current())->NoteGamePresent(fs, gp, slot);
+    }
     void RequestCapture(int delay_s) override { cur_.load(std::memory_order_acquire)->RequestCapture(delay_s); }
     void MarkTextureDirty(uint64_t addr) override { cur_.load(std::memory_order_acquire)->MarkTextureDirty(addr); }
     void SetTextureFrame(uint64_t addr, std::shared_ptr<const std::vector<uint8_t>> rgba, int w, int h) override {

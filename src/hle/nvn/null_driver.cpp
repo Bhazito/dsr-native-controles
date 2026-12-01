@@ -666,8 +666,9 @@ void QueuePresentTexture(void* queue, void* window, int index) {
     presents[0] = presents[1];
     const int64_t fs = dsr::LastFrameStartNs(), gp = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                                           std::chrono::steady_clock::now().time_since_epoch()).count();
-    presents[1] = GpuEnqueue([tex, fs, gp] {
-        GetBackend().NoteGamePresent(fs, gp);
+    const int64_t slot = dsr::LastFrameSlotNs();
+    presents[1] = GpuEnqueue([tex, fs, gp, slot] {
+        GetBackend().NoteGamePresent(fs, gp, slot);
         GetBackend().Present(tex);
     });
     NoteWindowTexturePresent(window, index, presents[1]);
