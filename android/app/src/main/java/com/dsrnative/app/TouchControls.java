@@ -1568,12 +1568,15 @@ public final class TouchControls extends View implements InputManager.InputDevic
     private final float[] mQuads = new float[9 * 64];
     private boolean mGpuActive;  // the renderer draws the controls
     private boolean mCpuHolds;   // this view's layer still shows controls drawn here
+    private int mGpuPolls;
     private final Runnable mGpuPoll = new Runnable() {
         @Override
         public void run() {
             if (sView != TouchControls.this) return;
             publishGpu();
-            if (gpuState() == 0) mHandler.postDelayed(this, 200);  // until the renderer says whether it draws them
+            // Until the renderer says whether it draws them (every 200 ms, then every 2 s after a minute: the game
+            // may not be drawing frames yet).
+            if (gpuState() == 0) mHandler.postDelayed(this, ++mGpuPolls < 300 ? 200 : 2000);
         }
     };
 
@@ -1633,6 +1636,10 @@ public final class TouchControls extends View implements InputManager.InputDevic
         final int vw = getWidth(), vh = getHeight();
         try {
             if (!mShown || mEditing || vw <= 0 || vh <= 0) {
+                // The atlas still goes (once the view has a size), so the renderer can say whether it draws them:
+                // with the controls hidden from the start (a controller), that answer would never come and the
+                // poll would run on.
+                if (vw > 0 && vh > 0) ensureAtlas();
                 nativeQuads(null, 0, Math.max(1, vw), Math.max(1, vh));
             } else {
                 ensureAtlas();
