@@ -111,6 +111,15 @@ struct RuntimeConfig {
     // The swapchain has the game's frame size and the system compositor scales it to the screen, instead of the
     // GPU filling a screen-sized image each frame.
     bool compositor_scaling = true;
+    // adaptive_output (settings menu "Adaptive output"): the output resolution (the sharp image: HUD, text and what
+    // FXAA / FSR enlarge the 3D picture into) follows the GPU's load while the game runs: it goes down in steps of
+    // 0.85x after sustained pressure (measured GPU time above 95% of the frame period for 60 frames), from
+    // adaptive_max (<= 1.0) down to adaptive_min (and never under the game's render size), and back up one step
+    // after 360 frames under 65%. Under the last step the sharp image is bypassed (FXAA / FSR / sharp HUD off). Needs
+    // sharp_hud, fxaa or fsr. The game's own render resolution (render_scale) is fixed at start. Applied while playing.
+    bool adaptive_output = false;
+    float adaptive_min = 0.50f;
+    float adaptive_max = 1.00f;
     // GPUs without BC textures (Mali; Adreno 6xx without BCeNabler): BC1 textures are re-encoded as ETC2 (same size
     // as BC1) instead of decoded to RGBA8 (4x larger), when the GPU has ETC2 (bc_etc2); BC3 too with bc3_etc2
     // (4x smaller than RGBA8, but lossier: off by default).
@@ -228,6 +237,7 @@ int FrameRateNow();  // the rate the frame limiter paces to now (the cap, or the
 // Smoothed GPU time of one submission in ms (0 = not known yet), from the Vulkan backend's GPU timestamps: what the
 // dynamic frame rate (fps = auto) weighs against the frame period.
 void ReportGpuFrameTime(double ms);
+float GpuFrameMs();  // smoothed GPU time of a frame in ms (0 = none measured yet)
 // present_mode mailbox pacing (vk_backend.cpp, MailboxHold), once per frame: how much earlier than its aim (half a
 // refresh before the nearest refresh) the frame will finish, in ms, within half a refresh (negative: later). The
 // frame limiter moves the phase of its refresh-grid deadlines by it.
@@ -256,6 +266,10 @@ bool LimiterPacedRecently();
 // -1 not known yet (no Vulkan device). The menu turns texture_mip_skip on with performance mode only without BC.
 void SetGpuHasBc(bool has);
 int GpuHasBc();
+// Render scale while the game runs (experimental; the menu's render scale): patches the resolution again and tells
+// the game its display mode changed. False if it could not (the game keeps its resolution).
+bool SetRenderScaleLive(float scale);
+uint32_t TakeNotificationMessage();  // the nn::oe message to hand to the game next (0 = none)
 bool FrameRateAdjustable();  // the frame rate patches are in: config.target_fps may change while the game runs
 // The rate a fixed cap paces at: target_fps (30..60), or with fps = unlocked the screen's refresh rate (60..144).
 inline int FixedFps(const RuntimeConfig& c) {

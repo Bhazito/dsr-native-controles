@@ -59,6 +59,7 @@
 #include "hle/nvn/parallel.h"
 #include "runtime/runtime.h"
 #include "hle/nvn/layout.h"
+#include "hle/nvn/hud_layout.h"
 #include "hle/os/os.h"
 #include "hle/os/write_watch.h"
 #include "hle/nvn/shader/translator.h"
@@ -1627,6 +1628,10 @@ public:
     void Present(const TexRef& tex) override {
         std::lock_guard<std::mutex> lk(m_);
         if (Lost() || !EnsureDevice()) return;
+        RenderSizeSync();
+        hud_menu_seen_ = false;
+        hud_prev_group_ = -1;
+        hud_prev_vs_ = 0;
         FinishUploads();
         ReportDraws();
         ProfCollect();
@@ -1648,12 +1653,17 @@ public:
         Image* sharp = nullptr;
         if (src) {
             src->presented = true;
-            if (sharp_w_ && src->width == sharp_rw_ && src->height == sharp_rh_) sharp = SharpImage(*src);
+            if (!adaptive_low_ && sharp_w_ && src->width == sharp_rw_ && src->height == sharp_rh_) sharp = SharpImage(*src);
         }
         Image* const game_frame = src;
         if (sharp) src = sharp;  // its size decides the swapchain's
         // The swapchain is sized for the game's frame (see EnsureSwapchain): a frame of another size remakes it.
-        if (src && dsr::GetRuntime().config.compositor_scaling && (src->width != frame_w_ || src->height != frame_h_)) {
+        // With adaptive_output the swapchain only grows: the output image shrinking and growing again (the levels, see
+        // AdaptiveOutputUpdate) is scaled to it by the blit below, so no step remakes the swapchain (a hitch).
+        if (src && (dsr::GetRuntime().config.compositor_scaling || dsr::GetRuntime().config.adaptive_output) &&
+            (src->width != frame_w_ || src->height != frame_h_) &&
+            (!dsr::GetRuntime().config.adaptive_output || frame_w_ == 0 || src->width > frame_w_ ||
+             src->height > frame_h_)) {
             frame_w_ = src->width;
             frame_h_ = src->height;
             if (swapchain_) swapchain_dirty_ = true;
@@ -1676,6 +1686,13 @@ public:
                 logged_first_image_ = true;
                 LOGI(kTag, "showing the game's frame: %dx%d (format %d)", pj.sw, pj.sh, src->nvn_format);
             }
+            if (game_frame && (game_frame->width != last_game_w_ || game_frame->height != last_game_h_)) {
+                if (last_game_w_)
+                    LOGI(kTag, "game frame size: %dx%d -> %dx%d", last_game_w_, last_game_h_, game_frame->width,
+                         game_frame->height);
+                last_game_w_ = game_frame->width;
+                last_game_h_ = game_frame->height;
+            }
         }
         barriers_ += 2;
         ProfPresentEnd();
@@ -1695,6 +1712,7 @@ public:
         Rec([this, i = slot_, pj](VkCommandBuffer) { PresentSlot(i, pj); });
         Publish();
         NextSlot();
+        AdaptiveOutputUpdate();
         if (++presented_ == 1) LOGI(kTag, "first frame on screen");
         SplitAutoCheck();
         DynamicRenderingStep();
@@ -2201,7 +2219,12 @@ private:
                 shown_missing_ += past_[k].presentID - last_fed_id_ - 1;
             if (past_[k].presentID > last_fed_id_) {
                 const uint32_t prev = last_fed_id_;
-                const bool early = CameEarly(past_[k], prev, last_fed_ns_, vp);
+                const int slot = SlotShift(past_[k], prev, last_fed_ns_, vp);
+                // Early only if the frame shown before it was on its own refresh: after one shown a refresh late,
+                // the next frame on time also has fewer refreshes behind it than frames (Thor 12:49 log: heavier
+                // GPU frames, the drop after them reported as "came a refresh early").
+                const bool early = slot < 0 && !last_fed_late_;
+                last_fed_late_ = slot > 0;
                 last_fed_id_ = past_[k].presentID;
                 last_fed_ns_ = t;
                 FeedDisplayMargin(past_[k], vp, early);
@@ -2238,14 +2261,17 @@ private:
     // the earlier refresh) though it was early (Thor, 10:21 log: runs of 8-13 such frames, all parts at or below
     // typical). Holding each frame to its refresh (desiredPresentTime) made it worse: a held frame waits in the
     // mailbox, and the next one, presented ~17 ms later while the GPU is 25 ms deep, replaced it (10:46 log).
-    bool CameEarly(const VkPastPresentationTimingGOOGLE& p, uint32_t prev_id, uint64_t prev_ns, int64_t vp) const {
-        if (!prev_id || !prev_ns || vp <= 0 || p.actualPresentTime <= prev_ns || p.presentID < prev_id + 2) return false;
+    // Refreshes gone by since the previous frame shown, less the frames presented since (in frame periods): below
+    // 0 the frame came early, above 0 late (or one before it was), 0 on its refresh or not known.
+    bool last_fed_late_ = false;
+    int SlotShift(const VkPastPresentationTimingGOOGLE& p, uint32_t prev_id, uint64_t prev_ns, int64_t vp) const {
+        if (!prev_id || !prev_ns || vp <= 0 || p.actualPresentTime <= prev_ns || p.presentID <= prev_id) return 0;
         const double period = 1e9 / std::max(1, dsr::FrameRateNow());
         const int64_t spacing = std::llround(period / double(vp));
-        if (spacing < 1 || std::fabs(double(spacing * vp) - period) > 0.03 * period) return false;  // off the grid
+        if (spacing < 1 || std::fabs(double(spacing * vp) - period) > 0.03 * period) return 0;  // off the grid
         const double slots = double(p.actualPresentTime - prev_ns) / double(spacing * vp);
-        if (slots > 4.0) return false;  // a pause or a hitch: nothing to tell
-        return std::llround(slots) < int64_t(p.presentID - prev_id);
+        if (slots > 4.0) return 0;  // a pause or a hitch: nothing to tell
+        return int(std::llround(slots) - int64_t(p.presentID - prev_id));
     }  // steady ns of the last fed margin (MailboxHold stands down while it is fresh)
     std::atomic<uint64_t> margin_n_{0}, margin_sum_us_{0}, margin_edge_{0}, shown_missing_{0};
     void FeedDisplayMargin(const VkPastPresentationTimingGOOGLE& p, int64_t vp, bool early) {
@@ -2262,7 +2288,7 @@ private:
         // draws; Thor, 09:31 log): an aim that leaves room for the usual upward swings keeps them on their
         // refresh, at the cost of showing frames that much later. At most a tenth of a refresh (1.7 ms at 60 Hz):
         // with up to a quarter (aim 10-12 ms) a frame only 5 ms lighter than usual reached the refresh before its own
-        // (CameEarly); at half a refresh plus a tenth it takes 7.
+        // (SlotShift); at half a refresh plus a tenth it takes 7.
 
         double parts[5];
         if (FrameParts(p.presentID, parts, 0) && parts[4] > 0 && parts[4] < 4.0 * rd) {
@@ -2725,6 +2751,8 @@ private:
                 sharp_rh_ = rh;
                 sharp_h_ = target_h;
                 sharp_w_ = std::min(4096, int(std::lround(double(target_h) * rw / rh)) & ~1);
+                sharp_full_h_ = sharp_h_;  // adaptive_output steps down from here
+                sharp_full_w_ = sharp_w_;
                 LOGI(kTag, "sharp_hud: the game renders at %dx%d, its HUD, menus and text are drawn at %dx%d%s%s",
                      rw, rh, sharp_w_, sharp_h_, rc.fxaa ? (rc.fxaa >= 2 ? ", FXAA quality" : ", FXAA fast") : "",
                      rc.fsr ? ", FSR 1" : "");
@@ -3154,8 +3182,13 @@ private:
         // display hardware, as a rule) instead of the GPU clearing and filling a screen-sized image every frame
         // (2340x1080 from 1560x720 on the OnePlus 6T: twice the pixels of the game's own frame).
         const VkExtent2D window_extent = extent;
-        if (dsr::GetRuntime().config.compositor_scaling && frame_w_ > 0 && frame_h_ > 0 && extent.width && extent.height) {
-            const double k = std::max(double(frame_w_) / extent.width, double(frame_h_) / extent.height);
+        // adaptive_output: the presentation scale (adaptive_max with headroom, adaptive_min under GPU pressure) shrinks
+        // the swapchain further, relative to the size it would have; the compositor enlarges it to the screen.
+        adaptive_factor_ = AdaptiveFactor();
+        if ((dsr::GetRuntime().config.compositor_scaling || adaptive_factor_ < 0.999) && frame_w_ > 0 && frame_h_ > 0 &&
+            extent.width && extent.height) {
+            const double k = std::min(1.0, std::max(double(frame_w_) / extent.width, double(frame_h_) / extent.height)) *
+                             adaptive_factor_;
             if (k < 0.999) {
                 extent.width = std::clamp(uint32_t(std::lround(extent.width * k)), std::max(1u, caps.minImageExtent.width),
                                           caps.maxImageExtent.width);
@@ -4870,33 +4903,83 @@ private:
     // Out: under 70% for 5 s (with the lighter work: the heavier one then still fits).
     int dyn_level_ = 0, dyn_over_ = 0, dyn_under_ = 0;
     double dyn_gpu_acc_ = 0, dyn_gpu_avg_ = 0;
+    // Dynamic rendering: under sustained GPU load the game's render resolution goes down while playing, in steps
+    // of 0.85x from the render scale chosen (SetRenderScaleLive: the game is told its display mode changed and makes
+    // its buffers again at the new size; handheld, 50-100% of 720p), and back up when there is room. At the lowest
+    // step, or where the resolution cannot change (docked, or the game build is not known), bloom is left out and
+    // the picture is enlarged with a plain filter instead of FSR / FXAA (dyn_level_).
+    int dyn_step_ = 0;            // render scale steps below the chosen one
+    int dyn_up_need_ms_ = 5000;   // time with room before going back up (doubles when it bounces)
+    int64_t dyn_changed_at_ = 0;  // steady ns of the last change (a change costs the game making its buffers again)
+    int64_t dyn_up_at_ = 0;       // ... of the last step back up
+    float dyn_base_ = 0;          // the chosen scale the steps were taken from
+    static constexpr double kDynStep = 0.85;
+    float DynScale(int step) const { return std::max(0.5f, float(dyn_base_ * std::pow(kDynStep, step))); }
+    int DynMaxStep() const {
+        int n = 0;
+        while (n < 6 && dyn_base_ * std::pow(kDynStep, n + 1) >= 0.5 - 1e-3) n++;
+        return n;
+    }
+    bool DynSetStep(int step, const char* why) {
+        const float scale = DynScale(step);
+        if (!dsr::SetRenderScaleLive(scale)) return false;
+        LOGI(kTag, "dynamic rendering: render scale %.0f%% (%s; GPU %.1f ms a frame of %.1f)", scale * 100.0f, why,
+             dyn_gpu_avg_, 1000.0 / std::max(1, dsr::FrameRateNow()));
+        dyn_step_ = step;
+        dyn_changed_at_ = SteadyNs();
+        return true;
+    }
     void DynamicRenderingStep() {
         const double frame = dyn_gpu_acc_;
         dyn_gpu_acc_ = 0;
-        if (!dsr::GetRuntime().config.dynamic_rendering) {
-            if (dyn_level_) {
+        const dsr::RuntimeConfig& cfg = dsr::GetRuntime().config;
+        if (!cfg.dynamic_rendering) {
+            if (dyn_level_ || dyn_step_) {
+                if (dyn_step_) {
+                    dsr::SetRenderScaleLive(dyn_base_);  // back to the scale chosen
+                    dyn_step_ = 0;
+                }
                 dyn_level_ = 0;
                 LOGI(kTag, "dynamic rendering: off (settings)");
             }
             return;
         }
-        if (frame <= 0.0) return;
+        if (dyn_base_ != cfg.render_scale) {  // the scale was chosen again in the menu: the steps start from it
+            dyn_base_ = cfg.render_scale;
+            dyn_step_ = 0;
+        }
+        if (frame <= 0.0 || dsr::platform::IsPaused()) return;
         dyn_gpu_avg_ += (dyn_gpu_avg_ ? 0.05 : 1.0) * (frame - dyn_gpu_avg_);
         const double period = 1000.0 / std::max(1, dsr::FrameRateNow());
-        if (dyn_level_ == 0) {
-            dyn_over_ = dyn_gpu_avg_ > 0.92 * period ? dyn_over_ + 1 : 0;
-            if (dyn_over_ >= int(2000.0 / period)) {
+        const int64_t now = SteadyNs();
+        const bool settled = now - dyn_changed_at_ > 3'000'000'000;  // the game's buffers made again, GPU time known
+        dyn_over_ = dyn_gpu_avg_ > 0.92 * period ? dyn_over_ + 1 : 0;
+        // Room: bloom and enlargement back under 70% of the frame; a render scale step up costs ~1/0.85^2 = 1.38x
+        // the pixels, so only if that would still be under 85%.
+        const bool room = dyn_level_ ? dyn_gpu_avg_ < 0.70 * period
+                                     : dyn_gpu_avg_ / (kDynStep * kDynStep) < 0.85 * period;
+        dyn_under_ = room && (dyn_level_ || dyn_step_ > 0) ? dyn_under_ + 1 : 0;
+        if (dyn_over_ >= int(2000.0 / period) && settled) {
+            dyn_over_ = dyn_under_ = 0;
+            // Back under load soon after going up (within 30 s): wait twice as long next time.
+            dyn_up_need_ms_ = dyn_up_at_ && now - dyn_up_at_ < 30'000'000'000 ? std::min(dyn_up_need_ms_ * 2, 40000) : 5000;
+            if (dyn_level_ == 0 && dyn_step_ < DynMaxStep() && DynSetStep(dyn_step_ + 1, "GPU under load")) return;
+            if (dyn_level_ == 0) {
                 dyn_level_ = 1;
-                dyn_over_ = dyn_under_ = 0;
-                LOGI(kTag, "dynamic rendering: lighter (GPU %.1f ms a frame of %.1f): no bloom, plain enlargement",
-                     dyn_gpu_avg_, period);
+                dyn_changed_at_ = now;
+                LOGI(kTag, "dynamic rendering: lighter (GPU %.1f ms a frame of %.1f)%s: no bloom, plain enlargement",
+                     dyn_gpu_avg_, period, dyn_step_ ? ", lowest render scale" : "");
             }
-        } else {
-            dyn_under_ = dyn_gpu_avg_ < 0.70 * period ? dyn_under_ + 1 : 0;
-            if (dyn_under_ >= int(5000.0 / period)) {
+        } else if (dyn_under_ >= int(dyn_up_need_ms_ / period) && settled) {
+            dyn_over_ = dyn_under_ = 0;
+            dyn_up_at_ = now;
+            if (dyn_level_) {
                 dyn_level_ = 0;
-                dyn_over_ = dyn_under_ = 0;
-                LOGI(kTag, "dynamic rendering: full again (GPU %.1f ms a frame of %.1f)", dyn_gpu_avg_, period);
+                dyn_changed_at_ = now;
+                LOGI(kTag, "dynamic rendering: bloom and enlargement back (GPU %.1f ms a frame of %.1f)", dyn_gpu_avg_,
+                     period);
+            } else if (dyn_step_ > 0) {
+                DynSetStep(dyn_step_ - 1, "room again");
             }
         }
     }
@@ -6581,6 +6664,11 @@ private:
                 }
             }
         }
+        // The player's HUD layout: a 2D draw whose triangles belong to different zones is drawn in pieces (HudSplit).
+        if (dsr::hud::Active() && !hud_splitting_ && !colors.empty() && colors[0] &&
+            int(colors[0]->height) == dsr::GetRuntime().config.render_height &&
+            int(colors[0]->width) == dsr::GetRuntime().config.render_width && HudSplit(p, vin))
+            return;
         // ---- skip_hidden (experimental; from PR #47): world draws that covered no pixel lately are left out ----------
         uint64_t occ_key = 0;
         bool occ_query = false;
@@ -6611,8 +6699,8 @@ private:
         // (DynamicState below). A draw that needs the image's depth / stencil buffer (render size) cannot: the image
         // then goes on at its own size this frame (its sharp image is dropped).
         Image* sharp_src = nullptr;
-        if (sharp_w_ && !colors.empty() && colors[0] && colors[0]->width == sharp_rw_ && colors[0]->height == sharp_rh_ &&
-            colors[0]->type == VK_IMAGE_TYPE_2D) {
+        if (!adaptive_low_ && sharp_w_ && !colors.empty() && colors[0] && colors[0]->width == sharp_rw_ &&
+            colors[0]->height == sharp_rh_ && colors[0]->type == VK_IMAGE_TYPE_2D) {
             bool only = true;
             for (size_t i = 1; i < colors.size(); i++) only = only && !colors[i];
             const bool active = SharpActive(*colors[0]) != nullptr;
@@ -7179,8 +7267,10 @@ private:
         // shaders: quads, text, bars) goes into a centred 16:9 box instead: 1280x720 in the middle of wider frames,
         // the full width and 9/16 of it high on narrower ones, so the HUD keeps its shape and layout. Full-screen
         // quads (fades, dimming behind menus) still cover the whole frame.
+        bool hud_boxed_now = false;
         if (hud_box_w_ && int(dyn_extent.height) == dsr::GetRuntime().config.render_height &&
             int(dyn_extent.width) == dsr::GetRuntime().config.render_width && HudBoxed(p, vin)) {
+            hud_boxed_now = true;
             const int fh = int(dyn_extent.height);
             const float sx = float(hud_box_w_) / float(dyn_extent.width), sy = float(hud_box_h_) / float(fh);
             const float x0 = float((int(dyn_extent.width) - hud_box_w_) / 2), y0 = float((fh - hud_box_h_) / 2);
@@ -7212,6 +7302,11 @@ private:
             sc.extent = {uint32_t(std::max(0, ir - il)), uint32_t(std::max(0, ib - it))};
             hud_draws_boxed_++;
         }
+        // The player's HUD layout (settings hud_pos_*, "Edit HUD" in the settings menu): the zone a HUD draw is in
+        // moves and grows by its viewport and scissor, in the frame's own size (the sharp image scaling follows).
+        if (dsr::hud::Active() && int(dyn_extent.height) == dsr::GetRuntime().config.render_height &&
+            int(dyn_extent.width) == dsr::GetRuntime().config.render_width && (!hud_box_w_ || hud_boxed_now))
+            HudLayoutApply(p, vin, dyn_extent, hud_boxed_now, &d.dyn);
         if (sharp_src) {
             const float kx = float(extent.width) / float(sharp_rw_), ky = float(extent.height) / float(sharp_rh_);
             d.dyn.vp.x *= kx;
@@ -8809,6 +8904,20 @@ private:
                  "copy, %llu frames shown without (a later draw needed the frame's depth buffer)",
                  (unsigned long long)sharp_draws_, (unsigned long long)sharp_restarts_, (unsigned long long)sharp_dropped_);
         sharp_draws_ = sharp_restarts_ = sharp_dropped_ = 0;
+        if (dsr::hud::Active()) {
+            LOGI(kTag, "hud layout: last 10 s: %llu draws moved (zones tl %llu, tr %llu, bl %llu, br %llu, bc %llu seen)",
+                 (unsigned long long)hud_layout_draws_, (unsigned long long)hud_zone_draws_[0],
+                 (unsigned long long)hud_zone_draws_[1], (unsigned long long)hud_zone_draws_[2],
+                 (unsigned long long)hud_zone_draws_[3], (unsigned long long)hud_zone_draws_[4]);
+            LOGI(kTag, "hud layout: last 10 s: left where the game puts them: %llu unreadable, %llu in no zone, %llu after a "
+                 "full-screen draw; joined a zone by its box %llu, by the draw before it %llu; %llu draws split by zone",
+                 (unsigned long long)hud_left_[0], (unsigned long long)hud_left_[1], (unsigned long long)hud_left_[2],
+                 (unsigned long long)hud_edge_joined_, (unsigned long long)hud_blind_joined_, (unsigned long long)hud_splits_);
+            hud_left_[0] = hud_left_[1] = hud_left_[2] = 0;
+            hud_edge_joined_ = hud_blind_joined_ = hud_splits_ = 0;
+            hud_layout_draws_ = 0;
+            for (uint64_t& n : hud_zone_draws_) n = 0;
+        }
         if (dsr::GetRuntime().config.shadow_quality == 0)
             LOGI(kTag, "shadow_quality 0: %llu shadow map draws left out (last 10 s)", (unsigned long long)shadow_draws_skipped_);
         shadow_draws_skipped_ = 0;
@@ -9203,48 +9312,156 @@ private:
         *sy = m[5];
         return true;
     }
-    // The 2D extent of a draw's vertices (position attribute at location 0), read from guest memory; false if it
-    // cannot be read.
-    bool DrawBounds(const DrawParams& p, const VertexInput& vin, float* x0, float* x1, float* y0, float* y1) {
+    // Reads the 2D position (attribute location 0) of a draw's vertices from guest memory, one by one.
+    struct PosReader {
+        const uint8_t* idx = nullptr;
+        int isz = 0, fmt = 0, need = 8;
+        uint32_t stride = 0, offset = 0;
+        uint64_t vb_addr = 0, vb_size = 0;
+        int64_t first = 0, base = 0;
+    };
+    static float HalfToFloat(uint16_t h) {
+        const uint32_t sign = uint32_t(h >> 15) << 31;
+        uint32_t e = (h >> 10) & 31, m = h & 1023, bits;
+        if (e == 0) {
+            if (!m) {
+                bits = sign;
+            } else {  // subnormal
+                e = 127 - 14;
+                while (!(m & 1024)) {
+                    m <<= 1;
+                    e--;
+                }
+                m &= 1023;
+                bits = sign | (e << 23) | (m << 13);
+            }
+        } else if (e == 31) {
+            bits = sign | 0x7F800000u | (m << 13);
+        } else {
+            bits = sign | ((e + 112) << 23) | (m << 13);
+        }
+        float f;
+        memcpy(&f, &bits, 4);
+        return f;
+    }
+    // Position formats the HUD's vertices come in: 1/8-pixel 16-bit integers (21 signed, 20 unsigned, 44 / 45 with
+    // 4 components), 16-bit floats (17, 41) and 32-bit floats (22, 34, 46).
+    static bool PosFormatOk(int fmt) {
+        return fmt == 21 || fmt == 20 || fmt == 44 || fmt == 45 || fmt == 17 || fmt == 41 || fmt == 22 || fmt == 34 ||
+               fmt == 46;
+    }
+    bool PosInit(const DrawParams& p, const VertexInput& vin, PosReader* r, const char** why) {
+        const char* dummy;
+        if (!why) why = &dummy;
         const VkVertexInputAttributeDescription* pos = nullptr;
         for (const VkVertexInputAttributeDescription& a : vin.attributes)
             if (a.location == 0) pos = &a;
-        if (!pos || p.count <= 0 || p.count > 4096 || p.instances != 1) return false;
+        if (!pos) {
+            *why = "no position attribute";
+            return false;
+        }
+        if (p.count <= 0 || p.count > 65536) {
+            *why = "too many vertices";
+            return false;
+        }
+        if (p.instances != 1) {
+            *why = "instanced draw";
+            return false;
+        }
         uint32_t stride = 0;
         for (const VkVertexInputBindingDescription& b : vin.bindings)
             if (b.binding == pos->binding) stride = b.stride;
         const int fmt = st_.attribs[0].format;
-        if (fmt != 21 && fmt != 22 && fmt != 34 && fmt != 46) return false;
+        if (!PosFormatOk(fmt)) {
+            *why = "position format";
+            return false;
+        }
         const BufferRange& vb = st_.vertex_buffers[pos->binding];
         const int isz = p.index_type == 0 ? 1 : p.index_type == 1 ? 2 : p.index_type == 2 ? 4 : 0;
-        if (isz && (!p.index_address || !GuestRangeValid(p.index_address, size_t(p.count) * isz))) return false;
-        *x0 = *y0 = 1e30f;
-        *x1 = *y1 = -1e30f;
-        for (int k = 0; k < p.count; k++) {
-            int64_t v;
-            if (isz) {
-                const uint8_t* ip = reinterpret_cast<const uint8_t*>(p.index_address);
-                v = isz == 1 ? ip[k] : isz == 2 ? reinterpret_cast<const uint16_t*>(ip)[k]
-                                                : int64_t(reinterpret_cast<const uint32_t*>(ip)[k]);
-                v += p.base_vertex;
-            } else {
-                v = int64_t(p.first) + k;
-            }
-            if (v < 0) return false;
-            const uint64_t at = uint64_t(v) * stride + pos->offset;
-            if (!vb.address || at + 8 > vb.size || !GuestRangeValid(vb.address + at, 8)) return false;
-            const uint8_t* src = reinterpret_cast<const uint8_t*>(vb.address + at);
-            float x, y;
-            if (fmt == 21) {
+        if (isz && (!p.index_address || !GuestRangeValid(p.index_address, size_t(p.count) * isz))) {
+            *why = "index data";
+            return false;
+        }
+        r->idx = isz ? reinterpret_cast<const uint8_t*>(p.index_address) : nullptr;
+        r->isz = isz;
+        r->fmt = fmt;
+        r->need = (fmt == 21 || fmt == 20 || fmt == 17) ? 4 : 8;
+        r->stride = stride;
+        r->offset = pos->offset;
+        r->vb_addr = vb.address;
+        r->vb_size = vb.size;
+        r->first = p.first;
+        r->base = p.base_vertex;
+        return true;
+    }
+    bool PosAt(const PosReader& r, int k, float* x, float* y) {
+        int64_t v;
+        if (r.isz) {
+            v = r.isz == 1 ? r.idx[k] : r.isz == 2 ? reinterpret_cast<const uint16_t*>(r.idx)[k]
+                                                   : int64_t(reinterpret_cast<const uint32_t*>(r.idx)[k]);
+            v += r.base;
+        } else {
+            v = r.first + k;
+        }
+        if (v < 0) return false;
+        const uint64_t at = uint64_t(v) * r.stride + r.offset;
+        if (!r.vb_addr || at + uint64_t(r.need) > r.vb_size || !GuestRangeValid(r.vb_addr + at, size_t(r.need)))
+            return false;
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(r.vb_addr + at);
+        switch (r.fmt) {
+            case 21:
+            case 45: {
                 int16_t xy[2];  // 1/8-pixel units (0..10240 x 0..5760 for the whole screen)
                 memcpy(xy, src, 4);
-                x = xy[0] / 8.0f;
-                y = xy[1] / 8.0f;
-            } else {
+                *x = xy[0] / 8.0f;
+                *y = xy[1] / 8.0f;
+                break;
+            }
+            case 20:
+            case 44: {
+                uint16_t xy[2];
+                memcpy(xy, src, 4);
+                *x = xy[0] / 8.0f;
+                *y = xy[1] / 8.0f;
+                break;
+            }
+            case 17:
+            case 41: {
+                uint16_t xy[2];
+                memcpy(xy, src, 4);
+                *x = HalfToFloat(xy[0]);
+                *y = HalfToFloat(xy[1]);
+                break;
+            }
+            default: {
                 float xy[2];
                 memcpy(xy, src, 8);
-                x = xy[0];
-                y = xy[1];
+                *x = xy[0];
+                *y = xy[1];
+                break;
+            }
+        }
+        return std::isfinite(*x) && std::isfinite(*y);
+    }
+    // The 2D extent of a draw's vertices (position attribute at location 0), read from guest memory; false if it
+    // cannot be read (`why` then says what stopped it). `from` / `n`: only that range of the draw's vertices or
+    // indices (n < 0: all of them).
+    bool DrawBounds(const DrawParams& p, const VertexInput& vin, float* x0, float* x1, float* y0, float* y1,
+                    const char** why = nullptr, int from = 0, int n = -1) {
+        PosReader r;
+        if (!PosInit(p, vin, &r, why)) return false;
+        if (n < 0) n = p.count - from;
+        if (from < 0 || n <= 0 || from + n > p.count) {
+            if (why) *why = "vertex range";
+            return false;
+        }
+        *x0 = *y0 = 1e30f;
+        *x1 = *y1 = -1e30f;
+        for (int k = from; k < from + n; k++) {
+            float x, y;
+            if (!PosAt(r, k, &x, &y)) {
+                if (why) *why = "vertex data";
+                return false;
             }
             *x0 = std::min(*x0, x);
             *x1 = std::max(*x1, x);
@@ -9269,8 +9486,180 @@ private:
         if (hud_box_logged_.insert(hash * 2 + (full ? 1 : 0)).second)
             LOGI(kTag, "aspect ratio: HUD vertex shader %016llx (%s): %.0f..%.0f x %.0f..%.0f", (unsigned long long)hash,
                  full ? "full screen, not boxed" : "in the 16:9 box", x0, x1, y0, y1);
-        if (full) hud_full_screen_++;
+        if (full) {
+            hud_full_screen_++;
+            hud_menu_seen_ = true;  // see HudGroupOf: the player's HUD layout leaves what is drawn after it alone
+        }
         return !full;
+    }
+    // The zone (dsr::hud) of the game's 2D HUD draw being made, or -1 when it is not one the player can move: not a
+    // HUD draw (not the 1280x720 projection, no blending), a full-screen quad (fade, dimming: it also marks the rest
+    // of the frame as a menu, whose draws stay where the game puts them), or outside every zone.
+    // The zone comes from the draw's whole box, not only its centre (dsr::hud::ZoneMap): a text line or a glyph just
+    // outside a zone's rectangle goes with the zone it sits against, so no letters are left behind when the player
+    // moves a zone. A draw whose vertices cannot be read (an unusual vertex format, an instanced draw) joins the zone
+    // of the draw just before it when that one used the same vertex shader. Everything that stays where the game puts
+    // it is counted and the first of each kind logged (hud layout: ... left in place).
+    int HudGroupOf(const DrawParams& p, const VertexInput& vin) {
+        float sx, sy;
+        if (!Projection2D(&sx, &sy) || std::fabs(sx - 2.0f / 1280.0f) > 1e-6f || std::fabs(sy + 2.0f / 720.0f) > 1e-6f)
+            return -1;
+        if (!(st_.color.blend_enable & 1)) return -1;
+        const uint64_t vs_hash = st_.program[0] ? st_.program[0]->hash : 0;
+        float x0, x1, y0, y1;
+        const char* why = nullptr;
+        if (!DrawBounds(p, vin, &x0, &x1, &y0, &y1, &why)) {
+            if (!hud_menu_seen_ && hud_prev_group_ >= 0 && hud_prev_vs_ == vs_hash) {
+                hud_zone_draws_[hud_prev_group_]++;
+                hud_blind_joined_++;
+                return hud_prev_group_;
+            }
+            HudLeftInPlace(0, why ? why : "unreadable", vs_hash, p.count, 0.0f, 0.0f, 0.0f, 0.0f);
+            return -1;
+        }
+        if (x0 <= 2.0f && x1 >= 1278.0f && y0 <= 2.0f && y1 >= 718.0f) {
+            hud_menu_seen_ = true;
+            return -1;
+        }
+        if (hud_menu_seen_) {
+            HudLeftInPlace(2, "after a full-screen draw", vs_hash, p.count, x0, x1, y0, y1);
+            return -1;
+        }
+        int how = -1;
+        const int g = hud_zones_.Classify(x0, x1, y0, y1, &how);
+        if (how == 0) hud_zones_.Learn(g, x0, x1, y0, y1);
+        hud_prev_group_ = g;
+        hud_prev_vs_ = vs_hash;
+        if (g >= 0) {
+            hud_zone_draws_[g]++;
+            if (how > 0) hud_edge_joined_++;
+            if (!hud_zone_logged_[g]) {
+                hud_zone_logged_[g] = true;
+                LOGI(kTag, "hud layout: first draw of zone %s: %.0f..%.0f x %.0f..%.0f (vertex shader %016llx)",
+                     dsr::hud::kDefs[g].key, x0, x1, y0, y1, (unsigned long long)vs_hash);
+            }
+        } else {
+            HudLeftInPlace(1, "in no zone", vs_hash, p.count, x0, x1, y0, y1);
+        }
+        return g;
+    }
+    // Counts a 2D HUD draw that stays where the game puts it (kind 0: its vertices cannot be read, 1: in no zone, 2:
+    // drawn after a full-screen draw) and logs the first few different ones: what they are decides whether
+    // letters are being left behind.
+    void HudLeftInPlace(int kind, const char* why, uint64_t vs_hash, int count, float x0, float x1, float y0, float y1) {
+        hud_left_[kind]++;
+        const uint64_t key = (vs_hash * 0x9E3779B97F4A7C15ull) ^ (uint64_t(kind) << 60) ^
+                             (uint64_t(int64_t(std::floor(x0 / 80.0f)) & 0xFF) << 8) ^
+                             (uint64_t(int64_t(std::floor(y0 / 80.0f)) & 0xFF) << 16) ^ uint64_t(count & 0xFF);
+        if (hud_left_logged_.size() < 40 && hud_left_logged_.insert(key).second)
+            LOGI(kTag, "hud layout: draw left where the game puts it (%s): %.0f..%.0f x %.0f..%.0f, %d vertices (vertex shader %016llx)",
+                 why, x0, x1, y0, y1, count, (unsigned long long)vs_hash);
+    }
+    // A 2D HUD draw whose triangles belong to different zones (one batch holding the text of several corners, a
+    // line running across a zone's edge) is drawn in pieces, each piece in its own zone, so every glyph goes with
+    // its own part of the HUD. Quads (6 indices) stay whole. Returns true when it drew the pieces; false leaves the
+    // draw to the normal path (one zone for the whole draw).
+    bool HudSplit(const DrawParams& p, const VertexInput& vin) {
+        if (hud_splitting_ || hud_menu_seen_ || p.mode != 4 || p.instances != 1 || p.count < 6 || p.count % 3 != 0) return false;
+        float sx, sy;
+        if (!Projection2D(&sx, &sy) || std::fabs(sx - 2.0f / 1280.0f) > 1e-6f || std::fabs(sy + 2.0f / 720.0f) > 1e-6f)
+            return false;
+        if (!(st_.color.blend_enable & 1)) return false;
+        PosReader r;
+        if (!PosInit(p, vin, &r, nullptr)) return false;
+        const int unit = p.count % 6 == 0 ? 6 : 3;
+        const int units = p.count / unit;
+        std::vector<int>& gs = hud_split_groups_;
+        gs.assign(size_t(units), -1);
+        float ax0 = 1e30f, ax1 = -1e30f, ay0 = 1e30f, ay1 = -1e30f;
+        int first_zone = -1;
+        bool many = false, blind = false;
+        for (int u = 0; u < units; u++) {
+            float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f;
+            for (int k = u * unit; k < (u + 1) * unit; k++) {
+                float x, y;
+                if (!PosAt(r, k, &x, &y)) return false;
+                x0 = std::min(x0, x);
+                x1 = std::max(x1, x);
+                y0 = std::min(y0, y);
+                y1 = std::max(y1, y);
+            }
+            ax0 = std::min(ax0, x0);
+            ax1 = std::max(ax1, x1);
+            ay0 = std::min(ay0, y0);
+            ay1 = std::max(ay1, y1);
+            const int g = hud_zones_.Classify(x0, x1, y0, y1);
+            gs[size_t(u)] = g;
+            if (g >= 0) {
+                if (first_zone < 0) first_zone = g;
+                else if (g != first_zone) many = true;
+            } else {
+                blind = true;
+            }
+        }
+        if (ax0 <= 2.0f && ax1 >= 1278.0f && ay0 <= 2.0f && ay1 >= 718.0f) return false;  // a full-screen quad
+        const bool large = ax1 - ax0 >= dsr::hud::ZoneMap::kNearMaxW || ay1 - ay0 >= dsr::hud::ZoneMap::kNearMaxH;
+        if (!(many || (first_zone >= 0 && blind && large))) return false;
+        // Runs of units with the same zone.
+        struct Run {
+            int from, n;
+        };
+        std::vector<Run> runs;
+        for (int u = 0; u < units; u++) {
+            if (!runs.empty() && gs[size_t(u)] == gs[size_t(u - 1)]) runs.back().n++;
+            else runs.push_back({u, 1});
+        }
+        if (runs.size() <= 1 || runs.size() > 64) return false;
+        hud_splits_++;
+        const int isz = p.index_type == 0 ? 1 : p.index_type == 1 ? 2 : p.index_type == 2 ? 4 : 0;
+        hud_splitting_ = true;
+        for (const Run& run : runs) {
+            DrawParams sp = p;
+            if (isz) sp.index_address = p.index_address + uint64_t(run.from) * unit * isz;
+            else sp.first = p.first + run.from * unit;
+            sp.count = run.n * unit;
+            Draw(sp);
+        }
+        hud_splitting_ = false;
+        return true;
+    }
+    // Moves and resizes the viewport and scissor of a HUD draw in a zone the player changed. `fe` is the game's
+    // frame size; the 1280x720 layout is the whole frame, or the centred 16:9 box when `boxed` (aspect_ratio).
+    void HudLayoutApply(const DrawParams& p, const VertexInput& vin, VkExtent2D fe, bool boxed, DynState* dyn) {
+        const int g = HudGroupOf(p, vin);
+        if (g < 0) return;
+        const dsr::hud::Xf t = dsr::hud::Get(g);
+        const float fw = float(fe.width), fh = float(fe.height);
+        const float bw = boxed ? float(hud_box_w_) : fw, bh = boxed ? float(hud_box_h_) : fh;
+        const float bx = boxed ? float((int(fe.width) - hud_box_w_) / 2) : 0.0f;
+        const float by = boxed ? float((int(fe.height) - hud_box_h_) / 2) : 0.0f;
+        const float kx = bw / 1280.0f, ky = bh / 720.0f;
+        const float px = bx + dsr::hud::kDefs[g].px * kx, py = by + dsr::hud::kDefs[g].py * ky;
+        const float ox = t.dx * kx, oy = t.dy * ky;
+        const auto mx = [&](float v) { return px + (v - px) * t.size + ox; };
+        const auto my = [&](float v) { return py + (v - py) * t.size + oy; };
+        // The scissor the game set (menu text windows) moves with the draw; with none (or the whole frame) the
+        // draw may go anywhere in the frame.
+        const bool custom = st_.scissor_set && st_.scissor[2] > 0 && st_.scissor[3] > 0 &&
+                            !(st_.scissor[0] <= 0 && st_.scissor[1] <= 0 && st_.scissor[2] >= int(fe.width) &&
+                              st_.scissor[3] >= int(fe.height));
+        VkRect2D& sc = dyn->sc;
+        if (custom) {
+            const float l = std::max(0.0f, mx(float(sc.offset.x))), t0 = std::max(0.0f, my(float(sc.offset.y)));
+            const float r = std::min(fw, mx(float(sc.offset.x) + float(sc.extent.width)));
+            const float b = std::min(fh, my(float(sc.offset.y) + float(sc.extent.height)));
+            const int il = int(std::floor(l)), it = int(std::floor(t0)), ir = int(std::ceil(r)), ib = int(std::ceil(b));
+            sc.offset = {il, it};
+            sc.extent = {uint32_t(std::max(0, ir - il)), uint32_t(std::max(0, ib - it))};
+        } else {
+            sc.offset = {0, 0};
+            sc.extent = fe;
+        }
+        dyn->vp.x = mx(dyn->vp.x);
+        dyn->vp.y = my(dyn->vp.y);
+        dyn->vp.width *= t.size;
+        dyn->vp.height *= t.size;  // may be negative (the game's Y flip): the same transform keeps it right
+        hud_layout_draws_++;
     }
     bool bc_patched_ = false, bc_forced_ = false;
     bool is_mali_ = false;       // a Mali GPU (vendor 0x13B5 or "Mali" in its name)
@@ -9283,7 +9672,8 @@ private:
     // screen). Here they go into a "sharp" image the size of the screen (up to 1080 lines) instead: the game's frame
     // (3D and post-processing, still at the render size) is enlarged into it when its first HUD draw comes (see
     // Draw), and the sharp image is what is shown. One per frame image of the game (it shows 2-3 in turn).
-    int sharp_w_ = 0, sharp_h_ = 0;    // the sharp image's size; 0 = off
+    int sharp_w_ = 0, sharp_h_ = 0;    // the sharp image's size; 0 = off (adaptive_output changes it while playing)
+    int sharp_full_w_ = 0, sharp_full_h_ = 0;  // ... as it was made at the start (100%)
     int sharp_rw_ = 0, sharp_rh_ = 0;  // the game's frame size
     struct SharpEntry {
         Image img;
@@ -9301,7 +9691,8 @@ private:
     }
     Image* SharpImage(const Image& src) {
         auto it = sharp_imgs_.find(src.serial);
-        if (it != sharp_imgs_.end() && it->second.img.image && it->second.img.vk_format == src.vk_format)
+        if (it != sharp_imgs_.end() && it->second.img.image && it->second.img.vk_format == src.vk_format &&
+            it->second.img.width == sharp_w_ && it->second.img.height == sharp_h_)
             return &it->second.img;
         if (it != sharp_imgs_.end()) {
             DestroyImage(it->second.img);
@@ -10287,6 +10678,19 @@ private:
     std::unordered_set<uint64_t> hud_box_logged_;
     uint64_t hud_full_screen_ = 0;
     uint64_t hud_draws_boxed_ = 0;
+    // The player's HUD layout (hud_layout.h): a full-screen quad this frame marks the rest of it as a menu.
+    bool hud_menu_seen_ = false;
+    uint64_t hud_layout_draws_ = 0;
+    uint64_t hud_zone_draws_[dsr::hud::kGroups] = {};
+    bool hud_zone_logged_[dsr::hud::kGroups] = {};
+    dsr::hud::ZoneMap hud_zones_;             // learned extents of the zones (render thread only)
+    int hud_prev_group_ = -1;                 // zone of the last measured HUD draw of this frame
+    uint64_t hud_prev_vs_ = 0;                // its vertex shader
+    bool hud_splitting_ = false;              // HudSplit is drawing its pieces
+    std::vector<int> hud_split_groups_;
+    uint64_t hud_left_[3] = {};               // HUD draws left in place (cannot be read / no zone / after a menu draw)
+    uint64_t hud_blind_joined_ = 0, hud_edge_joined_ = 0, hud_splits_ = 0;
+    std::set<uint64_t> hud_left_logged_;
     int viewports_logged_ = 0;
     int image_binds_logged_ = 0;
     std::set<uint64_t> mismatch_logged_;
@@ -10343,6 +10747,141 @@ private:
     void* window_ = nullptr;
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
+    // adaptive_output (settings adaptive_output / adaptive_min / adaptive_max): the output resolution follows the GPU's
+    // load while playing. "Output" is the sharp image (the HUD, menus and text, and what FXAA / FSR enlarge the 3D
+    // picture into): its size goes down in steps of 0.85x (adaptive_max at the top, never under adaptive_min nor the
+    // game's own render size) after 60 frames of GPU time over 95% of the frame period, and one step back up after
+    // 360 frames under 65% (more if it keeps bouncing). Below the last step the sharp image is bypassed altogether
+    // (adaptive_low_: no FXAA / FSR / sharp HUD, the game's frame is enlarged by the final blit). The swapchain keeps
+    // its size (the blit scales to it), so no step remakes it. The game's own render resolution is fixed when it
+    // starts (render_scale) and cannot change while it runs.
+    bool adaptive_low_ = false;
+    int adaptive_level_ = 0;  // 0 = top; AdaptiveSteps() = bypassed
+    int adaptive_down_streak_ = 0, adaptive_up_streak_ = 0;
+    int adaptive_up_need_ = 360;          // frames of headroom before going back up (grows when it bounces)
+    uint64_t adaptive_up_at_ = 0;         // presented_ when it last went back up (0 = never)
+    double adaptive_factor_ = 1.0;        // the swapchain's presentation scale: always 1 (see above)
+    double AdaptiveFactor() const { return 1.0; }
+    // The levels that keep a sharp image: 0 .. n-1. Level n is the bypass.
+    int AdaptiveSteps() const {
+        const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+        const double lo = std::clamp(double(c.adaptive_min), 0.25, 1.0);
+        const double hi = std::clamp(double(c.adaptive_max), lo, 1.0);
+        int n = 1;
+        while (n < 8) {
+            const double sc = hi * std::pow(0.85, n);
+            if (sc < lo - 1e-6 || double(sharp_full_h_) * sc < double(sharp_rh_) * 1.1) break;
+            n++;
+        }
+        return n;
+    }
+    // The render scale was changed while playing (hooks.cpp SetRenderScaleLive; experimental): what was worked out
+    // from the render size at start follows it: the 16:9 box of the HUD and the sharp image's source size.
+    int cfg_rw_ = 0, cfg_rh_ = 0, last_game_w_ = 0, last_game_h_ = 0;
+    void RenderSizeSync() {
+        const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+        if (!cfg_rw_) {  // first frame: what the game started with
+            cfg_rw_ = c.render_width;
+            cfg_rh_ = c.render_height;
+            return;
+        }
+        if (c.render_width == cfg_rw_ && c.render_height == cfg_rh_) return;
+        cfg_rw_ = c.render_width;
+        cfg_rh_ = c.render_height;
+        const int rw = cfg_rw_, rh = cfg_rh_;
+        LOGI(kTag, "render size changed live: %dx%d (the game's frames follow when it makes its buffers again)", rw, rh);
+        hud_box_w_ = hud_box_h_ = 0;
+        if (rw > 0 && rh > 0 && (rw != 1280 || rh != 720) && c.hud_box) {
+            hud_box_w_ = std::min(rw, rh * 16 / 9);
+            hud_box_h_ = std::min(rh, hud_box_w_ * 9 / 16);
+        }
+        if (sharp_full_h_ > 0 && rw > 0 && rh > 0) {  // the sharp image of the start (its output size stays)
+            sharp_rw_ = rw;
+            sharp_rh_ = rh;
+            sharp_full_w_ = std::min(4096, int(std::lround(double(sharp_full_h_) * rw / rh)) & ~1);
+            sharp_h_ = sharp_full_h_;
+            sharp_w_ = sharp_full_w_;
+            adaptive_level_ = 0;
+            adaptive_low_ = false;
+            SharpDropAll();
+        }
+    }
+    // The sharp images of another size go (they are made again, at the size now wanted, when next used).
+    void SharpDropAll() {
+        for (auto it = sharp_imgs_.begin(); it != sharp_imgs_.end();) {
+            if (it->second.active) {
+                ++it;
+                continue;
+            }
+            DestroyImage(it->second.img);
+            it = sharp_imgs_.erase(it);
+        }
+    }
+    // Sets the output size for adaptive_level_ (or the full size when adaptive_output is off).
+    void AdaptiveApplyLevel() {
+        if (sharp_w_ <= 0 || sharp_full_h_ <= 0 || sharp_rw_ <= 0 || sharp_rh_ <= 0) return;
+        const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+        const bool on = c.adaptive_output;
+        const int steps = on ? AdaptiveSteps() : 0;
+        adaptive_level_ = on ? std::clamp(adaptive_level_, 0, steps) : 0;
+        const bool low = on && adaptive_level_ >= steps;
+        double scale = 1.0;
+        if (on) {
+            const double lo = std::clamp(double(c.adaptive_min), 0.25, 1.0);
+            const double hi = std::clamp(double(c.adaptive_max), lo, 1.0);
+            scale = hi * std::pow(0.85, std::min(adaptive_level_, steps - 1));  // bypassed: the last step's size
+        }
+        const int h = std::clamp(int(std::lround(double(sharp_full_h_) * scale)) & ~1, sharp_rh_, sharp_full_h_);
+        const int w = std::min(4096, int(std::lround(double(h) * sharp_rw_ / sharp_rh_)) & ~1);
+        const bool resized = h != sharp_h_ || w != sharp_w_;
+        if (resized) {
+            sharp_h_ = h;
+            sharp_w_ = w;
+            SharpDropAll();
+        }
+        if (resized || low != adaptive_low_) {
+            adaptive_low_ = low;
+            LOGI(kTag, "adaptive output: level %d of %d%s, output image %dx%d (GPU %.1f ms of %.1f ms)", adaptive_level_,
+                 steps, low ? " (sharp HUD / FXAA / FSR bypassed)" : "", low ? sharp_rw_ : sharp_w_,
+                 low ? sharp_rh_ : sharp_h_, dsr::GpuFrameMs(), 1000.0 / std::max(1, dsr::FrameRateNow()));
+        }
+    }
+    // Once per presented frame (render thread).
+    void AdaptiveOutputUpdate() {
+        const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+        const bool can = c.adaptive_output && sharp_w_ > 0 && sharp_full_h_ > 0 && sharp_rh_ > 0;
+        if (c.adaptive_output && !can && presented_ > 60)
+            LogOnce("adaptive_nosharp",
+                    "adaptive output: nothing to adapt (it works on the sharp HUD / FXAA / FSR image: turn one of them on)");
+        if (can) {
+            if (!dsr::platform::IsPaused()) {
+                const int steps = AdaptiveSteps();
+                const double gpu = dsr::GpuFrameMs(), budget = 1000.0 / std::max(1, dsr::FrameRateNow());
+                const bool want_down = gpu > 0 && gpu > budget * 0.95 && adaptive_level_ < steps;
+                const bool want_up = gpu > 0 && gpu < budget * 0.65 && adaptive_level_ > 0;
+                adaptive_down_streak_ = want_down ? adaptive_down_streak_ + 1 : 0;
+                adaptive_up_streak_ = want_up ? adaptive_up_streak_ + 1 : 0;
+                if (adaptive_down_streak_ >= 60) {
+                    adaptive_down_streak_ = 0;
+                    // Back under pressure soon after going up (within ~30 s): wait twice as long next time, so a
+                    // scene on the edge does not change the size every few seconds.
+                    adaptive_up_need_ = adaptive_up_at_ && presented_ - adaptive_up_at_ < 1800
+                                            ? std::min(adaptive_up_need_ * 2, 2880) : 360;
+                    adaptive_level_++;
+                } else if (adaptive_up_streak_ >= adaptive_up_need_) {
+                    adaptive_up_streak_ = 0;
+                    adaptive_up_at_ = presented_;
+                    adaptive_level_--;
+                }
+            }
+            AdaptiveApplyLevel();  // also when min / max were edited in the menu while playing
+        } else if (adaptive_level_ != 0 || adaptive_low_ || (sharp_w_ > 0 && sharp_h_ != sharp_full_h_)) {
+            adaptive_level_ = 0;  // turned off: back to the full size
+            adaptive_down_streak_ = adaptive_up_streak_ = 0;
+            AdaptiveApplyLevel();
+        }
+        if (swapchain_ && std::fabs(AdaptiveFactor() - adaptive_factor_) > 0.001) swapchain_dirty_ = true;
+    }
     std::atomic<bool> swapchain_dirty_{false};  // set by the recorder (acquire/present), read by the render thread
     VkExtent2D sc_extent_{};
     int window_fps_ = 0;  // the rate last given to ANativeWindow_setFrameRate

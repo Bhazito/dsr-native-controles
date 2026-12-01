@@ -44,6 +44,7 @@
 #include "common/profiler.h"
 #include "hle/input.h"
 #include "hle/nvn/backend.h"
+#include "hle/nvn/hud_layout.h"
 #include "hle/video.h"
 #include "runtime/runtime.h"
 #include "runtime/cheats.h"
@@ -584,7 +585,11 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "hole_test")) cfg->hole_test = v;
             else if (!strcmp(key, "test_gpu_lost")) cfg->test_gpu_lost = v;
             else if (!strcmp(key, "hud_box")) cfg->hud_box = v != 0;
+            else if (!strncmp(key, "hud_pos_", 8)) dsr::hud::SetFromSetting(key, value);  // the HUD layout (Edit HUD)
             else if (!strcmp(key, "compositor_scaling")) cfg->compositor_scaling = v != 0;
+            else if (!strcmp(key, "adaptive_output")) cfg->adaptive_output = v != 0;
+            else if (!strcmp(key, "adaptive_min")) cfg->adaptive_min = std::clamp(float(atof(value)), 0.25f, 1.0f);
+            else if (!strcmp(key, "adaptive_max")) cfg->adaptive_max = std::clamp(float(atof(value)), 0.25f, 1.0f);
             else if (!strcmp(key, "max_anisotropy")) cfg->max_anisotropy = v;
             else if (!strcmp(key, "geo_cache_mb")) cfg->geo_cache_mb = std::clamp(v, 32, 512);
             else if (!strcmp(key, "geo_watch")) cfg->geo_watch = v != 0;
@@ -761,6 +766,8 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
          int(cfg->performance_mode), int(cfg->late_depth));
     LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d, dynamic_rendering %d",
          cfg->cpu_scaling, cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu), int(cfg->dynamic_rendering));
+    LOGI(kTag, "settings: adaptive_output %d (min %.2f, max %.2f)", int(cfg->adaptive_output), cfg->adaptive_min,
+         cfg->adaptive_max);
     if (!g_custom_game_dir.empty()) LOGI(kTag, "settings: game_dir %s", g_custom_game_dir.c_str());
     LOGI(kTag, "settings: touch controls %s, opacity %.2f, camera speed %.2f%s", g_touch.enabled ? "on" : "off",
          g_touch.opacity, g_touch.camera_speed, g_touch.camera_invert ? ", camera inverted" : "");
@@ -1239,12 +1246,27 @@ jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
     } else if (key == "touch_camera_speed") {
         g_touch.camera_speed = std::clamp(float(atof(value.c_str())), 0.1f, 10.0f);
         now = true;
+    } else if (key.compare(0, 8, "hud_pos_") == 0) {  // the HUD layout editor: moved and resized zones, at once
+        now = dsr::hud::SetFromSetting(key.c_str(), value.c_str());
+    } else if (key == "render_scale") {  // experimental: the game is told its display mode changed (hooks.cpp)
+        const float v = std::clamp(float(atof(value.c_str())), 0.5f, 1.0f);
+        now = dsr::SetRenderScaleLive(v);
+        if (now) c.render_scale = v;  // dynamic rendering steps down from the scale chosen (vk_backend.cpp)
     } else if (key == "exposure") {
         const float e = float(atof(value.c_str()));
         if (e >= 0.25f && e <= 4.0f) {
             c.exposure = e;
             now = true;
         }
+    } else if (key == "adaptive_output") {  // the renderer notices it on the next frame (vk_backend.cpp)
+        c.adaptive_output = atoi(value.c_str()) != 0;
+        now = true;
+    } else if (key == "adaptive_min") {
+        c.adaptive_min = std::clamp(float(atof(value.c_str())), 0.25f, 1.0f);
+        now = true;
+    } else if (key == "adaptive_max") {
+        c.adaptive_max = std::clamp(float(atof(value.c_str())), 0.25f, 1.0f);
+        now = true;
     }
     LOGI(kTag, "settings menu: %s = %s (%s)", key.c_str(), value.c_str(), now ? "applied now" : "at the next start");
     return now ? JNI_TRUE : JNI_FALSE;
@@ -1278,6 +1300,7 @@ jint JNICALL MenuFrameGraph(JNIEnv* env, jclass, jint series, jfloatArray out) {
 }
 // 1: the GPU samples BC textures itself, 0: it does not (converted on the CPU), -1: not known yet.
 jint JNICALL MenuGpuHasBc(JNIEnv*, jclass) { return jint(dsr::GpuHasBc()); }
+jstring JNICALL MenuBuildId(JNIEnv* env, jclass) { return env->NewStringUTF(DSR_BUILD_ID); }
 
 // Cheats tab (runtime/cheats.h). Text crosses as UTF-8 bytes (names in cheat files need not be valid modified UTF-8).
 jbyteArray Bytes(JNIEnv* env, const std::string& s) {
@@ -1386,6 +1409,7 @@ void StartSettingsMenu(android_app* app, const std::string& base, const dsr::Run
         {const_cast<char*>("nativeFrames"), const_cast<char*>("()J"), reinterpret_cast<void*>(&MenuFrames)},
         {const_cast<char*>("nativeFrameGraph"), const_cast<char*>("(I[F)I"), reinterpret_cast<void*>(&MenuFrameGraph)},
         {const_cast<char*>("nativeGpuHasBc"), const_cast<char*>("()I"), reinterpret_cast<void*>(&MenuGpuHasBc)},
+        {const_cast<char*>("nativeBuildId"), const_cast<char*>("()Ljava/lang/String;"), reinterpret_cast<void*>(&MenuBuildId)},
         {const_cast<char*>("nativeCheats"), const_cast<char*>("()[B"), reinterpret_cast<void*>(&CheatList)},
         {const_cast<char*>("nativeCheatSet"), const_cast<char*>("(IZ)Z"), reinterpret_cast<void*>(&CheatSet)},
         {const_cast<char*>("nativeCheatAdd"), const_cast<char*>("([B)[B"), reinterpret_cast<void*>(&CheatAdd)},

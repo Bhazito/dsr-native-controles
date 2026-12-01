@@ -67,6 +67,7 @@ public final class SettingsMenu {
 
     /** 1: the GPU samples BC textures itself, 0: it does not (converted on the CPU), -1: not known yet. */
     static native int nativeGpuHasBc();
+    static native String nativeBuildId();  // the commit this build was made from (7 characters)
 
     // Cheats (native runtime/cheats.h); text as UTF-8 bytes.
     /** "build\tID\tfile" then per cheat "on\tmaster\tname\terror"; empty before the game has started. */
@@ -105,9 +106,14 @@ public final class SettingsMenu {
         TouchControls.sRecenter = !"0".equals(v.get("touch_camera_recenter"));
         TouchControls.sSwipe = !"stick".equals(v.get("touch_camera_mode"));  // swipe by default
         TouchControls.sGpuDraw = "gpu".equals(v.get("touch_draw"));
+        TouchControls.sHaptic = "1".equals(v.get("touch_haptic"));
+        TouchControls.setHapticMs(v.get("touch_haptic_ms"));
+        TouchControls.setHapticMode(v.get("touch_haptic_mode"));
+        TouchControls.sDynStick = "1".equals(v.get("touch_stick_dynamic"));
         TouchControls.setLayout(v.get("touch_layout"));
         TouchControls.prepareSkinsDir(settingsPath);
         TouchControls.setSkin(activity, v.get("touch_skin"), settingsPath);
+        TouchControls.logSettings();
         FpsCounter.apply(activity, FpsCounter.mode(v.get("fps_counter")));
         if (!"0".equals(v.get("keep_alive"))) {  // on unless turned off
             KeepAliveService.apply(activity, true);
@@ -541,6 +547,12 @@ public final class SettingsMenu {
         toggle("sharp_hud", Strings.t("sharp_t"), Strings.t("sharp_n") + " " + Strings.t("changes_next"), "1", "0", "0");
         toggle("lighter_post_fx", Strings.t("post_t"), Strings.t("post_n") + " " + Strings.t("changes_next"), "1", "0",
                 "0");
+        toggle("adaptive_output", Strings.t("adapt_t"), Strings.t("adapt_n") + " " + Strings.t("changes_now"), "1", "0",
+                "0");
+        choice("adaptive_min", Strings.t("adaptmin_t"), Strings.t("adaptmin_n") + " " + Strings.t("changes_now"),
+                new String[] {"0.50", "0.60", "0.70", "0.85"}, new String[] {"50%", "60%", "70%", "85%"}, "0.50");
+        choice("adaptive_max", Strings.t("adaptmax_t"), Strings.t("adaptmax_n") + " " + Strings.t("changes_now"),
+                new String[] {"1.00", "0.85", "0.75", "0.60"}, new String[] {"100%", "85%", "75%", "60%"}, "1.00");
 
         section(Strings.t("sec_gpu"));
         choice("skip_hidden", Strings.t("hidden_t"), Strings.t("hidden_n") + " " + Strings.t("changes_next"),
@@ -752,6 +764,18 @@ public final class SettingsMenu {
             mBody.addView(inst, ilp);
         }
         note(Strings.t("saved_in", sSettingsPath));
+        // The build this is (the commit it was made from), small, at the very bottom.
+        String build = "unknown";
+        try {
+            build = nativeBuildId();
+        } catch (UnsatisfiedLinkError e) {
+            android.util.Log.w("DSRNative", "settings menu: native code not ready", e);
+        }
+        TextView b = text("build: " + build, 10, DIM, false);
+        b.setPadding(0, dp(16), 0, dp(4));
+        b.setGravity(Gravity.CENTER_HORIZONTAL);
+        mBody.addView(b, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
     private void confirmExit() {
@@ -878,7 +902,13 @@ public final class SettingsMenu {
                     return;
                 }
                 mValues.put("render_scale", v);
-                toast(Strings.t("changes_next"));
+                boolean now = false;  // experimental: the game is told its display mode changed (hooks.cpp)
+                try {
+                    now = nativeApply("render_scale", v);
+                } catch (UnsatisfiedLinkError e) {
+                    android.util.Log.w("DSRNative", "settings menu: native code not ready", e);
+                }
+                toast(Strings.t(now ? "changes_now" : "changes_next"));
             }
         });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -906,6 +936,12 @@ public final class SettingsMenu {
                 TouchControls.SKIN_DEFAULT);
         choice("touch_opacity", Strings.t("opacity_t"), null, new String[] {"0.3", "0.5", "0.7", "1.0"},
                 new String[] {"30%", "50%", "70%", "100%"}, "0.7");
+        toggle("touch_stick_dynamic", Strings.t("dyn_t"), Strings.t("dyn_n"), "1", "0", "0");
+        toggle("touch_haptic", Strings.t("haptic_t"), Strings.t("haptic_n"), "1", "0", "0");
+        choice("touch_haptic_mode", Strings.t("haptic_m"), null, new String[] {"both", "vib", "sys"},
+                new String[] {Strings.t("haptic_both"), Strings.t("haptic_motor"), Strings.t("haptic_sys")}, "both");
+        choice("touch_haptic_ms", Strings.t("haptic_s"), null, new String[] {"25", "45", "80"},
+                new String[] {Strings.t("haptic_light"), Strings.t("haptic_mid"), Strings.t("haptic_strong")}, "45");
         choice("touch_camera_mode", Strings.t("cammode_t"), Strings.t("cammode_n"), new String[] {"stick", "swipe"},
                 new String[] {Strings.t("cammode_stick"), Strings.t("cammode_swipe")}, "swipe");
         choice("touch_camera_speed", Strings.t("camspeed_t"), null, new String[] {"0.5", "0.75", "1.0", "1.5", "2.0"},
@@ -938,6 +974,38 @@ public final class SettingsMenu {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         lp2.topMargin = dp(8);
         mBody.addView(reset, lp2);
+
+        section(Strings.t("sec_hud"));
+        note(Strings.t("hud_n"));
+        TextView hudEdit = chip(Strings.t("edit_hud"), false);
+        hudEdit.setGravity(Gravity.CENTER);
+        hudEdit.setOnClickListener(v -> editHud());
+        LinearLayout.LayoutParams lpHud1 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpHud1.topMargin = dp(8);
+        mBody.addView(hudEdit, lpHud1);
+        TextView hudReset = chip(Strings.t("reset_hud"), false);
+        hudReset.setGravity(Gravity.CENTER);
+        hudReset.setOnClickListener(v -> {
+            boolean ok = true;
+            for (String zone : HUD_ZONES) {
+                ok &= writeSetting("hud_pos_" + zone, "");
+                try {
+                    nativeApply("hud_pos_" + zone, "");
+                } catch (UnsatisfiedLinkError e) {
+                    android.util.Log.w("DSRNative", "settings menu: native code not ready", e);
+                }
+            }
+            if (!ok) {
+                cantSave();
+                return;
+            }
+            toast(Strings.t("hud_reset_done"));
+        });
+        LinearLayout.LayoutParams lpHud2 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lpHud2.topMargin = dp(8);
+        mBody.addView(hudReset, lpHud2);
 
         section(Strings.t("sec_presets"));
         note(Strings.t("presets_n"));
@@ -1037,6 +1105,26 @@ public final class SettingsMenu {
                 .setNegativeButton(Strings.t("cancel"), null)
                 .create();
         GameActivity.showImmersive(d);
+    }
+
+    /** The zones of the game's HUD the player can move (settings.txt hud_pos_<zone>; see HudEditor). */
+    private static final String[] HUD_ZONES = {"tl", "tr", "bl", "br", "bc"};
+
+    /** Closes the menu (the game stays held), lets the player move the game's HUD, then opens the menu again. */
+    private void editHud() {
+        mEditingLayout = true;
+        TouchControls.sEditing = true;  // no menu from - and + meanwhile
+        final Activity a = mA;
+        mDialog.dismiss();
+        HudEditor.edit(a, () -> {
+            try {
+                new SettingsMenu(a).open(TAB_TOUCH);
+            } catch (Exception e) {
+                android.util.Log.w("DSRNative", "settings menu: could not open again", e);
+                sOpen = null;
+                nativeMenuOpen(false);
+            }
+        });
     }
 
     /** Closes the menu (the game stays held), lets the player move the controls, then opens the menu again. */
@@ -1570,6 +1658,15 @@ public final class SettingsMenu {
             now = true;
         } else if (key.equals("touch_skin")) {
             TouchControls.setSkin(mA, value, sSettingsPath);
+            now = true;
+        } else if (key.equals("touch_stick_dynamic")) {
+            TouchControls.sDynStick = "1".equals(value);
+            now = true;
+        } else if (key.equals("touch_haptic") || key.equals("touch_haptic_ms") || key.equals("touch_haptic_mode")) {
+            if (key.equals("touch_haptic")) TouchControls.sHaptic = "1".equals(value);
+            else if (key.equals("touch_haptic_ms")) TouchControls.setHapticMs(value);
+            else TouchControls.setHapticMode(value);
+            if (TouchControls.sHaptic) TouchControls.haptic(mA);  // felt right away
             now = true;
         } else if (key.equals("touch_camera_recenter")) {
             TouchControls.sRecenter = !"0".equals(value);

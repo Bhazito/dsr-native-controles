@@ -731,6 +731,55 @@ final class Strings {
                 "켜기: 엄지를 멈춰도 카메라 스틱이 그 자리에 있어 카메라가 계속 회전합니다. 끄기: 멈춘 엄지 아래에서 중앙으로 돌아가 카메라가 부드럽게 멈춥니다.",
                 "开：拇指停住时视角摇杆保持原位，视角持续转动。关：拇指停住时摇杆回到中心，视角平滑停止。",
                 "開：拇指停住時視角搖桿保持原位，視角持續轉動。關：拇指停住時搖桿回到中心，視角平順停止。");
+        put("haptic_t", "Vibrate on touch", "Vibration au toucher", "Vibration bei Berührung", "Vibrazione al tocco",
+                "Vibración al tocar", "Vibração ao tocar", "Вибрация при нажатии", "タッチ時に振動", "터치 시 진동", "触摸时振动",
+                "觸控時震動");
+        put("haptic_n", "A short vibration each time a button is pressed.",
+                "Courte vibration à chaque appui sur un bouton.", "Kurze Vibration bei jedem Tastendruck.",
+                "Breve vibrazione a ogni pressione di un pulsante.", "Vibración corta cada vez que se pulsa un botón.",
+                "Vibração curta sempre que um botão é pressionado.", "Короткая вибрация при каждом нажатии кнопки.",
+                "ボタンを押すたびに短く振動します。", "버튼을 누를 때마다 짧게 진동합니다.", "每次按下按键时短暂振动。",
+                "每次按下按鍵時短暫震動。");
+        put("haptic_s", "Vibration strength", "Intensité de la vibration", "Vibrationsstärke", "Intensità vibrazione",
+                "Intensidad de vibración", "Intensidade da vibração", "Сила вибрации", "振動の強さ", "진동 세기", "振动强度",
+                "震動強度");
+        put("haptic_light", "Light", "Légère", "Leicht", "Leggera", "Suave", "Suave", "Слабая", "弱", "약하게", "轻", "輕");
+        put("haptic_mid", "Medium", "Moyenne", "Mittel", "Media", "Media", "Média", "Средняя", "中", "보통", "中", "中");
+        put("haptic_strong", "Strong", "Forte", "Stark", "Forte", "Fuerte", "Forte", "Сильная", "強", "강하게", "强", "強");
+        put("dyn_t", "Dynamic stick", "Stick dynamique", "Dynamischer Stick", "Stick dinamico", "Stick dinámico",
+                "Stick dinâmico", "Динамический стик", "ダイナミックスティック", "다이내믹 스틱", "动态摇杆", "動態搖桿");
+        put("dyn_n", "The left stick appears under your finger wherever you touch the left half of the screen.",
+                "Le stick gauche apparaît sous votre doigt là où vous touchez la moitié gauche de l'écran.",
+                "Der linke Stick erscheint unter dem Finger, wo Sie die linke Bildschirmhälfte berühren.",
+                "Lo stick sinistro compare sotto il dito dove tocchi la metà sinistra dello schermo.",
+                "El stick izquierdo aparece bajo tu dedo donde toques la mitad izquierda de la pantalla.",
+                "O stick esquerdo aparece sob o dedo onde você tocar na metade esquerda da tela.",
+                "Левый стик появляется под пальцем в любом месте левой половины экрана.",
+                "画面の左半分をタッチした場所に左スティックが現れます。",
+                "화면 왼쪽 절반을 터치한 곳에 왼쪽 스틱이 나타납니다.",
+                "触摸屏幕左半边的任意位置，左摇杆会出现在手指下。",
+                "觸碰螢幕左半邊的任意位置，左搖桿會出現在手指下。");
+        put("haptic_m", "Vibration method", "Méthode de vibration", "Vibrationsmethode", "Metodo di vibrazione",
+                "Método de vibración", "Método de vibração", "Способ вибрации", "振動の方式", "진동 방식", "振动方式",
+                "震動方式");
+        put("haptic_both", "Both", "Les deux", "Beide", "Entrambi", "Ambos", "Ambos", "Оба", "両方", "둘 다", "两者",
+                "兩者");
+        put("haptic_motor", "Motor", "Moteur", "Motor", "Motore", "Motor", "Motor", "Мотор", "モーター", "모터", "马达",
+                "馬達");
+        put("haptic_sys", "System", "Système", "System", "Sistema", "Sistema", "Sistema", "Система", "システム", "시스템",
+                "系统", "系統");
+        put("dpad_split", "Split D-pad", "Séparer la croix", "Steuerkreuz trennen", "Separa la croce", "Separar cruceta",
+                "Separar direcional", "Разделить крестовину", "十字キーを分離", "방향키 분리", "分开方向键", "分開方向鍵");
+        put("dpad_join", "Join D-pad", "Unir la croix", "Steuerkreuz verbinden", "Unisci la croce", "Unir cruceta",
+                "Unir direcional", "Объединить крестовину", "十字キーを結合", "방향키 결합", "合并方向键", "合併方向鍵");
+        put("dup", "Duplicate", "Dupliquer", "Duplizieren", "Duplica", "Duplicar", "Duplicar", "Дублировать", "複製",
+                "복제", "复制", "複製");
+        put("dup_del", "Delete copy", "Supprimer la copie", "Kopie löschen", "Elimina copia", "Eliminar copia",
+                "Excluir cópia", "Удалить копию", "コピーを削除", "복사본 삭제", "删除副本", "刪除副本");
+        put("face_split", "Split A B X Y", "Séparer A B X Y", "A B X Y trennen", "Separa A B X Y", "Separar A B X Y",
+                "Separar A B X Y", "Разделить A B X Y", "A B X Y を分離", "A B X Y 분리", "分开 A B X Y", "分開 A B X Y");
+        put("face_join", "Join A B X Y", "Unir A B X Y", "A B X Y verbinden", "Unisci A B X Y", "Unir A B X Y",
+                "Unir A B X Y", "Объединить A B X Y", "A B X Y を結合", "A B X Y 결합", "合并 A B X Y", "合併 A B X Y");
         put("sec_layout", "Layout", "Disposition", "Anordnung", "Disposizione", "Disposición", "Layout",
                 "Расположение", "配置", "배치", "布局", "配置");
         put("layout_n", "Move the buttons and sticks where you like them. The layout is saved.",
@@ -750,6 +799,52 @@ final class Strings {
         put("layout_reset_done", "Layout reset", "Disposition réinitialisée", "Anordnung zurückgesetzt",
                 "Disposizione ripristinata", "Disposición restablecida", "Layout redefinido", "Расположение сброшено",
                 "配置をリセットしました", "배치를 초기화했습니다", "布局已重置", "配置已重設");
+        put("sec_hud", "HUD", "HUD", "HUD", "HUD", "HUD", "HUD", "HUD", "HUD", "HUD", "HUD", "HUD");
+        put("hud_n",
+                "Move and resize the game's HUD: life bars, equipped items, souls. The game is held while you edit; it takes effect when you save.",
+                "Déplacez et redimensionnez le HUD du jeu : barres de vie, objets équipés, âmes. Le jeu est en pause pendant la modification ; c'est appliqué à l'enregistrement.",
+                "Verschiebe und skaliere das HUD des Spiels: Lebensbalken, ausgerüstete Gegenstände, Seelen. Das Spiel ist währenddessen angehalten; es gilt nach dem Speichern.",
+                "Sposta e ridimensiona l'HUD del gioco: barre della vita, oggetti equipaggiati, anime. Il gioco resta in pausa durante la modifica; ha effetto dopo il salvataggio.",
+                "Mueve y cambia el tamaño del HUD del juego: barras de vida, objetos equipados, almas. El juego queda en pausa mientras editas; se aplica al guardar.",
+                "Mova e redimensione o HUD do jogo: barras de vida, itens equipados, almas. O jogo fica em pausa durante a edição; vale ao salvar.",
+                "Перемещайте и меняйте размер HUD игры: полосы здоровья, снаряжённые предметы, души. Во время правки игра на паузе; изменения применяются после сохранения.",
+                "ゲームの HUD (体力バー、装備アイテム、ソウル) の位置とサイズを変更できます。編集中はゲームが停止し、保存すると反映されます。",
+                "게임 HUD(체력 바, 장착 아이템, 소울)의 위치와 크기를 바꿉니다. 편집 중에는 게임이 멈추며, 저장하면 적용됩니다.",
+                "移动并调整游戏 HUD（生命条、装备物品、魂）的大小。编辑时游戏会暂停，保存后生效。",
+                "移動並調整遊戲 HUD（生命條、裝備物品、魂）的大小。編輯時遊戲會暫停，儲存後生效。");
+        put("edit_hud", "Edit HUD", "Modifier le HUD", "HUD bearbeiten", "Modifica HUD", "Editar HUD", "Editar HUD",
+                "Изменить HUD", "HUD を編集", "HUD 편집", "编辑 HUD", "編輯 HUD");
+        put("reset_hud", "Reset HUD", "Réinitialiser le HUD", "HUD zurücksetzen", "Ripristina HUD", "Restablecer HUD",
+                "Redefinir HUD", "Сбросить HUD", "HUD をリセット", "HUD 초기화", "重置 HUD", "重設 HUD");
+        put("hud_reset_done", "HUD reset", "HUD réinitialisé", "HUD zurückgesetzt", "HUD ripristinato",
+                "HUD restablecido", "HUD redefinido", "HUD сброшен", "HUD をリセットしました", "HUD를 초기화했습니다",
+                "HUD 已重置", "HUD 已重設");
+        put("hud_help", "Drag a zone to move it \u00b7 pinch or \u2212 / + to resize",
+                "Glissez une zone pour la déplacer \u00b7 pincez ou \u2212 / + pour redimensionner",
+                "Zone ziehen zum Verschieben \u00b7 Zwei Finger oder \u2212 / + für die Größe",
+                "Trascina una zona per spostarla \u00b7 pizzica o \u2212 / + per ridimensionare",
+                "Arrastra una zona para moverla \u00b7 pellizca o \u2212 / + para cambiar el tamaño",
+                "Arraste uma zona para movê-la \u00b7 pinça ou \u2212 / + para redimensionar",
+                "Перетащите зону, чтобы переместить \u00b7 щипок или \u2212 / + для размера",
+                "ゾーンをドラッグで移動 \u00b7 ピンチか \u2212 / + でサイズ変更",
+                "영역을 끌어서 이동 \u00b7 핀치 또는 \u2212 / + 로 크기 조절",
+                "拖动区域以移动 \u00b7 双指缩放或 \u2212 / + 调整大小",
+                "拖曳區域以移動 \u00b7 雙指縮放或 \u2212 / + 調整大小");
+        put("hud_size_pick", "Tap a zone to resize it", "Touchez une zone pour la redimensionner",
+                "Tippe eine Zone an, um ihre Größe zu ändern", "Tocca una zona per ridimensionarla",
+                "Toca una zona para cambiar su tamaño", "Toque uma zona para redimensioná-la",
+                "Коснитесь зоны, чтобы изменить размер", "サイズを変えるゾーンをタップ", "크기를 바꿀 영역을 누르세요",
+                "点击区域以调整大小", "點選區域以調整大小");
+        put("hud_zone_tl", "Top left", "Haut gauche", "Oben links", "In alto a sinistra", "Arriba izquierda",
+                "Superior esquerdo", "Сверху слева", "左上", "왼쪽 위", "左上", "左上");
+        put("hud_zone_tr", "Top right", "Haut droite", "Oben rechts", "In alto a destra", "Arriba derecha",
+                "Superior direito", "Сверху справа", "右上", "오른쪽 위", "右上", "右上");
+        put("hud_zone_bl", "Bottom left", "Bas gauche", "Unten links", "In basso a sinistra", "Abajo izquierda",
+                "Inferior esquerdo", "Снизу слева", "左下", "왼쪽 아래", "左下", "左下");
+        put("hud_zone_br", "Bottom right", "Bas droite", "Unten rechts", "In basso a destra", "Abajo derecha",
+                "Inferior direito", "Снизу справа", "右下", "오른쪽 아래", "右下", "右下");
+        put("hud_zone_bc", "Bottom centre", "Bas centre", "Unten Mitte", "In basso al centro", "Abajo centro",
+                "Inferior centro", "Снизу по центру", "下中央", "아래 가운데", "下中", "下中");
         put("edit_help", "Drag to move \u00b7 pinch or \u2212 / + to resize", "Glissez pour déplacer \u00b7 pincez ou \u2212 / + pour redimensionner",
                 "Ziehen zum Verschieben \u00b7 Zwei Finger oder \u2212 / + für die Größe", "Trascina per spostare \u00b7 pizzica o \u2212 / + per ridimensionare",
                 "Arrastra para mover \u00b7 pellizca o \u2212 / + para cambiar el tamaño", "Arraste para mover \u00b7 pinça ou \u2212 / + para redimensionar",
@@ -1307,6 +1402,17 @@ final class Strings {
                 "ETC2나 ASTC로 변환한 텍스처를 DSRNative/cache에 저장해, 같은 지역을 다시 방문할 때 변환을 건너뜁니다(로딩 시 멈춤이 짧아짐). BC 텍스처를 지원하지 않는 GPU에서만 사용됩니다.",
                 "将转换为 ETC2 或 ASTC 的纹理保存到 DSRNative/cache，之后再次进入同一区域时跳过转换（加载时卡顿更短）。仅在不支持 BC 纹理的 GPU 上使用。",
                 "將轉換為 ETC2 或 ASTC 的紋理儲存到 DSRNative/cache，之後再次進入同一區域時略過轉換（載入時卡頓更短）。僅在不支援 BC 紋理的 GPU 上使用。");
+        put("adapt_t", "Adaptive output", null, null, null, "Salida adaptativa");
+        put("adapt_n",
+                "Changes the output resolution (the HUD, text and FXAA / FSR image) while you play: it goes down step by step under sustained GPU load and back up when there is headroom; below the last step FXAA / FSR and the sharp HUD are skipped. Needs sharp HUD, FXAA or FSR. The 3D render scale stays as chosen.",
+                null, null, null,
+                "Cambia la resolución de salida (HUD, texto e imagen de FXAA / FSR) mientras juegas: baja por pasos con carga sostenida de la GPU y vuelve a subir cuando hay margen; por debajo del último paso se omiten FXAA / FSR y el HUD nítido. Necesita HUD nítido, FXAA o FSR. La escala de render 3D no cambia.");
+        put("adaptmin_t", "Adaptive output: minimum", null, null, null, "Salida adaptativa: mínimo");
+        put("adaptmin_n", "Lowest output resolution, as a share of the full one (never below the game's render size).", null, null, null,
+                "Resolución de salida más baja, como porcentaje de la completa (nunca por debajo del tamaño de render del juego).");
+        put("adaptmax_t", "Adaptive output: maximum", null, null, null, "Salida adaptativa: máximo");
+        put("adaptmax_n", "Output resolution when the GPU has headroom (100% = the full one).", null, null, null,
+                "Resolución de salida cuando la GPU tiene margen (100% = la completa).");
         put("geo_t",
                 "Geometry cache",
                 "Cache de géométrie",
