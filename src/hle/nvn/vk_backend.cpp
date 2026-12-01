@@ -2201,11 +2201,11 @@ private:
                 shown_missing_ += past_[k].presentID - last_fed_id_ - 1;
             if (past_[k].presentID > last_fed_id_) {
                 const uint32_t prev = last_fed_id_;
+                const bool early = CameEarly(past_[k], prev, last_fed_ns_, vp);
                 last_fed_id_ = past_[k].presentID;
-                anchor_id_ = past_[k].presentID;  // the newest frame shown and when: the next ones' refreshes follow it
-                anchor_ns_ = past_[k].actualPresentTime;
-                FeedDisplayMargin(past_[k], vp);
-                ExplainFrame(past_[k], prev, vp);
+                last_fed_ns_ = t;
+                FeedDisplayMargin(past_[k], vp, early);
+                ExplainFrame(past_[k], prev, vp, early);
             }
             if (last_shown_ns_ && t > last_shown_ns_) {
                 const double ms = double(t - last_shown_ns_) / 1e6;
@@ -2228,35 +2228,42 @@ private:
     // 1-2 ms while each frame took 13 ms, frames reached the compositor right at its deadline, and a third of them
     // were dropped (375 of 600 shown in 10 s, every game frame on time). The margin is what decides drops; it is
     // measured, the same on every phone, and needs no estimate.
-    uint64_t last_fed_id_ = 0;
-    int64_t display_fed_at_ = 0;  // steady ns of the last fed margin (MailboxHold stands down while it is fresh)
+    uint64_t last_fed_id_ = 0, last_fed_ns_ = 0;
+    int64_t display_fed_at_ = 0;
+    // A frame shown a refresh before the one it was paced for. In mailbox mode a frame is shown at the first refresh
+    // after it is ready, and a frame a few ms lighter than usual (GPU time 8.5 instead of 12 ms) could be ready
+    // before the refresh ahead of its own: the frame before it was replaced (never shown) and the next refresh
+    // repeated it. Seen in the display times: fewer refreshes went by since the previous frame shown than frames
+    // were presented (a late frame shows the opposite). Its margin is then small ("just made it": ready just before
+    // the earlier refresh) though it was early (Thor, 10:21 log: runs of 8-13 such frames, all parts at or below
+    // typical). Holding each frame to its refresh (desiredPresentTime) made it worse: a held frame waits in the
+    // mailbox, and the next one, presented ~17 ms later while the GPU is 25 ms deep, replaced it (10:46 log).
+    bool CameEarly(const VkPastPresentationTimingGOOGLE& p, uint32_t prev_id, uint64_t prev_ns, int64_t vp) const {
+        if (!prev_id || !prev_ns || vp <= 0 || p.actualPresentTime <= prev_ns || p.presentID < prev_id + 2) return false;
+        const double period = 1e9 / std::max(1, dsr::FrameRateNow());
+        const int64_t spacing = std::llround(period / double(vp));
+        if (spacing < 1 || std::fabs(double(spacing * vp) - period) > 0.03 * period) return false;  // off the grid
+        const double slots = double(p.actualPresentTime - prev_ns) / double(spacing * vp);
+        if (slots > 4.0) return false;  // a pause or a hitch: nothing to tell
+        return std::llround(slots) < int64_t(p.presentID - prev_id);
+    }  // steady ns of the last fed margin (MailboxHold stands down while it is fresh)
     std::atomic<uint64_t> margin_n_{0}, margin_sum_us_{0}, margin_edge_{0}, shown_missing_{0};
-    void FeedDisplayMargin(const VkPastPresentationTimingGOOGLE& p, int64_t vp) {
+    void FeedDisplayMargin(const VkPastPresentationTimingGOOGLE& p, int64_t vp, bool early) {
         if (!mailbox_ || vp <= 0 || !p.earliestPresentTime) return;  // no compositor timestamps for it
         const double rd = vp / 1e6;
-        double margin = TrueMargin(p);
+        double margin = double(p.presentMargin) / 1e6;
         if (!(margin >= 0.0) || margin > 4.0 * rd) return;  // not usable
-        // Over a refresh: held for its refresh (desiredPresentTime, PinnedPresentTime): early, not "a little late".
-        if (margin >= rd) {
-            held_++;
-            // Held, yet shown a refresh or more after the one it was meant for: this compositor's idea of a refresh's
-            // time differs from what it reports. Each such frame would wait a refresh too long; after a few, frames
-            // are no longer held (logged once).
-            if (PinnedSlot(p.presentID) && p.actualPresentTime > pinned_at_[p.presentID % kPinned] + uint64_t(vp / 2) &&
-                ++pin_overheld_ >= 8 && !pin_off_) {
-                pin_off_ = true;
-                LOGW(kTag, "frames held to their refresh were shown a refresh later than meant (%d times): no longer held",
-                     pin_overheld_);
-            }
-        }
-        margin = PinnedSlot(p.presentID) ? std::min(margin, 0.99 * rd) : std::fmod(margin, rd);
+        margin = std::fmod(margin, rd);
         margin_n_++;
         margin_sum_us_ += uint64_t(margin * 1000);
         if (margin < 0.15 * rd) margin_edge_++;
         // The aim: half a refresh of margin, more while the GPU time of frames varies. The drops left were frames
         // 1.5-3.5 ms heavier than typical, coming in runs (a heavier scene: shadow map 1.4 -> 3.5 ms, 200 -> 480
         // draws; Thor, 09:31 log): an aim that leaves room for the usual upward swings keeps them on their
-        // refresh, at the cost of showing frames that much later (at most a quarter of a refresh: 4 ms at 60 Hz).
+        // refresh, at the cost of showing frames that much later. At most a tenth of a refresh (1.7 ms at 60 Hz):
+        // with up to a quarter (aim 10-12 ms) a frame only 5 ms lighter than usual reached the refresh before its own
+        // (CameEarly); at half a refresh plus a tenth it takes 7.
+
         double parts[5];
         if (FrameParts(p.presentID, parts, 0) && parts[4] > 0 && parts[4] < 4.0 * rd) {
             const double g = parts[4];
@@ -2265,7 +2272,7 @@ private:
             // Rises quickly (a heavier stretch), falls back over a few seconds.
             gpu_swing_ = up > gpu_swing_ ? gpu_swing_ + 0.3 * (up - gpu_swing_) : gpu_swing_ + 0.01 * (up - gpu_swing_);
         }
-        const double aim = 0.5 * rd + std::min(0.25 * rd, 1.5 * gpu_swing_);
+        const double aim = 0.5 * rd + std::min(0.1 * rd, 1.5 * gpu_swing_);
         aim_sum_us_ += uint64_t(aim * 1000);
         // Slack as the limiter takes it (positive: earlier than its aim; it settles at kPacingSlackMs = 1.5, which
         // this cancels): margin over the aim = early, start later; under = late, start earlier.
@@ -2276,7 +2283,14 @@ private:
         // display-timed pacing came in runs (a stretch of heavier GPU frames, 3-5 ms later each: Thor, 08:33 log,
         // several near misses in a row before the phase had moved); in a simulation of that (GPU-time steps of
         // 3-8 ms, 1.2 ms noise, 3 frames of feedback delay) a third fewer frames were dropped.
-        if (margin_cooldown_ > 0) {
+        if (early) {
+            // Shown a refresh early, and the frames after it will be too (as light, as soon ready) until the phase
+            // moves: at once all the way to the aim before that earlier refresh, instead of 3 ms per 4 frames while
+            // they nearly miss it, one after another. (Moving back later would repeat a frame now.)
+            dsr::NudgePacingPhase(-std::max(0.0, aim - margin));
+            margin_cooldown_ = 3;
+            early_n_++;
+        } else if (margin_cooldown_ > 0) {
             margin_cooldown_--;
         } else if (margin < 0.2 * rd) {
             dsr::NudgePacingPhase(-3.0);
@@ -2290,7 +2304,7 @@ private:
     }
     int margin_cooldown_ = 0;
     double gpu_typ_ = 0, gpu_swing_ = 0;  // typical GPU time of a frame, and how far above it frames go (ms)
-    std::atomic<uint64_t> margin_nudges_{0}, aim_sum_us_{0};
+    std::atomic<uint64_t> margin_nudges_{0}, aim_sum_us_{0}, early_n_{0};
     // ---- late-frame diagnostics: where the time went for frames that nearly missed the compositor or were never
     // shown. Per frame: the game's own work (its frame start to its present), the render thread (translating it, to
     // its Present), the recorder (to the present's submission), and from there to ready for the compositor (the GPU
@@ -2335,11 +2349,10 @@ private:
         }
         return true;
     }
-    void ExplainFrame(const VkPastPresentationTimingGOOGLE& p, uint32_t prev_id, int64_t vp) {
+    void ExplainFrame(const VkPastPresentationTimingGOOGLE& p, uint32_t prev_id, int64_t vp, bool early) {
         if (!mailbox_ || vp <= 0 || !p.earliestPresentTime) return;
         const double rd = vp / 1e6;
-        const double raw = TrueMargin(p);
-        const double margin = PinnedSlot(p.presentID) ? std::min(raw, 0.99 * rd) : std::fmod(raw, rd);
+        const double margin = std::fmod(double(p.presentMargin) / 1e6, rd);
         double parts[5];
         if (!FrameParts(p.presentID, parts, int64_t(p.actualPresentTime) - int64_t(p.presentMargin))) return;
         const bool near_miss = margin < 0.15 * rd;
@@ -2350,7 +2363,7 @@ private:
             return;
         }
         if (!typ_[0]) return;
-        auto describe = [&](uint32_t id, const double* v, const char* what) {
+        auto describe = [&](uint32_t id, const double* v, const char* what, bool by_early = false) {
             int worst = -1;
             double grew = 0;
             std::string s;
@@ -2366,6 +2379,7 @@ private:
                 s += b;
             }
             if (worst == 3 && v[4] >= 0 && v[4] - typ_[4] > 0.5 * grew) worst = 4;  // the frame's own GPU time grew
+            if (by_early) worst = -1;
             if (worst >= 0) cause_n_[worst]++;
             const int64_t now = SteadyNs();
             if (now - explain_window_ > 10'000'000'000) {
@@ -2374,12 +2388,13 @@ private:
             }
             if (explained_++ < 12)
                 LOGI(kTag, "frame %u %s: ms (vs typical): %s -> %s", id, what, s.c_str(),
-                     worst >= 0 ? kPartNames[worst] : "nothing grew (the compositor?)");
+                     by_early ? "replaced by the next frame, which came a refresh early"
+                              : worst >= 0 ? kPartNames[worst] : "nothing grew (the compositor?)");
         };
         if (after_gap)
             for (uint32_t id = prev_id + 1; id < p.presentID; id++) {
                 double v[5];
-                if (FrameParts(id, v, 0)) describe(id, v, "never shown");
+                if (FrameParts(id, v, 0)) describe(id, v, "never shown", early);
             }
         if (near_miss) {
             char what[64];
@@ -2388,52 +2403,6 @@ private:
         }
     }
     bool DisplayFed() const { return display_fed_at_ && SteadyNs() - display_fed_at_ < 300'000'000; }
-    // ---- each frame held to its own refresh (synced pacing with display timing) ----
-    // In mailbox mode a frame is shown at the first refresh after it is ready. A frame a few ms lighter than usual
-    // (GPU time 8.5 instead of 12 ms) was ready before the refresh ahead of the one it was paced for: shown a
-    // refresh early, the frame before it was replaced (never shown) and the next refresh repeated it. Its margin
-    // then read as "just made it" (taken modulo a refresh), and the quick corrections moved the phase the wrong way,
-    // earlier, so these came in runs (Thor, 10:21 log: runs of 8-13 frames, all parts at or below typical). Now
-    // each present carries the refresh it is meant for (desiredPresentTime): the one after the newest frame
-    // reported shown, a frame period per frame further on, less half a refresh. Android does not show it before
-    // that refresh; a late frame is still shown at the first refresh it can make. Only when the frame period is a
-    // whole number of refreshes (the grid check) and the newest report is recent.
-    uint32_t anchor_id_ = 0;
-    uint64_t anchor_ns_ = 0;
-    static constexpr int kPinned = 64;
-    uint32_t pinned_ids_[kPinned] = {};  // present IDs sent with a desired time
-    uint64_t pinned_at_[kPinned] = {};   // ... and the refresh each was meant for
-    int pin_overheld_ = 0;               // held past the refresh they were meant for (a compositor that disagrees)
-    bool pin_off_ = false;
-    std::atomic<uint64_t> held_{0}, pinned_n_{0};
-    bool PinnedSlot(uint32_t id) const { return pinned_ids_[id % kPinned] == id; }
-    // From the frame being ready to the compositor latching it, in ms. Android reports it less whole refreshes
-    // (presentMargin, with earliestPresentTime moved back by as many): those are added back, so a frame held
-    // for its refresh reads as early by all the time it waited.
-    static double TrueMargin(const VkPastPresentationTimingGOOGLE& p) {
-        double m = double(p.presentMargin) / 1e6;
-        if (p.earliestPresentTime && p.actualPresentTime >= p.earliestPresentTime)
-            m += double(p.actualPresentTime - p.earliestPresentTime) / 1e6;
-        return m;
-    }
-    uint64_t PinnedPresentTime(uint32_t id) {
-        if (pin_off_ || !display_timing_ || !mailbox_ || !dsr::GetRuntime().config.mailbox_pacing || !anchor_id_ || id <= anchor_id_ ||
-            id - anchor_id_ > 12)
-            return 0;
-        int64_t vs, vp;
-        if (!g_vsync.Get(&vs, &vp) || vp <= 0) return 0;
-        const double period = 1e9 / std::max(1, dsr::FrameRateNow());
-        const int64_t spacing = std::llround(period / double(vp));
-        if (spacing < 1 || std::fabs(double(spacing * vp) - period) > 0.03 * period) return 0;
-        const int64_t now = SteadyNs();
-        if (int64_t(anchor_ns_) < now - 500'000'000) return 0;  // stale (a pause)
-        const int64_t want = int64_t(anchor_ns_) + int64_t(id - anchor_id_) * spacing * vp - vp / 2;
-        if (want <= now || want > now + 4 * spacing * vp) return 0;  // already due / implausible: as soon as ready
-        pinned_ids_[id % kPinned] = id;
-        pinned_at_[id % kPinned] = uint64_t(want + vp / 2);
-        pinned_n_++;
-        return uint64_t(want);
-    }
     void PresentSlot(int i, const PresentJob& pj) {
         uint32_t idx = 0;
         const auto ta = std::chrono::steady_clock::now();
@@ -2513,9 +2482,7 @@ private:
         pi.swapchainCount = 1;
         pi.pSwapchains = &swapchain_;
         pi.pImageIndices = &idx;
-        ++present_id_;
-        pinned_ids_[present_id_ % kPinned] = 0;
-        VkPresentTimeGOOGLE ptime{present_id_, PinnedPresentTime(present_id_)};
+        VkPresentTimeGOOGLE ptime{++present_id_, 0};
         VkPresentTimesInfoGOOGLE ptimes{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};
         if (display_timing_) {
             ptimes.swapchainCount = 1;
@@ -8697,12 +8664,12 @@ private:
                 LOGI(kTag, "on screen (display timing, last 10 s): %llu frames shown, %.2f ms apart on average; %llu "
                      "came a refresh or more late (a frame repeated or one dropped); %llu never shown (replaced); longest "
                      "gap %.1f ms; ready %.1f ms before the compositor took them on average (%llu within 15%% of a "
-                     "refresh of missing it, %llu quick corrections; aim %.1f ms; %llu held to their refresh, %llu of them "
-                     "early); frame pacing %s%s",
+                     "refresh of missing it, %llu quick corrections; aim %.1f ms; %llu came a refresh early); "
+                     "frame pacing %s%s",
                      (unsigned long long)sn, sn ? ss / 1e3 / double(sn) : 0.0, (unsigned long long)sl,
                      (unsigned long long)mm, sm / 1e3, mn ? ms_ / 1e3 / double(mn) : 0.0, (unsigned long long)me,
                      (unsigned long long)mj, mn ? aim_sum_us_.exchange(0) / 1e3 / double(mn) : 0.0,
-                     (unsigned long long)pinned_n_.exchange(0), (unsigned long long)held_.exchange(0),
+                     (unsigned long long)early_n_.exchange(0),
                      dsr::GetRuntime().config.mailbox_pacing ? "synced" : "classic",
                      DisplayFed() ? " (steered by display timing)" : "");
                 std::string causes;
