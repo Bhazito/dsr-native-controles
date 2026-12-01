@@ -2325,7 +2325,11 @@ private:
         // 40-60 frames a 10 s a refresh early or late in gameplay (Thor 15:19 log). While frames are held the
         // limiter keeps a fixed phase (SetPacingHold), so the frames' refreshes form a fixed schedule two refreshes
         // apart; only a frame not ready for its refresh moves it (PinLanded: a refresh later after three).
+        // The report itself still goes out, neutral (kPacingSlackMs, no correction): the limiter paces on the refresh
+        // grid only while reports are fresh. Without them it left the grid every half second, 120 frames a 10 s
+        // unpaced and unheld, with 9 restarts (Thor 15:43 log).
         if (pinned) {
+            dsr::ReportPresentSlack(1.5);
             display_fed_at_ = SteadyNs();
             return;
         }
