@@ -238,9 +238,15 @@ void LogRemoved(uintptr_t lo, uintptr_t hi) {  // g_pool_range_mutex held
     g_removed_log[v % kRemovedLog] = {v, lo, hi};
 }
 
+// Brightness investigation: small memory pools, their mappings and the small R32F textures in them (the game's
+// exposure reader reads a 16x16 R32F from a CPU-readable pool's mapping that we never fill).
+std::atomic<int> g_small_pool_logs{0}, g_pool_map_logs{0}, g_small_tex_logs{0};
 bool PoolInitialize(void* pool, const void* b) {
     MemoryPoolState s = g_pool_builders.Copy(b);
     g_pools.Get(pool) = s;
+    if (s.size <= 0x20000 && g_small_pool_logs.fetch_add(1) < 60)
+        LOGI(kTag, "small memory pool %p: storage %p, %zu bytes, flags 0x%x", pool, static_cast<void*>(s.storage), s.size,
+             s.flags);
     if (s.storage) {
         std::lock_guard<std::mutex> lk(g_pool_range_mutex);
         auto [it, fresh] = g_pool_ranges.try_emplace(reinterpret_cast<uintptr_t>(s.storage), s.size);
@@ -268,7 +274,12 @@ void PoolFinalize(void* pool) {
     }
     g_pools.Erase(pool);
 }
-void* PoolMap(const void* pool) { return g_pools.Copy(pool).storage; }
+void* PoolMap(const void* pool) {
+    const MemoryPoolState s = g_pools.Copy(pool);
+    if (s.size <= 0x20000 && g_pool_map_logs.fetch_add(1) < 60)
+        LOGI(kTag, "memory pool %p mapped: %p (%zu bytes, flags 0x%x)", pool, static_cast<void*>(s.storage), s.size, s.flags);
+    return s.storage;
+}
 uint64_t PoolGetBufferAddress(const void* pool) { return PoolBase(pool); }
 size_t PoolGetSize(const void* pool) { return g_pools.Copy(pool).size; }
 int PoolGetFlags(const void* pool) { return g_pools.Copy(pool).flags; }
@@ -452,6 +463,11 @@ bool TexInitialize(void* tex, const void* b) {
     }
     t.packaged_data = nullptr;
     g_textures.Get(tex) = t;
+    if (((t.format == 10 && t.width * t.height <= 256) || (t.pool && g_pools.Copy(t.pool).size <= 0x20000)) &&
+        g_small_tex_logs.fetch_add(1) < 60)
+        LOGI(kTag, "small texture %p (format %d): %dx%d flags 0x%x, pool %p + 0x%llx = @%llx", tex, t.format,
+             t.width, t.height, t.flags, t.pool, (unsigned long long)t.offset,
+             (unsigned long long)(t.pool ? PoolBase(t.pool) + uint64_t(t.offset) : 0));
     // A new texture at this storage (the game reuses texture memory as it streams textures in): check the
     // memory at the texture's next use.
     if (t.pool) GetBackend().MarkTextureDirty(PoolBase(t.pool) + uint64_t(t.offset));
