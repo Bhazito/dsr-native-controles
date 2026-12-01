@@ -5802,6 +5802,8 @@ private:
     // setting.
     static constexpr uint64_t kToneMapShaderHash = 0x9ea3c1ced6b87f4cull;
     uint64_t readbacks_done_ = 0, readbacks_recorded_ = 0, rt_writebacks_ = 0, reports_done_ = 0;
+    float tone_exp_min_ = 1e30f, tone_exp_max_ = -1e30f, tone_exp_last_ = 0;  // the game's c3[56].z (report)
+    uint64_t tone_exp_n_ = 0;
     // Small render targets (luminance / exposure textures) are copied back to game memory after each list, in
     // the texture's own layout: on Switch the CPU can read what the GPU rendered straight from memory, and the
     // game computes its auto exposure that way (it stayed at its default without it: too dark).
@@ -7129,6 +7131,15 @@ private:
                     // `exposure` setting: the tone-mapping pass's exposure constant (fs c3[56].z) is scaled. The
                     // data gets its own copy (cached uploads are shared between draws).
                     const float exposure = dsr::GetRuntime().config.exposure;
+                    // Brightness investigation: the game's own exposure constant, before the setting, every 10 s.
+                    if (stage == 1 && n == 3 && code.hash == kToneMapShaderHash && size >= 56 * 16 + 12) {
+                        float raw;
+                        memcpy(&raw, src + 56 * 16 + 8, 4);
+                        tone_exp_min_ = std::min(tone_exp_min_, raw);
+                        tone_exp_max_ = std::max(tone_exp_max_, raw);
+                        tone_exp_last_ = raw;
+                        tone_exp_n_++;
+                    }
                     const bool scale_exposure = exposure != 1.0f && stage == 1 && n == 3 &&
                                                 code.hash == kToneMapShaderHash && size >= 56 * 16 + 12;
                     if (scale_exposure) {
@@ -9187,6 +9198,14 @@ private:
                  (unsigned long long)bg_levels_, bg_ms_, (unsigned long long)bg_dropped_, (unsigned long long)superseded);
             bg_levels_ = bg_dropped_ = 0;
             bg_ms_ = 0;
+        }
+        if (tone_exp_n_) {
+            LOGI(kTag, "tone mapping (last 10 s): the game's exposure constant %.4f (%.4f to %.4f over %llu frames), "
+                 "times the exposure setting %.2f", tone_exp_last_, tone_exp_min_, tone_exp_max_,
+                 (unsigned long long)tone_exp_n_, dsr::GetRuntime().config.exposure);
+            tone_exp_n_ = 0;
+            tone_exp_min_ = 1e30f;
+            tone_exp_max_ = -1e30f;
         }
         if (rt_writebacks_ || reports_done_) {
             LOGI(kTag, "small render targets written back to game memory: %llu (%llu dropped: memory reused); reports "
