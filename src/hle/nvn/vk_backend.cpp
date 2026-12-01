@@ -2284,17 +2284,10 @@ private:
         if (!(margin >= 0.0) || margin > 4.0 * span * rd) return;  // not usable
         if (pinned) {
             // Held to its refresh: it cannot be shown early, so the margin is whole (it waited, it was early).
-            if (margin >= rd) held_++;
+            const bool waited = margin >= 0.9 * rd;
+            if (waited) held_++;
             margin = std::min(margin, (span - 0.01) * rd);
-            // Shown a refresh or more after the one it was meant for although it was ready in time: this
-            // compositor's refresh times differ from what it reports, each held frame would wait too long. After a
-            // few, frames are no longer held (logged once).
-            if (margin >= rd && p.actualPresentTime > pinned_at_[p.presentID % kPinned] + uint64_t(vp / 2) &&
-                ++pin_overheld_ >= 8 && !pin_off_) {
-                pin_off_ = true;
-                LOGW(kTag, "frames held to their refresh were shown a refresh later than meant (%d times): no longer held",
-                     pin_overheld_);
-            }
+            PinLanded(p, vp, waited);
         } else {
             margin = std::fmod(margin, rd);
         }
@@ -2364,7 +2357,6 @@ private:
     uint32_t pinned_ids_[kPinned] = {};  // present IDs sent with a desired time
     uint64_t pinned_at_[kPinned] = {};   // ... and the refresh each was meant for
     int pinned_span_ = 0;                // refreshes per frame of the last held one
-    int pin_overheld_ = 0;
     bool pin_off_ = false;
     std::atomic<uint64_t> held_{0}, pinned_n_{0};
     bool PinnedSlot(uint32_t id) const { return pinned_ids_[id % kPinned] == id; }
@@ -2376,25 +2368,83 @@ private:
             m += double(p.actualPresentTime - p.earliestPresentTime) / 1e6;
         return m;
     }
+    // The refreshes held frames are meant for: a chain of our own, one frame period apart, started from the newest
+    // frame shown and kept on the screen's refreshes by the frames that land on theirs (a tenth of each one's
+    // offset). The first try took every frame's refresh from the newest frame shown: one frame shown late moved all
+    // the next ones a refresh later, though they were ready (Thor 14:26 log: 39-52 a refresh late in 10 s while held,
+    // 9-14 without; after 8 such the holding turned itself off).
+    // What is asked (desiredPresentTime) is the refresh less pin_bias_: Android compares it with its own expected
+    // time of each refresh, which need not be the time it reports a frame shown at. Calibrated as frames land: ready
+    // in time (it waited a refresh or more) yet shown a refresh late = ask a quarter refresh earlier; shown a refresh
+    // early = a quarter later. Frames late because they were not ready do not move it; three in a row move the
+    // chain a refresh later (the frames now come later: following them is one repeat, not one every frame).
+    int64_t chain_ns_ = 0;    // the refresh the last held frame was meant for
+    uint32_t chain_id_ = 0;   // ... its present ID
+    int64_t chain_period_ = 0;
+    int64_t pin_bias_ = 0;    // how much before its refresh a frame is asked for (ns); 0 = not calibrated yet
+    int pin_late_run_ = 0, pin_bias_max_hits_ = 0;
+    std::atomic<uint64_t> pin_on_target_{0}, pin_late_{0}, pin_early_{0}, pin_overheld_n_{0};
+    void PinLanded(const VkPastPresentationTimingGOOGLE& p, int64_t vp, bool waited) {
+        const int64_t meant = int64_t(pinned_at_[p.presentID % kPinned]);
+        const int64_t off = int64_t(p.actualPresentTime) - meant;
+        const int64_t refreshes = (off + (off >= 0 ? vp / 2 : -vp / 2)) / vp;
+        if (refreshes == 0) {
+            pin_on_target_++;
+            pin_late_run_ = 0;
+            chain_ns_ += off / 10;  // keep the chain on the screen's refreshes
+        } else if (refreshes > 0) {
+            pin_late_++;
+            if (waited) {  // it was ready: asked for too late
+                pin_overheld_n_++;
+                const int64_t before = pin_bias_;
+                pin_bias_ = std::min(pin_bias_ + vp / 4, 3 * vp / 2);
+                if (pin_bias_ == before && ++pin_bias_max_hits_ >= 8 && !pin_off_) {
+                    pin_off_ = true;  // a phone where no request time works: as soon as ready, as before
+                    LOGW(kTag, "frames held to their refresh are still shown late, asked 1.5 refreshes early: "
+                               "no longer held");
+                }
+            } else if (++pin_late_run_ >= 3) {
+                chain_ns_ += refreshes * vp;
+                pin_late_run_ = 0;
+            }
+        } else {
+            pin_early_++;
+            pin_late_run_ = 0;
+            pin_bias_ = std::max<int64_t>(0, pin_bias_ - vp / 4);
+        }
+    }
     uint64_t PinnedPresentTime(uint32_t id) {
         pinned_ids_[id % kPinned] = 0;
-        if (pin_off_ || !display_timing_ || !mailbox_ || !dsr::GetRuntime().config.mailbox_pacing || !anchor_id_ ||
-            id <= anchor_id_ || id - anchor_id_ > 12)
-            return 0;
+        auto off = [&] {
+            chain_id_ = 0;
+            return uint64_t(0);
+        };
+        if (pin_off_ || !display_timing_ || !mailbox_ || !dsr::GetRuntime().config.mailbox_pacing) return off();
         int64_t vs, vp;
-        if (!g_vsync.Get(&vs, &vp) || vp <= 0) return 0;
+        if (!g_vsync.Get(&vs, &vp) || vp <= 0) return off();
         const double period = 1e9 / std::max(1, dsr::FrameRateNow());
         const int64_t span = std::llround(period / double(vp));
-        if (span < 2 || std::fabs(double(span * vp) - period) > 0.03 * period) return 0;  // 60 fps at 60 Hz: not held
+        if (span < 2 || std::fabs(double(span * vp) - period) > 0.03 * period) return off();  // 60 fps at 60 Hz
+        if (!pin_bias_) pin_bias_ = vp / 2;
         const int64_t now = SteadyNs();
-        if (int64_t(anchor_ns_) < now - 500'000'000) return 0;  // stale (a pause)
-        const int64_t want = int64_t(anchor_ns_) + int64_t(id - anchor_id_) * span * vp - vp / 2;
-        if (want <= now || want > now + 4 * span * vp) return 0;  // already due / implausible: as soon as ready
+        int64_t meant = 0;
+        if (chain_id_ && chain_period_ == span * vp && id > chain_id_ && id - chain_id_ <= 8)
+            meant = chain_ns_ + int64_t(id - chain_id_) * span * vp;
+        // A new chain (start, frame rate changed, after a pause or a stall): from the newest frame shown.
+        if (!meant || meant < now - span * vp || meant > now + 6 * span * vp) {
+            if (!anchor_id_ || id <= anchor_id_ || id - anchor_id_ > 12 || int64_t(anchor_ns_) < now - 500'000'000)
+                return off();
+            meant = int64_t(anchor_ns_) + int64_t(id - anchor_id_) * span * vp;
+            pin_late_run_ = 0;
+        }
+        chain_ns_ = meant;
+        chain_id_ = id;
+        chain_period_ = span * vp;
         pinned_ids_[id % kPinned] = id;
-        pinned_at_[id % kPinned] = uint64_t(want + vp / 2);
+        pinned_at_[id % kPinned] = uint64_t(meant);
         pinned_span_ = int(span);
         pinned_n_++;
-        return uint64_t(want);
+        return uint64_t(std::max<int64_t>(1, meant - pin_bias_));
     }
     int margin_cooldown_ = 0;
     double gpu_typ_ = 0, gpu_swing_ = 0;  // typical GPU time of a frame, and how far above it frames go (ms)
@@ -8746,12 +8796,15 @@ private:
                      "came a refresh or more late (a frame repeated or one dropped); %llu never shown (replaced); longest "
                      "gap %.1f ms; ready %.1f ms before the compositor took them on average (%llu within 15%% of a "
                      "refresh of missing it, %llu quick corrections; aim %.1f ms; %llu came a refresh early; %llu held to their "
-                     "refresh, %llu of them waited); frame pacing %s%s",
+                     "refresh, %llu of them waited: %llu on it, %llu late (%llu though ready), %llu early, asked %.1f ms "
+                     "before it); frame pacing %s%s",
                      (unsigned long long)sn, sn ? ss / 1e3 / double(sn) : 0.0, (unsigned long long)sl,
                      (unsigned long long)mm, sm / 1e3, mn ? ms_ / 1e3 / double(mn) : 0.0, (unsigned long long)me,
                      (unsigned long long)mj, mn ? aim_sum_us_.exchange(0) / 1e3 / double(mn) : 0.0,
                      (unsigned long long)early_n_.exchange(0), (unsigned long long)pinned_n_.exchange(0),
-                     (unsigned long long)held_.exchange(0),
+                     (unsigned long long)held_.exchange(0), (unsigned long long)pin_on_target_.exchange(0),
+                     (unsigned long long)pin_late_.exchange(0), (unsigned long long)pin_overheld_n_.exchange(0),
+                     (unsigned long long)pin_early_.exchange(0), pin_bias_ / 1e6,
                      dsr::GetRuntime().config.mailbox_pacing ? "synced" : "classic",
                      DisplayFed() ? " (steered by display timing)" : "");
                 std::string causes;
