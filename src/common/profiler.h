@@ -25,6 +25,8 @@ std::string SchedFrame(bool slow);
 // The calling (registered) thread waited `ns` in a `kind` of wait (a string literal): totals per thread and kind,
 // listed for the frame-critical threads in slow frames' "scheduling during it" lines.
 void NoteWait(const char* kind, int64_t ns);
+// The calling thread starts a wait (ended by NoteWait): a slow frame that ends while it lasts counts its part.
+void NoteWaitStart(const char* kind);
 // A thread was blocked (or in a slow file system call) over [from_ns, to_ns]: `who` the thread, `what` the call
 // (copied), `where` its caller (a return address: logged as main+0x... / dsr+0x...). Kept for ~10 s; a slow
 // frame's report lists the ones that covered much of it ("blocked: ..."). Only call for spans of a few ms on.

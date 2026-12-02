@@ -428,6 +428,10 @@ struct WaitTotals {
     std::atomic<const char*> kind[kWaitKinds] = {};
     std::atomic<uint64_t> ns[kWaitKinds] = {};
     std::atomic<uint32_t> count[kWaitKinds] = {};
+    // A wait in progress (NoteWaitStart): counted only when it ends, so a frame's end that falls inside it
+    // credits it the part so far (and the end takes that part back off).
+    std::atomic<int64_t> cur_start{0};
+    std::atomic<const char*> cur_kind{nullptr};
 };
 WaitTotals g_waits[kMaxThreads];
 thread_local int t_wait_slot = -2;  // -2 unknown, -1 not registered
@@ -441,6 +445,9 @@ struct SchedWatch {
     uint64_t run = 0, wait = 0;  // ns, at the previous frame's end
     uint64_t waited[kWaitKinds] = {};
     uint32_t waits[kWaitKinds] = {};
+    int64_t credit_start = 0;  // the in-progress wait credited at the previous frame end, and how much
+    int64_t credit_ns = 0;
+    const char* credit_kind = nullptr;
     char name[32] = {};
 };
 SchedWatch g_sched[kMaxThreads];
@@ -491,16 +498,35 @@ void ReadState(int tid, char* state, int* cpu) {
 }
 }  // namespace
 
-void NoteWait(const char* kind, int64_t ns) {
-    if (ns <= 0 || !g_enabled.load(std::memory_order_relaxed)) return;
+namespace {
+int WaitSlot() {
     if (!t_wait_tid) t_wait_tid = Gettid();
     int slot = t_wait_slot;
     if (slot == -2 || (slot >= 0 && g_slots[slot].tid.load(std::memory_order_relaxed) != t_wait_tid))
         t_wait_slot = slot = SlotOf(t_wait_tid);
-    if (slot < 0) {
-        t_wait_slot = -2;  // registered later, maybe
-        return;
+    if (slot < 0) t_wait_slot = -2;
+    return slot;
+}
+}  // namespace
+
+void NoteWaitStart(const char* kind) {
+    if (!g_enabled.load(std::memory_order_relaxed)) return;
+    const int slot = WaitSlot();
+    if (slot < 0) return;
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    g_waits[slot].cur_kind.store(kind, std::memory_order_relaxed);
+    g_waits[slot].cur_start.store(int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec, std::memory_order_release);
+}
+
+void NoteWait(const char* kind, int64_t ns) {
+    if (g_enabled.load(std::memory_order_relaxed)) {
+        const int slot = WaitSlot();
+        if (slot >= 0) g_waits[slot].cur_start.store(0, std::memory_order_release);
     }
+    if (ns <= 0 || !g_enabled.load(std::memory_order_relaxed)) return;
+    const int slot = WaitSlot();
+    if (slot < 0) return;
     WaitTotals& wt = g_waits[slot];
     for (int k = 0; k < kWaitKinds; k++) {
         const char* cur = wt.kind[k].load(std::memory_order_relaxed);
@@ -575,17 +601,47 @@ std::string SchedFrame(bool slow) {
         int nk = 0;
         uint64_t waited_all = 0;
         WaitTotals& wt = g_waits[i];
+        const int64_t cur_start = wt.cur_start.load(std::memory_order_acquire);
+        const char* cur_kind = wt.cur_kind.load(std::memory_order_relaxed);
+        // The wait credited last time has ended (counted in full now): its credited part comes off its kind.
+        int64_t take_back = 0;
+        const char* take_kind = nullptr;
+        if (w.credit_start && w.credit_start != cur_start) {
+            take_back = w.credit_ns;
+            take_kind = w.credit_kind;
+            w.credit_start = 0;
+            w.credit_ns = 0;
+        }
         for (int k = 0; k < kWaitKinds; k++) {
             const char* kind = wt.kind[k].load(std::memory_order_acquire);
             if (!kind) break;
             const uint64_t ns = wt.ns[k].load(std::memory_order_relaxed);
             const uint32_t c = wt.count[k].load(std::memory_order_relaxed);
-            const uint64_t d = ns - w.waited[k];
+            int64_t d = int64_t(ns - w.waited[k]);
             const uint32_t dc = c - w.waits[k];
             w.waited[k] = ns;
             w.waits[k] = c;
-            if (dc) ks[nk++] = {kind, d, dc};
-            waited_all += d;
+            if (take_kind && (kind == take_kind || !strcmp(kind, take_kind))) {
+                d = std::max<int64_t>(0, d - take_back);
+                take_kind = nullptr;
+            }
+            if (dc) ks[nk++] = {kind, uint64_t(d), dc};
+            waited_all += uint64_t(d);
+        }
+        // A wait still going on: the part of it in this window.
+        if (cur_start && cur_kind && window > 0) {
+            const int64_t from = std::max(cur_start, now_ns - window);
+            const int64_t part = std::max<int64_t>(0, now_ns - from);
+            if (w.credit_start != cur_start) {
+                w.credit_start = cur_start;
+                w.credit_ns = 0;
+                w.credit_kind = cur_kind;
+            }
+            w.credit_ns += part;
+            if (part > 0 && nk < kWaitKinds) {
+                ks[nk++] = {cur_kind, uint64_t(part), 0};
+                waited_all += uint64_t(part);
+            }
         }
         if (!slow || !had) continue;
         char st;
@@ -598,8 +654,10 @@ std::string SchedFrame(bool slow) {
             std::sort(ks, ks + nk, [](const K& a, const K& c) { return a.ns > c.ns; });
             len += snprintf(b + len, sizeof(b) - len, "; waited %.1f ms in:", waited_all / 1e6);
             for (int k = 0; k < nk && k < 4 && len < int(sizeof(b)) - 64; k++)
-                len += snprintf(b + len, sizeof(b) - len, "%s %s %.1f ms (x%u)", k ? "," : "", ks[k].kind,
-                                ks[k].ns / 1e6, ks[k].n);
+                len += ks[k].n ? snprintf(b + len, sizeof(b) - len, "%s %s %.1f ms (x%u)", k ? "," : "", ks[k].kind,
+                                          ks[k].ns / 1e6, ks[k].n)
+                               : snprintf(b + len, sizeof(b) - len, "%s %s %.1f ms (still waiting)", k ? "," : "",
+                                          ks[k].kind, ks[k].ns / 1e6);
         }
         // What is left of the window: asleep in something no wait above covers (a lock or wait of ours).
         const int64_t rest = window - int64_t(drun) - int64_t(dwait) - int64_t(waited_all);

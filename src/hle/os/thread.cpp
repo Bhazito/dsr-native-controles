@@ -398,7 +398,11 @@ void NoteBlocked(bool blocked) {
     if (!t) return;
     const int64_t now = NowNs();  // only on the blocking path (a futex or a sleep follows)
     if (blocked) {
-        if (!t->blocked_since.load(std::memory_order_relaxed)) t->blocked_since.store(now, std::memory_order_relaxed);
+        if (!t->blocked_since.load(std::memory_order_relaxed)) {
+            t->blocked_since.store(now, std::memory_order_relaxed);
+            const char* kind = t->wait_kind.load(std::memory_order_relaxed);
+            profiler::NoteWaitStart(kind ? kind : "an nn::os wait");
+        }
     } else {
         const int64_t since = t->blocked_since.load(std::memory_order_relaxed);
         t->blocked_since.store(0, std::memory_order_relaxed);

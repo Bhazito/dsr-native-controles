@@ -120,18 +120,12 @@ public:
         if (fd_ < 0 || index_.count(key) || end_ > kMaxBytes) return;
         for (const Pending& p : pending_)
             if (p.key == key) return;
+        // Laid out here (a copy), checksummed by Flush (off the render thread).
         Pending p;
         p.key = key;
         p.bytes.resize(sizeof(EntryHead) + sizeof(ShaderInfo) + r.spirv.size() * 4);
-        EntryHead e{};
-        e.magic = kEntryMagic;
-        e.key = key;
-        e.info_size = sizeof(ShaderInfo);
-        e.words = uint32_t(r.spirv.size());
-        memcpy(p.bytes.data() + sizeof(e), &r.info, sizeof(ShaderInfo));
-        memcpy(p.bytes.data() + sizeof(e) + sizeof(ShaderInfo), r.spirv.data(), r.spirv.size() * 4);
-        e.sum = Sum(p.bytes.data() + sizeof(e), p.bytes.size() - sizeof(e));
-        memcpy(p.bytes.data(), &e, sizeof(e));
+        memcpy(p.bytes.data() + sizeof(EntryHead), &r.info, sizeof(ShaderInfo));
+        memcpy(p.bytes.data() + sizeof(EntryHead) + sizeof(ShaderInfo), r.spirv.data(), r.spirv.size() * 4);
         pending_.push_back(std::move(p));
     }
     // Writes the queued entries (any thread; a few hundred KB at most). Returns how many.
@@ -140,6 +134,15 @@ public:
         {
             std::lock_guard<std::mutex> lk(m_);
             todo.swap(pending_);
+        }
+        for (Pending& p : todo) {
+            EntryHead e{};
+            e.magic = kEntryMagic;
+            e.key = p.key;
+            e.info_size = sizeof(ShaderInfo);
+            e.words = uint32_t((p.bytes.size() - sizeof(EntryHead) - sizeof(ShaderInfo)) / 4);
+            e.sum = Sum(p.bytes.data() + sizeof(e), p.bytes.size() - sizeof(e));
+            memcpy(p.bytes.data(), &e, sizeof(e));
         }
         size_t n = 0;
         for (Pending& p : todo) {
@@ -184,10 +187,18 @@ private:
         Key key;
         std::vector<uint8_t> bytes;
     };
+    // 8 bytes a step (a byte-wise hash of every shader read took the render thread ~60 us each).
     static uint32_t Sum(const uint8_t* p, size_t n) {
-        uint32_t h = 2166136261u;
-        for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 16777619u;
-        return h;
+        uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            uint64_t w;
+            memcpy(&w, p + i, 8);
+            h = (h ^ w) * 0xff51afd7ed558ccdull;
+            h ^= h >> 32;
+        }
+        for (; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
+        return uint32_t(h ^ (h >> 32));
     }
 
     std::mutex m_;
