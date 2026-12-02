@@ -62,6 +62,7 @@
 #include "hle/nvn/hud_layout.h"
 #include "hle/os/os.h"
 #include "hle/os/write_watch.h"
+#include "hle/nvn/shader/spirv_builder.h"
 #include "hle/nvn/shader/translator.h"
 #include "hle/nvn/tex_disk_cache.h"
 #include "hle/nvn/state.h"
@@ -2743,6 +2744,16 @@ private:
         g_system_driver_only = true;
         g_vk_lib_state = 0;
         init_failed_ = false;
+        // The failed driver stays loaded for this run (a library cannot be safely unloaded once its code ran):
+        // from the next start on, the system driver alone (two Mali drivers in one process: a crash in a driver
+        // thread, vivo / Mali-G925 with malisx2).
+        if (dsr::platform::SaveSetting("gpu_driver", "system")) {
+            LOGW(kTag, "gpu_driver set back to system in settings.txt for the next start");
+            char notice[160];
+            snprintf(notice, sizeof(notice), "GPU driver %s does not work on this GPU: switched to System",
+                     GetRuntime().config.gpu_driver.c_str());
+            dsr::platform::ShowNotice(notice);
+        }
         return EnsureDeviceOnce();
     }
     bool EnsureDeviceOnce() {
@@ -3038,7 +3049,12 @@ private:
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         vkCreateSemaphore(device_, &sci, nullptr, &acquire_sem_);
         vkCreateSemaphore(device_, &sci, nullptr, &render_sem_);
-        LoadPipelineCache();
+        dsr::spv::g_safe_spirv = dsr::GetRuntime().config.pvr_safe;
+        if (dsr::GetRuntime().config.pvr_safe)
+            LOGI(kTag, "pvr_safe: plainer shaders (no debug names, no invariant position, no variable "
+                       "initializers), no pipeline cache");
+        else
+            LoadPipelineCache();
         init_failed_ = false;
         LOGI(kTag, "device ready (queue family %u)", family_);
         return true;
@@ -8265,6 +8281,14 @@ private:
         if (rp_fallback_) j.render_pass = CompatRenderPass(j.color_formats, j.depth_format, j.stencil_format);
         j.layout = layout;
         new_pipelines_++;
+        // pvr_safe: the first pipelines named before the driver builds them (a driver crash names the last one).
+        if (dsr::GetRuntime().config.pvr_safe && ++pvr_logged_ <= 16)
+            LOGI(kTag, "pvr_safe: building pipeline %d: vs %016llx fs %016llx, %zu bindings, %zu attributes, "
+                 "%zu targets (first format %d), depth format %d, topology %d, %s",
+                 pvr_logged_, (unsigned long long)(st_.program[0] ? st_.program[0]->hash : 0),
+                 (unsigned long long)(st_.program[1] ? st_.program[1]->hash : 0), j.bindings.size(), j.attributes.size(),
+                 j.color_formats.size(), j.color_formats.empty() ? 0 : int(j.color_formats[0]), int(j.depth_format),
+                 int(j.topology), j.render_pass ? "render pass object" : "dynamic rendering");
 
         VkPipeline pipeline = VK_NULL_HANDLE;
         if (dsr::GetRuntime().config.async_pipelines) {
@@ -9648,16 +9672,27 @@ private:
         if (!(st_.color.blend_enable & 1)) return false;
         float x0, x1, y0, y1;
         if (!DrawBounds(p, vin, &x0, &x1, &y0, &y1)) return true;
-        const bool full = x0 <= 2.0f && x1 >= 1278.0f && y0 <= 2.0f && y1 >= 718.0f;
+        const bool full_w = x0 <= 2.0f && x1 >= 1278.0f, full_h = y0 <= 2.0f && y1 >= 718.0f;
+        const bool full = full_w && full_h;
+        // A band across the layout's whole width (the darkening behind dialogue, letterbox bars) on a wider frame,
+        // or its whole height on a narrower one, spans the frame that way as the game made it: in the box it ended
+        // at the box's edges, a hard line across the picture. (Along the other axis the box is the whole frame.)
+        const RuntimeConfig& cfg = dsr::GetRuntime().config;
+        const bool band = !full && ((full_w && hud_box_w_ < cfg.render_width && hud_box_h_ >= cfg.render_height) ||
+                                    (full_h && hud_box_h_ < cfg.render_height && hud_box_w_ >= cfg.render_width));
         const uint64_t hash = st_.program[0]->hash;
-        if (hud_box_logged_.insert(hash * 2 + (full ? 1 : 0)).second)
+        const int kind = full ? 1 : band ? 2 : 0;
+        if (hud_box_logged_.insert(hash * 4 + uint64_t(kind)).second)
             LOGI(kTag, "aspect ratio: HUD vertex shader %016llx (%s): %.0f..%.0f x %.0f..%.0f", (unsigned long long)hash,
-                 full ? "full screen, not boxed" : "in the 16:9 box", x0, x1, y0, y1);
+                 full   ? "full screen, not boxed"
+                 : band ? (full_w ? "full-width band, stretched across the frame" : "full-height band, stretched down the frame")
+                        : "in the 16:9 box",
+                 x0, x1, y0, y1);
         if (full) {
             hud_full_screen_++;
             hud_menu_seen_ = true;  // see HudGroupOf: the player's HUD layout leaves what is drawn after it alone
         }
-        return !full;
+        return !full && !band;
     }
     // The zone (dsr::hud) of the game's 2D HUD draw being made, or -1 when it is not one the player can move: not a
     // HUD draw (not the 1280x720 projection, no blending), a full-screen quad (fade, dimming: it also marks the rest
@@ -10932,6 +10967,7 @@ private:
     FlatMap<IndexMemo> index_memo_;
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
     int new_pipelines_ = 0;
+    int pvr_logged_ = 0;  // pvr_safe: pipelines logged before they were built
     double compile_ms_ = 0;
     std::unordered_set<uint64_t> viewport_keys_;
     std::set<std::string> view_mismatch_logged_;

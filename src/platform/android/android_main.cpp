@@ -447,6 +447,10 @@ std::string g_custom_game_dir;  // settings.txt `game_dir`: a game folder the pl
     "# stick (a camera stick appears where you touch).\n"
 #define TOUCH_DEFAULTS "touch_controls = 1\ntouch_opacity = 0.7\ntouch_camera_speed = 1.0\ntouch_camera_invert = 0\n"
 
+#define PVR_SAFE_HELP                                                                                     \
+    "# pvr_safe (experimental, for PowerVR GPUs that crash at the first frame): 1 = plainer shaders (no debug\n" \
+    "# names, no invariant position, variables zeroed by plain writes), no pipeline cache, and the first\n"     \
+    "# pipelines logged as they are built. 0 = off\n"
 #define ASPECT_HELP                                                                                          \
     "# aspect_ratio (experimental): 16:9 = the game's own; auto = fill the screen; or width:height (e.g.\n"  \
     "# 19.5:9, 21:9). Other ratios widen the image the game renders instead of stretching it.\n"
@@ -462,6 +466,8 @@ std::string g_custom_game_dir;  // settings.txt `game_dir`: a game folder the pl
 #define FACE_BUTTONS_HELP                                                                                    \
     "# face_buttons: label = each button does what its label says on Switch (A is A); position = by\n"      \
     "# position, as on a Switch pad (for Xbox-style controllers whose A sits where the Switch's B is)\n"
+
+std::string g_settings_file;  // settings.txt, once known (platform::SaveSetting)
 
 // Sets `key = value` in settings.txt: every line for the key is replaced (the last one read wins), or the line is
 // appended. Comments and the other lines are kept.
@@ -551,6 +557,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                     "gpu_driver = system\n"
                     BC_ENABLER_HELP
                     "bc_enabler = 1\n"
+                    PVR_SAFE_HELP "pvr_safe = 0\n"
                     TOUCH_HELP TOUCH_DEFAULTS
                     ASPECT_HELP "aspect_ratio = 16:9\n",
                     cfg->target_fps, cfg->async_pipelines ? 1 : 0, cfg->auto_capture ? 1 : 0, cfg->profile ? 1 : 0,
@@ -562,7 +569,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
         }
     } else {
         bool have_present_mode = false, have_face_buttons = false, have_gpu_driver = false, have_bc_enabler = false;
-        bool have_touch = false, have_aspect = false;
+        bool have_touch = false, have_aspect = false, have_pvr_safe = false;
         int settings_version = 1;
         char line[256];
         while (fgets(line, sizeof(line), f)) {
@@ -670,6 +677,10 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 have_present_mode = true;
             } else if (!strcmp(key, "settings_version")) settings_version = v;
             else if (!strcmp(key, "mali_barriers")) cfg->mali_barriers = v != 0;
+            else if (!strcmp(key, "pvr_safe")) {
+                cfg->pvr_safe = v != 0;
+                have_pvr_safe = true;
+            }
             else if (!strcmp(key, "mali_tile_turbo")) cfg->mali_tile_turbo = v != 0;
             else if (!strcmp(key, "late_depth")) cfg->late_depth = v != 0;
             else if (!strcmp(key, "sharp_hud")) cfg->sharp_hud = v != 0;
@@ -757,6 +768,12 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 fputs("\n" GPU_DRIVER_HELP "gpu_driver = system\n", w);
                 fclose(w);
                 LOGI(kTag, "settings: added gpu_driver to %s", path.c_str());
+            }
+        if (!have_pvr_safe)
+            if (FILE* w = fopen(path.c_str(), "a")) {
+                fputs("\n" PVR_SAFE_HELP "pvr_safe = 0\n", w);
+                fclose(w);
+                LOGI(kTag, "settings: added pvr_safe to %s", path.c_str());
             }
         if (!have_bc_enabler)
             if (FILE* w = fopen(path.c_str(), "a")) {
@@ -1670,6 +1687,10 @@ void StartGame(android_app* app) {
         mkdir(cfg.cheats_dir.c_str(), 0775);
         cfg.display_hz = CallActivityStaticInt(app, "displayMaxHz", 60);
         LoadSettings(st.base + "/settings.txt", &cfg);
+        g_settings_file = st.base + "/settings.txt";
+        dsr::platform::SetSaveSetting([](const char* key, const char* value) {
+            return !g_settings_file.empty() && SaveSetting(g_settings_file, key, value);
+        });
         ApplyLogMode(app, cfg, st.base);
         if (app->window) {
             const int ww = ANativeWindow_getWidth(app->window), wh = ANativeWindow_getHeight(app->window);

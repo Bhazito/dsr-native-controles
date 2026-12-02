@@ -530,7 +530,7 @@ private:
         if (addr >= 0x70 && addr < 0x80) {
             const bool first = !position_;
             Id pos = BuiltinVar(&position_, SpvStorageClassOutput, t_v4f_, SpvBuiltInPosition, "gl_Position");
-            if (first) b_.Decorate(pos, SpvDecorationInvariant, {});
+            if (first && !spv::g_safe_spirv) b_.Decorate(pos, SpvDecorationInvariant, {});
             StoreComponent(pos, (addr - 0x70) / 4, f);
             return;
         }

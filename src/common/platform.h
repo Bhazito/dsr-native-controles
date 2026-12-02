@@ -28,6 +28,11 @@ using ShowNoticeFn = void (*)(const char* text);
 void SetShowNotice(ShowNoticeFn fn);
 void ShowNotice(const char* text);
 
+// Changes one setting in the settings file (`key = value`) for the next start. False where nothing is registered.
+using SaveSettingFn = bool (*)(const char* key, const char* value);
+void SetSaveSetting(SaveSettingFn fn);
+bool SaveSetting(const char* key, const char* value);
+
 // Keeps the calling thread on the performance cores (off the slowest cluster, where the scheduler puts
 // threads that sleep between bursts of work every frame). Once per thread; logs `who`. No-op elsewhere.
 // On chips with fewer than 4 fast cores only `essential` threads (the game's main thread) are pinned; the others

@@ -508,6 +508,12 @@ void WaitRumble(int timeout_ms, float* left, float* right) {
     *right = paused ? 0 : g_rumble[1];
 }
 void SetShowNotice(ShowNoticeFn fn) { g_show_notice.store(fn); }
+std::atomic<SaveSettingFn> g_save_setting{nullptr};
+void SetSaveSetting(SaveSettingFn fn) { g_save_setting.store(fn); }
+bool SaveSetting(const char* key, const char* value) {
+    SaveSettingFn fn = g_save_setting.load();
+    return fn && fn(key, value);
+}
 void ShowNotice(const char* text) {
     LOGI("platform", "notice: %s", text);
     if (ShowNoticeFn fn = g_show_notice.load()) fn(text);

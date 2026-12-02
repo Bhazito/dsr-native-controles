@@ -150,6 +150,9 @@ struct RuntimeConfig {
     // mali_barriers = 1 (PR #13): narrow layout-transition barriers (destination = the stages that use the image) and
     // render targets made readable when their pass ends, so a tile-based GPU (Mali) can overlap passes. Off by default.
     bool mali_barriers = false;
+    // pvr_safe = 1 (settings.txt): plainer SPIR-V (dsr::spv::g_safe_spirv), no pipeline cache, the first pipelines
+    // logged as they are built. For PowerVR drivers that crash compiling the first pipeline.
+    bool pvr_safe = false;
     // performance_mode = 1: the engine's own lower-quality options: low-quality effects, 1024x1024 shadow maps instead
     // of 2048x2048 (read at start-up). The menu also sets render_scale 0.75 when it is turned on.
     bool performance_mode = false;
