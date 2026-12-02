@@ -617,16 +617,18 @@ void QueuePresentTexture(void* queue, void* window, int index) {
         // times at most), until a frame of 200+ draws. A few log lines; nothing is measured on the way.
         static uint64_t last_draws = 0;
         static bool world_seen = false;
-        static double light_s = 0, next_dump_s = 12;
+        static double light_s = 0, next_dump_s = 25;
         static int dumps = 0;
         const uint64_t draws = Stats().draws, frame_draws = draws - last_draws;
         last_draws = draws;
         if (frame_draws >= 300) world_seen = true;
+        // The first load from the title screen counts too (Thor 19:07 log: a first load stalled with the loaders
+        // idle and nothing logged, the world never drawn): before any world frame, after 25 s of light frames.
         if (frame_draws >= 200) {
             light_s = 0;
-            next_dump_s = 12;
+            next_dump_s = world_seen ? 12 : 25;
             dumps = 0;
-        } else if (world_seen) {
+        } else {
             light_s += std::min(ms, 100.0) / 1000.0;  // a pause or a stall counts as one frame
             if (light_s >= next_dump_s && dumps < 4) {
                 dumps++;

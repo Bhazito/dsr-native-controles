@@ -43,6 +43,7 @@
 #include "common/platform.h"
 #include "common/profiler.h"
 #include "hle/input.h"
+#include "hle/os/os.h"
 #include "hle/nvn/backend.h"
 #include "hle/nvn/hud_layout.h"
 #include "hle/video.h"
@@ -1097,6 +1098,8 @@ void CheckCaptureCombo(const char* source) {
     if (!held) {
         g_capture_combo = false;
     } else if (!g_capture_combo.exchange(true)) {
+        // What every game thread is waiting in (a few log lines): for a loading screen that does not end.
+        dsr::hle::os::DumpGuestThreads("L3 + R3");
         // Only with detailed diagnostic files on: with the touch controls (L3 and LOCK) players pressed it by accident
         // and found frame captures they had not asked for.
         if (!dsr::GetRuntime().config.detailed_logs) return;
