@@ -2974,7 +2974,9 @@ private:
             LOGI(kTag, "aspect ratio: HUD and menus drawn in a centred %dx%d box of the %dx720 frame", hud_box_w_,
                  hud_box_h_, rw);
         }
-        // FXAA and FSR 1 work on the screen-sized image too (the 3D picture is enlarged into it), so either turns it on.
+        // FXAA and FSR 1 work on the image the HUD is drawn into (the 3D picture filtered into it). FSR 1 enlarges, so
+        // it makes that image screen-sized like sharp_hud; FXAA alone keeps it at the game's size (a Mali G68 log:
+        // FXAA at 720p, then enlarged to 1080p with the HUD drawn there, ~13 ms a frame more than without FXAA).
         if (const dsr::RuntimeConfig& rc = dsr::GetRuntime().config; rc.sharp_hud || rc.fxaa || rc.fsr) {
             const int rw = rc.render_width, rh = rc.render_height;
             const bool postfx = rc.fxaa || rc.fsr;
@@ -2982,7 +2984,9 @@ private:
             // draws cost a slow GPU about what a 0.75 render scale saves (a Mali G68 log: 1922x1080, ~28 ms frames).
             const int cap_h = rc.performance_mode ? 720 : 1080;
             const int target_h =
-                std::max(std::min(rc.screen_height > 0 ? rc.screen_height : 1080, cap_h), postfx ? rh : 0);
+                (rc.sharp_hud || rc.fsr)
+                    ? std::max(std::min(rc.screen_height > 0 ? rc.screen_height : 1080, cap_h), postfx ? rh : 0)
+                    : rh;
             if (rc.performance_mode && target_h <= 720)
                 LOGI(kTag, "sharp_hud: performance_mode, the HUD and post-processing image is capped at 720 lines");
             if (rc.render_scale >= 0.999f && !postfx) {
@@ -10758,6 +10762,16 @@ private:
         if (!PostFxUsable(src) || !PostFxUsable(dst)) {
             LogOnce("postfx_fmt", "post-processing: the frame (format %d) cannot be filtered here: plain blit", src.nvn_format);
             return false;
+        }
+        // FXAA alone into an image of the picture's own size: straight into it, one pass (no FXAA image then a blit).
+        if (c.fxaa && !c.fsr && dst.width == src.width && dst.height == src.height) {
+            const uint32_t push[1] = {PostPerceptual(src.vk_format) ? 1u : 0u};
+            if (PostPass(c.fxaa >= 2 ? kPostFxaaQuality : kPostFxaaFast, src, dst, push, 1)) {
+                if (post_frames_++ == 0)
+                    LOGI(kTag, "post-processing active: %s in one pass, %dx%d", c.fxaa >= 2 ? "FXAA quality" : "FXAA fast",
+                         src.width, src.height);
+                return true;
+            }
         }
         Image* in = &src;
         if (c.fxaa && PostEnsureImage(post_fxaa_img_, src, src.width, src.height)) {
