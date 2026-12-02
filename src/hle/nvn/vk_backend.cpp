@@ -44,6 +44,7 @@
 #include <sys/resource.h>
 #include <dlfcn.h>
 #include <unistd.h>
+#include <utility>
 
 #include "common/log.h"
 #include "common/profiler.h"
@@ -1630,6 +1631,7 @@ public:
         std::lock_guard<std::mutex> lk(m_);
         if (Lost() || !EnsureDevice()) return;
         hud_menu_seen_ = false;
+        marker_follow_ = 99;
         frame_world_draws_ = 0;
         hud_prev_group_ = -1;
         hud_prev_vs_ = 0;
@@ -9145,10 +9147,12 @@ private:
                  (unsigned long long)sharp_draws_, (unsigned long long)sharp_restarts_, (unsigned long long)sharp_dropped_);
         sharp_draws_ = sharp_restarts_ = sharp_dropped_ = 0;
         if (dsr::hud::Active()) {
-            LOGI(kTag, "hud layout: last 10 s: %llu draws moved (zones tl %llu, tr %llu, bl %llu, br %llu, bc %llu seen)",
+            LOGI(kTag, "hud layout: last 10 s: %llu draws moved (zones tl %llu, tr %llu, bl %llu, br %llu, bc %llu seen); "
+                 "%llu markers on the 3D world (lock-on, enemy bars) left in place",
                  (unsigned long long)hud_layout_draws_, (unsigned long long)hud_zone_draws_[0],
                  (unsigned long long)hud_zone_draws_[1], (unsigned long long)hud_zone_draws_[2],
-                 (unsigned long long)hud_zone_draws_[3], (unsigned long long)hud_zone_draws_[4]);
+                 (unsigned long long)hud_zone_draws_[3], (unsigned long long)hud_zone_draws_[4],
+                 (unsigned long long)std::exchange(world_markers_, 0));
             LOGI(kTag, "hud layout: last 10 s: left where the game puts them: %llu unreadable, %llu in no zone, %llu after a "
                  "full-screen draw; joined a zone by its box %llu, by the draw before it %llu; %llu draws split by zone",
                  (unsigned long long)hud_left_[0], (unsigned long long)hud_left_[1], (unsigned long long)hud_left_[2],
@@ -9713,6 +9717,48 @@ private:
     // Whether a draw on the final frame is one of the game's 2D HUD / menu draws to keep in a 16:9 box: its vertex
     // shader's c3 is the 2D projection for a 1280x720 layout (x * 2/1280 - 1, y * -2/720 + 1), it blends, and its
     // vertices do not cover the whole 1280x720 screen (full-screen fades and dimming are left to fill the frame).
+    // The game's markers on things in the 3D world, drawn with the HUD: the lock-on icon and enemy health bars (and
+    // text right next to an enemy's bar). The game places them where the thing is on screen, across the whole
+    // (wider) frame: kept out of the 16:9 box and out of the player's HUD layout, they stay on what they mark.
+    // Told by the part of the HUD texture they show (2048x1024 HUD atlas, texel coordinates; OnePlus 6T capture,
+    // 21:36 log): lock-on icon u 148..185.5 v 65..140; enemy health bar (back, damage, current: the current one
+    // narrows) u 263.5..317.5, v 279..297.
+    float marker_x0_ = 0, marker_x1_ = 0, marker_y0_ = 0, marker_y1_ = 0;
+    int marker_follow_ = 99;  // draws since the last enemy bar this frame (text right after it may belong to it)
+    uint64_t world_markers_ = 0;
+    bool WorldMarker(const DrawParams& p, const VertexInput& vin, float x0, float x1, float y0, float y1) {
+        if (marker_follow_ < 99) marker_follow_++;
+        BoundTexture bt = st_.textures[1][0];
+        if (!bt.valid) bt = HandleFromUniforms(1, 0);
+        float u0, u1, v0, v1;
+        if (bt.valid && bt.texture.tex.width == 2048 && bt.texture.tex.height == 1024 &&
+            DrawBounds(p, vin, &u0, &u1, &v0, &v1, nullptr, 0, -1, 2)) {
+            const bool lock_on = u0 >= 147.0f && u1 <= 187.0f && v0 >= 64.0f && v1 <= 141.0f;
+            const bool enemy_bar = u0 >= 262.0f && u1 <= 319.0f && v0 >= 278.0f && v1 <= 298.0f;
+            if (enemy_bar) {
+                marker_x0_ = x0;
+                marker_x1_ = x1;
+                marker_y0_ = y0;
+                marker_y1_ = y1;
+                marker_follow_ = 0;
+            }
+            if (lock_on || enemy_bar) {
+                world_markers_++;
+                return true;
+            }
+        }
+        // Text next to an enemy's bar (just drawn): its name or the damage dealt.
+        if (marker_follow_ <= 3) {
+            const float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
+            if (cx >= marker_x0_ - 80.0f && cx <= marker_x1_ + 80.0f && cy >= marker_y0_ - 60.0f &&
+                cy <= marker_y1_ + 20.0f) {
+                marker_follow_ = 0;
+                world_markers_++;
+                return true;
+            }
+        }
+        return false;
+    }
     bool HudBoxed(const DrawParams& p, const VertexInput& vin) {
         float sx, sy;
         if (!Projection2D(&sx, &sy) || std::fabs(sx - 2.0f / 1280.0f) > 1e-6f || std::fabs(sy + 2.0f / 720.0f) > 1e-6f)
@@ -9721,6 +9767,13 @@ private:
         if (!(st_.color.blend_enable & 1)) return false;
         float x0, x1, y0, y1;
         if (!DrawBounds(p, vin, &x0, &x1, &y0, &y1)) return true;
+        if (WorldMarker(p, vin, x0, x1, y0, y1)) {
+            if (hud_box_logged_.insert(st_.program[0]->hash * 4 + 3).second)
+                LOGI(kTag, "aspect ratio: HUD vertex shader %016llx: a marker on the 3D world (lock-on, enemy health "
+                           "bar) left where the game puts it: %.0f..%.0f x %.0f..%.0f",
+                     (unsigned long long)st_.program[0]->hash, x0, x1, y0, y1);
+            return false;
+        }
         const bool full_w = x0 <= 2.0f && x1 >= 1278.0f, full_h = y0 <= 2.0f && y1 >= 718.0f;
         const bool full = full_w && full_h;
         // A band across the layout's whole width (the darkening behind dialogue, letterbox bars) on a wider frame,
@@ -9768,6 +9821,9 @@ private:
             HudLeftInPlace(0, why ? why : "unreadable", vs_hash, p.count, 0.0f, 0.0f, 0.0f, 0.0f);
             return -1;
         }
+        // Lock-on icon, enemy health bars: on the 3D world, not part of the player's layout (with a box they
+        // never get here: HudBoxed left them unboxed).
+        if (!hud_box_w_ && WorldMarker(p, vin, x0, x1, y0, y1)) return -1;
         if (HudMenuPanel(x0, x1, y0, y1, p.count)) {
             hud_menu_seen_ = true;
             return -1;
