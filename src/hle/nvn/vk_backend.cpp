@@ -9307,11 +9307,13 @@ private:
                  (unsigned long long)hud_zone_draws_[3], (unsigned long long)hud_zone_draws_[4],
                  (unsigned long long)std::exchange(world_markers_, 0));
             LOGI(kTag, "hud layout: last 10 s: left where the game puts them: %llu unreadable, %llu in no zone, %llu after a "
-                 "full-screen draw; joined a zone by its box %llu, by the draw before it %llu; %llu draws split by zone",
+                 "menu or panel; joined a zone by its box %llu, by the draw before it %llu; %llu draws split by zone, %llu text "
+                 "lines kept whole",
                  (unsigned long long)hud_left_[0], (unsigned long long)hud_left_[1], (unsigned long long)hud_left_[2],
-                 (unsigned long long)hud_edge_joined_, (unsigned long long)hud_blind_joined_, (unsigned long long)hud_splits_);
+                 (unsigned long long)hud_edge_joined_, (unsigned long long)hud_blind_joined_, (unsigned long long)hud_splits_,
+                 (unsigned long long)hud_lines_whole_);
             hud_left_[0] = hud_left_[1] = hud_left_[2] = 0;
-            hud_edge_joined_ = hud_blind_joined_ = hud_splits_ = 0;
+            hud_edge_joined_ = hud_blind_joined_ = hud_splits_ = hud_lines_whole_ = 0;
             hud_layout_draws_ = 0;
             for (uint64_t& n : hud_zone_draws_) n = 0;
         }
@@ -9968,6 +9970,9 @@ private:
             hud_full_screen_++;
             hud_menu_seen_ = true;  // see HudGroupOf: the player's HUD layout leaves what is drawn after it alone
         }
+        // A band is not boxed, so HudGroupOf never sees it: the darkening behind dialogue and subtitles marks what
+        // follows (the subtitle line, its speaker's name) as not the player's HUD here.
+        if (band && HudMenuPanel(x0, x1, y0, y1, p.count)) hud_menu_seen_ = true;
         return !full && !band;
     }
     // The zone (dsr::hud) of the game's 2D HUD draw being made, or -1 when it is not one the player can move: not a
@@ -10003,7 +10008,7 @@ private:
             return -1;
         }
         if (hud_menu_seen_) {
-            HudLeftInPlace(2, "after a full-screen draw", vs_hash, p.count, x0, x1, y0, y1);
+            HudLeftInPlace(2, "after a menu or panel", vs_hash, p.count, x0, x1, y0, y1);
             return -1;
         }
         int how = -1;
@@ -10032,11 +10037,22 @@ private:
     // quad whose projection is then 1280x720 like the HUD's (below 100% it is the render size and was never looked
     // at), and every HUD draw after it was left in place (Thor 14:16 log: 6,369 a 10 s, 210 moved). Each new kind
     // that marks a menu is logged.
+    // Smaller panels count too when they are one quad whose centre is in no zone: the bonfire / NPC menu's backing
+    // (~480x520, 27% of the screen), an item pickup's message box (~470x100), the darkening behind dialogue and
+    // subtitles. Their pieces, text and icons reached into the corner zones and were moved away from the panel
+    // (Thor 14:14 captures: a bonfire menu's frame and rows split three ways, a picked-up item's icon in the
+    // bottom left zone, a subtitle line in three pieces). The HUD's own large quads are in a zone (item slots,
+    // boss bar) or thin (life / stamina bars).
     bool HudMenuPanel(float x0, float x1, float y0, float y1, int count) {
         if (x0 <= 2.0f && x1 >= 1278.0f && y0 <= 2.0f && y1 >= 718.0f) return false;  // the whole screen
         const float cx0 = std::max(x0, 0.0f), cx1 = std::min(x1, 1280.0f), cy0 = std::max(y0, 0.0f),
                     cy1 = std::min(y1, 720.0f);
-        if (cx1 <= cx0 || cy1 <= cy0 || (cx1 - cx0) * (cy1 - cy0) < 0.4f * 1280.0f * 720.0f) return false;
+        if (cx1 <= cx0 || cy1 <= cy0) return false;
+        const float area = (cx1 - cx0) * (cy1 - cy0);
+        const bool panel = count <= 6 && cx1 - cx0 >= 300.0f && cy1 - cy0 >= 80.0f &&
+                           area >= 0.04f * 1280.0f * 720.0f &&
+                           dsr::hud::GroupAt((cx0 + cx1) * 0.5f, (cy0 + cy1) * 0.5f) < 0;
+        if (!panel && area < 0.4f * 1280.0f * 720.0f) return false;
         const uint64_t vs = st_.program[0] ? st_.program[0]->hash : 0;
         const uint64_t key = vs ^ (uint64_t(int(x0) & 0xFFFF) << 16) ^ (uint64_t(int(y0) & 0xFFFF) << 32) ^ uint64_t(count);
         if (hud_menu_logged_.size() < 12 && hud_menu_logged_.insert(key).second)
@@ -10047,6 +10063,8 @@ private:
         return true;
     }
     std::unordered_set<uint64_t> hud_menu_logged_;
+    std::vector<std::pair<float, float>> hud_split_xs_;  // HudSplit: each unit's x extent
+    uint64_t hud_lines_whole_ = 0;                       // HudSplit: text lines kept whole
     // The player's HUD layout is for play only: loading screens and the title screen draw no 3D world (no
     // depth-tested draws into a full-size depth buffer) and their text and effects, some in the corner zones, were
     // moved and bunched up. The HUD comes after the world in a frame, so the count is known by then.
@@ -10080,6 +10098,8 @@ private:
         const int units = p.count / unit;
         std::vector<int>& gs = hud_split_groups_;
         gs.assign(size_t(units), -1);
+        std::vector<std::pair<float, float>>& ux = hud_split_xs_;
+        ux.clear();
         float ax0 = 1e30f, ax1 = -1e30f, ay0 = 1e30f, ay1 = -1e30f;
         int first_zone = -1;
         bool many = false, blind = false;
@@ -10099,6 +10119,7 @@ private:
             ay1 = std::max(ay1, y1);
             const int g = hud_zones_.Classify(x0, x1, y0, y1);
             gs[size_t(u)] = g;
+            ux.push_back({x0, x1});
             if (g >= 0) {
                 if (first_zone < 0) first_zone = g;
                 else if (g != first_zone) many = true;
@@ -10112,6 +10133,21 @@ private:
         }
         const bool large = ax1 - ax0 >= dsr::hud::ZoneMap::kNearMaxW || ay1 - ay0 >= dsr::hud::ZoneMap::kNearMaxH;
         if (!(many || (first_zone >= 0 && blind && large))) return false;
+        // One line of text (one row, no wide gaps between its letters) stays whole: a centred line long enough to
+        // reach past the bottom zones' edges (a boss's name, a subtitle) was cut into a left, middle and right
+        // piece, each moved with a different zone. The whole line goes by its box (its centre: the boss bar's zone).
+        if (ay1 - ay0 <= 60.0f) {
+            std::sort(ux.begin(), ux.end());
+            float reach = ux[0].second, gap = 0.0f;
+            for (size_t i = 1; i < ux.size(); i++) {
+                gap = std::max(gap, ux[i].first - reach);
+                reach = std::max(reach, ux[i].second);
+            }
+            if (gap <= 48.0f) {
+                hud_lines_whole_++;
+                return false;
+            }
+        }
         // Runs of units with the same zone.
         struct Run {
             int from, n;
@@ -10155,17 +10191,23 @@ private:
         const bool custom = st_.scissor_set && st_.scissor[2] > 0 && st_.scissor[3] > 0 &&
                             !(st_.scissor[0] <= 0 && st_.scissor[1] <= 0 && st_.scissor[2] >= int(fe.width) &&
                               st_.scissor[3] >= int(fe.height));
+        // Either way the draw stays cut at the edges of the layout (moved with it): the game parks hidden pieces
+        // outside the 1280x720 layout (small dark squares left of the life bar, x -168), which a moved zone had
+        // brought into view (the dark line beside the bars while moving the HUD).
+        const float lx0 = std::max(0.0f, mx(bx)), ly0 = std::max(0.0f, my(by));
+        const float lx1 = std::min(fw, mx(bx + bw)), ly1 = std::min(fh, my(by + bh));
         VkRect2D& sc = dyn->sc;
         if (custom) {
-            const float l = std::max(0.0f, mx(float(sc.offset.x))), t0 = std::max(0.0f, my(float(sc.offset.y)));
-            const float r = std::min(fw, mx(float(sc.offset.x) + float(sc.extent.width)));
-            const float b = std::min(fh, my(float(sc.offset.y) + float(sc.extent.height)));
+            const float l = std::max(lx0, mx(float(sc.offset.x))), t0 = std::max(ly0, my(float(sc.offset.y)));
+            const float r = std::min(lx1, mx(float(sc.offset.x) + float(sc.extent.width)));
+            const float b = std::min(ly1, my(float(sc.offset.y) + float(sc.extent.height)));
             const int il = int(std::floor(l)), it = int(std::floor(t0)), ir = int(std::ceil(r)), ib = int(std::ceil(b));
             sc.offset = {il, it};
             sc.extent = {uint32_t(std::max(0, ir - il)), uint32_t(std::max(0, ib - it))};
         } else {
-            sc.offset = {0, 0};
-            sc.extent = fe;
+            const int il = int(std::floor(lx0)), it = int(std::floor(ly0)), ir = int(std::ceil(lx1)), ib = int(std::ceil(ly1));
+            sc.offset = {il, it};
+            sc.extent = {uint32_t(std::max(0, ir - il)), uint32_t(std::max(0, ib - it))};
         }
         dyn->vp.x = mx(dyn->vp.x);
         dyn->vp.y = my(dyn->vp.y);
