@@ -992,7 +992,10 @@ uint64_t GpuEnqueue(std::function<void()> task) { return Queue().Enqueue(std::mo
 void GpuWait(uint64_t seq) {
     if (Queue().Completed() >= seq) return;
     WaitTimer wt{0};
+    const auto t0 = std::chrono::steady_clock::now();
     Queue().Wait(seq);
+    dsr::profiler::NoteWait("render thread (present)",
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
 }
 void TakeGameWaits(double* present_ms, double* sync_ms) {
     *present_ms = g_game_wait_ns[0].exchange(0) / 1e6;

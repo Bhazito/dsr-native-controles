@@ -22,6 +22,9 @@ void NoteSlowFrame(int64_t from_ns, int64_t to_ns, double ms, const char* what =
 // every frame's end from one thread. With `slow`, returns what each did since the previous call (for
 // NoteSlowFrame's `sched`), else "".
 std::string SchedFrame(bool slow);
+// The calling (registered) thread waited `ns` in a `kind` of wait (a string literal): totals per thread and kind,
+// listed for the frame-critical threads in slow frames' "scheduling during it" lines.
+void NoteWait(const char* kind, int64_t ns);
 // A thread was blocked (or in a slow file system call) over [from_ns, to_ns]: `who` the thread, `what` the call
 // (copied), `where` its caller (a return address: logged as main+0x... / dsr+0x...). Kept for ~10 s; a slow
 // frame's report lists the ones that covered much of it ("blocked: ..."). Only call for spans of a few ms on.

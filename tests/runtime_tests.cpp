@@ -20,6 +20,7 @@
 #include "hle/nvn/state.h"
 #include "hle/nvn/layout.h"
 #include "hle/nvn/shader/translator.h"
+#include "hle/nvn/shader/shader_disk_cache.h"
 #include "hle/registry.h"
 #include "hle/os/os.h"
 #include "loader/dynamic_thunks.h"
@@ -1243,9 +1244,55 @@ static void TestCheats() {
     CHECK(!Validate({0xE0000000}).empty());              // unknown type
 }
 
+// Translated shaders on disk: kept across opens, keyed, a torn last entry cut off, another build starts over.
+static void TestShaderDiskCache() {
+    using dsr::hle::nvn::shader::ShaderDiskCache;
+    using dsr::hle::nvn::shader::TranslateResult;
+    char path[] = "/tmp/dsr_shc_testXXXXXX";
+    const int tfd = mkstemp(path);
+    CHECK(tfd >= 0);
+    close(tfd);
+    ShaderDiskCache::Key k1{{1, 2, 3, 4, 5, 6, 7}}, k2{{1, 2, 3, 4, 5, 6, 8}};
+    TranslateResult r;
+    r.ok = true;
+    r.info.instruction_count = 42;
+    r.info.cbuf_mask = 5;
+    r.spirv = {0x07230203, 1, 2, 3, 4};
+    {
+        ShaderDiskCache c;
+        CHECK(c.Open(path, "abc", 0));
+        TranslateResult o;
+        CHECK(!c.Find(k1, &o));
+        c.Add(k1, r);
+        r.spirv.push_back(9);
+        c.Add(k2, r);
+        CHECK(c.Flush() == 2);
+        CHECK(c.Find(k1, &o) && o.spirv.size() == 5 && o.info.instruction_count == 42 && o.info.cbuf_mask == 5);
+    }
+    {
+        // A torn write after the two entries.
+        FILE* f = fopen(path, "ab");
+        CHECK(f);
+        fwrite("\x45\x58\x48\x53garbage", 1, 11, f);
+        fclose(f);
+        ShaderDiskCache c;
+        CHECK(c.Open(path, "abc", 0));
+        CHECK(c.Entries() == 2);
+        TranslateResult o;
+        CHECK(c.Find(k2, &o) && o.spirv.size() == 6 && o.spirv[5] == 9);
+    }
+    {
+        ShaderDiskCache c;
+        CHECK(c.Open(path, "abd", 0));
+        CHECK(c.Entries() == 0 && c.StartedOver());
+    }
+    unlink(path);
+}
+
 int main() {
     struct T { const char* name; void (*fn)(); } tests[] = {
         {"lz4", TestLz4},
+        {"shader_disk_cache", TestShaderDiskCache},
         {"sha256", TestSha256},
         {"standard_allocator", TestStandardAllocator},
         {"os_sync", TestOsSync},

@@ -421,12 +421,26 @@ namespace {
 // but waiting for one), read at every frame's end. A slow frame in which no thread used the CPU (the game's
 // graphics thread waiting for its three command-recording threads, which neither ran nor waited in anything
 // tracked: Thor 15:48 and 16:01 logs) shows whether they were ready to run but got no CPU, or slept.
+// Time each registered thread spent in waits, by kind (NoteWait): written by the thread itself, read at frame
+// ends. Kinds are string literals; a few per thread.
+constexpr int kWaitKinds = 10;
+struct WaitTotals {
+    std::atomic<const char*> kind[kWaitKinds] = {};
+    std::atomic<uint64_t> ns[kWaitKinds] = {};
+    std::atomic<uint32_t> count[kWaitKinds] = {};
+};
+WaitTotals g_waits[kMaxThreads];
+thread_local int t_wait_slot = -2;  // -2 unknown, -1 not registered
+thread_local int t_wait_tid = 0;
+
 struct SchedWatch {
     int tid = 0;
     int fd = -1;
     bool watched = false;
     bool primed = false;
     uint64_t run = 0, wait = 0;  // ns, at the previous frame's end
+    uint64_t waited[kWaitKinds] = {};
+    uint32_t waits[kWaitKinds] = {};
     char name[32] = {};
 };
 SchedWatch g_sched[kMaxThreads];
@@ -477,10 +491,43 @@ void ReadState(int tid, char* state, int* cpu) {
 }
 }  // namespace
 
+void NoteWait(const char* kind, int64_t ns) {
+    if (ns <= 0 || !g_enabled.load(std::memory_order_relaxed)) return;
+    if (!t_wait_tid) t_wait_tid = Gettid();
+    int slot = t_wait_slot;
+    if (slot == -2 || (slot >= 0 && g_slots[slot].tid.load(std::memory_order_relaxed) != t_wait_tid))
+        t_wait_slot = slot = SlotOf(t_wait_tid);
+    if (slot < 0) {
+        t_wait_slot = -2;  // registered later, maybe
+        return;
+    }
+    WaitTotals& wt = g_waits[slot];
+    for (int k = 0; k < kWaitKinds; k++) {
+        const char* cur = wt.kind[k].load(std::memory_order_relaxed);
+        if (!cur) {
+            wt.ns[k].fetch_add(uint64_t(ns), std::memory_order_relaxed);
+            wt.count[k].fetch_add(1, std::memory_order_relaxed);
+            wt.kind[k].store(kind, std::memory_order_release);
+            return;
+        }
+        if (cur == kind || strcmp(cur, kind) == 0) {
+            wt.ns[k].fetch_add(uint64_t(ns), std::memory_order_relaxed);
+            wt.count[k].fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+
 std::string SchedFrame(bool slow) {
     std::string out;
 #ifdef __linux__
     if (!g_enabled.load(std::memory_order_relaxed)) return out;
+    static int64_t prev_ns = 0;
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const int64_t now_ns = int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+    const int64_t window = prev_ns ? now_ns - prev_ns : 0;
+    prev_ns = now_ns;
     const int n = g_nslots.load(std::memory_order_acquire);
     for (int i = 0; i < n; i++) {
         SchedWatch& w = g_sched[i];
@@ -519,13 +566,45 @@ std::string SchedFrame(bool slow) {
         w.run = run;
         w.wait = wait;
         w.primed = true;
+        // Its waits since the previous frame's end, by kind (the longest few).
+        struct K {
+            const char* kind;
+            uint64_t ns;
+            uint32_t n;
+        } ks[kWaitKinds];
+        int nk = 0;
+        uint64_t waited_all = 0;
+        WaitTotals& wt = g_waits[i];
+        for (int k = 0; k < kWaitKinds; k++) {
+            const char* kind = wt.kind[k].load(std::memory_order_acquire);
+            if (!kind) break;
+            const uint64_t ns = wt.ns[k].load(std::memory_order_relaxed);
+            const uint32_t c = wt.count[k].load(std::memory_order_relaxed);
+            const uint64_t d = ns - w.waited[k];
+            const uint32_t dc = c - w.waits[k];
+            w.waited[k] = ns;
+            w.waits[k] = c;
+            if (dc) ks[nk++] = {kind, d, dc};
+            waited_all += d;
+        }
         if (!slow || !had) continue;
         char st;
         int cpu;
         ReadState(tid, &st, &cpu);
-        char b[160];
-        snprintf(b, sizeof(b), "%s%s ran %.1f ms, ready but waiting for a CPU %.1f ms, now %c on CPU %d",
-                 out.empty() ? "" : " | ", w.name, drun / 1e6, dwait / 1e6, st, cpu);
+        char b[512];
+        int len = snprintf(b, sizeof(b), "%s%s ran %.1f ms, ready but waiting for a CPU %.1f ms, now %c on CPU %d",
+                           out.empty() ? "" : " | ", w.name, drun / 1e6, dwait / 1e6, st, cpu);
+        if (nk) {
+            std::sort(ks, ks + nk, [](const K& a, const K& c) { return a.ns > c.ns; });
+            len += snprintf(b + len, sizeof(b) - len, "; waited %.1f ms in:", waited_all / 1e6);
+            for (int k = 0; k < nk && k < 4 && len < int(sizeof(b)) - 64; k++)
+                len += snprintf(b + len, sizeof(b) - len, "%s %s %.1f ms (x%u)", k ? "," : "", ks[k].kind,
+                                ks[k].ns / 1e6, ks[k].n);
+        }
+        // What is left of the window: asleep in something no wait above covers (a lock or wait of ours).
+        const int64_t rest = window - int64_t(drun) - int64_t(dwait) - int64_t(waited_all);
+        if (window > 0 && rest > 2'000'000 && len < int(sizeof(b)) - 48)
+            snprintf(b + len, sizeof(b) - len, "; asleep otherwise %.1f ms", rest / 1e6);
         out += b;
     }
 #else

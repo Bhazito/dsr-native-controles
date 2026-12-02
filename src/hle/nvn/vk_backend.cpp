@@ -65,6 +65,7 @@
 #include "hle/os/write_watch.h"
 #include "hle/nvn/shader/spirv_builder.h"
 #include "hle/nvn/shader/translator.h"
+#include "hle/nvn/shader/shader_disk_cache.h"
 #include "hle/nvn/tex_disk_cache.h"
 #include "hle/nvn/state.h"
 #include "hle/video.h"
@@ -639,11 +640,22 @@ struct Image {
     bool presented = false;   // has been shown as the game's frame (Present): see sharp_hud
 };
 
+// A shader translation running on a pipeline compiler thread (GetShader with async_pipelines).
+struct XlateJob {
+    std::vector<uint8_t> code;  // a copy of the game's shader code
+    shader::TranslateOptions opt;
+    shader::TranslateResult result;
+    double ms = 0;
+    std::atomic<bool> done{false};
+};
 struct Shader {
     bool ok = false;
     VkShaderModule module = VK_NULL_HANDLE;
     shader::ShaderInfo info;
     std::string error;
+    std::shared_ptr<XlateJob> job;  // translating in the background (ok false meanwhile)
+    shader::ShaderDiskCache::Key disk_key{};
+    bool cacheable = false;
 };
 
 // Per-stage resources for one draw.
@@ -1842,6 +1854,7 @@ public:
             std::unordered_set<PipelineJob*> queued;
             for (auto& j : compile_queue_) queued.insert(j.get());
             compile_queue_.clear();
+            xlate_queue_.clear();
             for (auto& [h, e] : compiling_)
                 if (!queued.count(e.second.get())) running.push_back(e.second);
         }
@@ -3132,6 +3145,7 @@ private:
         vkCreateSemaphore(device_, &sci, nullptr, &acquire_sem_);
         vkCreateSemaphore(device_, &sci, nullptr, &render_sem_);
         dsr::spv::g_safe_spirv = dsr::GetRuntime().config.pvr_safe;
+        OpenShaderCache();
         if (dsr::GetRuntime().config.pvr_safe)
             LOGI(kTag, "pvr_safe: plainer shaders (no debug names, no invariant position, no variable "
                        "initializers), no pipeline cache");
@@ -3270,6 +3284,28 @@ private:
     // Written on a background thread: fetching the cache data (megabytes) and writing the file took the render
     // thread tens of milliseconds, 10 s after new scenery came into view (a stutter).
     std::atomic<bool> cache_saving_{false};
+    void OpenShaderCache() {
+        const std::string& dir = dsr::GetRuntime().config.cache_dir;
+        static bool logged = false;
+        if (dir.empty()) return;
+        shader::ShaderDiskCache& c = shader::DiskCache();
+        const bool ok = c.Open(dir + "/shaders_spirv.bin", DSR_BUILD_ID, dsr::spv::g_safe_spirv ? 1u : 0u);
+        if (!logged) {
+            logged = true;
+            if (!ok) LOGW(kTag, "shader disk cache: %s/shaders_spirv.bin cannot be opened: shaders translated each session",
+                          dir.c_str());
+            else LOGI(kTag, "shader disk cache: %zu translated shaders on disk%s", c.Entries(),
+                      c.StartedOver() ? " (started over: written by another build or setting)" : "");
+        }
+    }
+    // New translations written on a background thread (with the 10 s report).
+    void SaveShaderCache() {
+        if (shader_cache_saving_.exchange(true)) return;
+        std::thread([this] {
+            shader::DiskCache().Flush();
+            shader_cache_saving_ = false;
+        }).detach();
+    }
     void SavePipelineCache() {
         if (!pipeline_cache_ || cache_saving_.exchange(true)) return;
         std::thread([this] {
@@ -6438,7 +6474,13 @@ private:
     // ======================================================================================================
     // shaders, layouts, pipelines
     // ======================================================================================================
-    Shader* GetShader(const ShaderCode& code, const shader::TranslateOptions& opt) {
+    // The Vulkan shader for a game shader and translation options. Translated shaders are kept on disk
+    // (shader::DiskCache): from the second session on they are loaded instead of translated. A new one is
+    // translated on the render thread, or with `async` (async_pipelines) on a pipeline compiler thread: the
+    // returned shader is then not ok yet and has a `job` (the draw is skipped, or waits: see Draw), and a later
+    // call takes the finished translation. Translating on the render thread took 13-22 ms of a frame whenever new
+    // effects came into view (Thor 16:27 log).
+    Shader* GetShader(const ShaderCode& code, const shader::TranslateOptions& opt, bool async = false) {
         const uint32_t parts[7] = {uint32_t(code.hash), uint32_t(code.hash >> 32), opt.int_attrib_mask,
                                    opt.signed_attrib_mask, uint32_t(opt.gl_depth_range),
                                    uint32_t(opt.alpha_func) | (opt.debug_outputs ? 0x100u : 0u) |
@@ -6450,18 +6492,81 @@ private:
         std::vector<uint32_t> key(parts, parts + 7);
         auto it = shaders_.find(key);
         if (it != shaders_.end()) {
-            shaders_fast_.Insert(fk.h, &it->second);
-            return &it->second;
+            Shader& s = it->second;
+            if (s.job) {
+                if (!s.job->done.load(std::memory_order_acquire)) return &s;
+                FinishShader(code, s);
+            }
+            shaders_fast_.Insert(fk.h, &s);
+            return &s;
         }
         Shader& s = shaders_[key];
+        memcpy(s.disk_key.w, parts, sizeof(parts));
+        s.cacheable = !opt.debug_outputs;
+        shader::TranslateResult r;
+        if (s.cacheable && shader::DiskCache().Find(s.disk_key, &r)) {
+            shaders_from_disk_++;
+            MakeModule(code, s, r);
+            shaders_fast_.Insert(fk.h, &s);
+            return &s;
+        }
+        if (async) {
+            auto job = std::make_shared<XlateJob>();
+            job->code = code.code;
+            job->opt = opt;
+            {
+                std::lock_guard<std::mutex> lk(compile_mutex_);
+                xlate_queue_.push_back(job);
+            }
+            StartCompilers();
+            compile_cv_.notify_one();
+            s.job = job;
+            // A short one is used this frame.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(1000);
+            while (!job->done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            if (!job->done.load(std::memory_order_acquire)) {
+                shaders_async_++;
+                return &s;
+            }
+            FinishShader(code, s);
+            shaders_fast_.Insert(fk.h, &s);
+            return &s;
+        }
         const auto tr0 = std::chrono::steady_clock::now();
-        shader::TranslateResult r = shader::Translate(code.code.data(), code.code.size(), opt);
+        r = shader::Translate(code.code.data(), code.code.size(), opt);
         translate_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
+        if (s.cacheable) shader::DiskCache().Add(s.disk_key, r);
+        MakeModule(code, s, r);
+        if (s.ok) shaders_fast_.Insert(fk.h, &s);
+        return &s;
+    }
+    // A background translation finished: its module.
+    void FinishShader(const ShaderCode& code, Shader& s) {
+        std::shared_ptr<XlateJob> job = std::move(s.job);
+        s.job.reset();
+        xlate_ms_ += job->ms;
+        if (s.cacheable) shader::DiskCache().Add(s.disk_key, job->result);
+        MakeModule(code, s, job->result);
+    }
+    // Waits for a background translation (a draw that cannot be skipped).
+    void WaitShader(const ShaderCode& code, Shader& s) {
+        if (!s.job) return;
+        while (!s.job->done.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        FinishShader(code, s);
+    }
+    static void RunXlate(XlateJob& j) {
+        const auto t0 = std::chrono::steady_clock::now();
+        j.result = shader::Translate(j.code.data(), j.code.size(), j.opt);
+        j.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        j.done.store(true, std::memory_order_release);
+    }
+    void MakeModule(const ShaderCode& code, Shader& s, const shader::TranslateResult& r) {
         if (!r.ok) {
             s.error = r.error;
             if (shader_failures_logged_++ < 24)
                 LOGW(kTag, "shader %016llx not translated: %s", (unsigned long long)code.hash, r.error.c_str());
-            return &s;
+            return;
         }
         VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         ci.codeSize = r.spirv.size() * 4;
@@ -6469,16 +6574,21 @@ private:
         if (vkCreateShaderModule(device_, &ci, nullptr, &s.module) != VK_SUCCESS) {
             s.error = "vkCreateShaderModule failed";
             LogOnce("module", "vkCreateShaderModule failed for shader %016llx", (unsigned long long)code.hash);
-            return &s;
+            return;
         }
         s.info = r.info;
         s.ok = true;
         if (++shaders_translated_ <= 8 || shaders_translated_ % 100 == 0)
-            LOGI(kTag, "translated %s shader %016llx (%u instructions); %d so far",
+            LOGI(kTag, "shader %s %016llx ready (%u instructions); %d so far (%llu loaded from the disk cache)",
                  r.info.stage == shader::Stage::Vertex ? "vertex" : "pixel", (unsigned long long)code.hash,
-                 r.info.instruction_count, shaders_translated_);
-        return &s;
+                 r.info.instruction_count, shaders_translated_, (unsigned long long)shaders_from_disk_total_());
     }
+    uint64_t shaders_from_disk_ = 0, shaders_async_ = 0, shader_waits_ = 0, shader_skips_ = 0;
+    uint64_t shaders_from_disk_all_ = 0;
+    uint64_t shaders_from_disk_total_() const { return shaders_from_disk_all_ + shaders_from_disk_; }
+    double xlate_ms_ = 0;  // background translation time (reported)
+    std::deque<std::shared_ptr<XlateJob>> xlate_queue_;  // under compile_mutex_
+    std::atomic<bool> shader_cache_saving_{false};
 
     // Uniform buffers of a stage are bound with dynamic offsets (so descriptor sets do not depend on where this
     // draw's uniform data landed in the stream, and are shared between draws) when the device allows that many.
@@ -6947,9 +7057,28 @@ private:
             if (bloom_skipped_++ == 0) LOGI(kTag, "lighter post-processing: bloom passes not drawn");
             return;
         }
-        Shader* vs = GetShader(*st_.program[0], vopt);
+        const bool async_xlate = dsr::GetRuntime().config.async_pipelines;
+        Shader* vs = GetShader(*st_.program[0], vopt, async_xlate);
         // No pixel program: a depth-only pass (shadow maps, depth prepass). Draw with the vertex stage only.
-        Shader* fs = st_.program[1] ? GetShader(*st_.program[1], fopt) : &no_fragment_;
+        Shader* fs = st_.program[1] ? GetShader(*st_.program[1], fopt, async_xlate) : &no_fragment_;
+        if (vs->job || (st_.program[1] && fs->job)) {
+            // Still translating in the background: skipped like a draw whose pipeline is compiling (it appears a
+            // frame or two later), except a draw into a target not drawn into in the last 2 lists (drawn once
+            // into a texture the game keeps, like the player's face): that one waits.
+            bool one_shot = false;
+            for (int i = 0; i < st_.num_rt && size_t(i) < st_.rts.size() && !one_shot; i++)
+                if (Image* img = GetImage(st_.rts[size_t(i)], false); img && img->attached_list + 2 < list_counter_)
+                    one_shot = true;
+            if (!one_shot && st_.num_rt == 0 && st_.rts.size() > 0)
+                if (Image* img = GetImage(st_.rts[0], false); img && img->attached_list + 2 < list_counter_) one_shot = true;
+            if (!one_shot) {
+                shader_skips_++;
+                return;
+            }
+            shader_waits_++;
+            if (vs->job) WaitShader(*st_.program[0], *vs);
+            if (st_.program[1] && fs->job) WaitShader(*st_.program[1], *fs);
+        }
         if (!vs->ok || (st_.program[1] && !fs->ok)) return Skip("shader not translated");
 
         VertexInput& vin = scratch_vin_;
@@ -8404,14 +8533,25 @@ private:
                 setpriority(PRIO_PROCESS, 0, 8);
                 for (;;) {
                     std::shared_ptr<PipelineJob> j;
+                    std::shared_ptr<XlateJob> x;
                     {
                         std::unique_lock<std::mutex> lk(compile_mutex_);
-                        compile_cv_.wait(lk, [&] { return !compile_queue_.empty() || quit_.load(); });
-                        if (compile_queue_.empty()) return;  // Abandon
-                        j = std::move(compile_queue_.front());
-                        compile_queue_.pop_front();
+                        compile_cv_.wait(lk, [&] {
+                            return !compile_queue_.empty() || !xlate_queue_.empty() || quit_.load();
+                        });
+                        // Translations first: the pipelines that need them come after.
+                        if (!xlate_queue_.empty()) {
+                            x = std::move(xlate_queue_.front());
+                            xlate_queue_.pop_front();
+                        } else if (!compile_queue_.empty()) {
+                            j = std::move(compile_queue_.front());
+                            compile_queue_.pop_front();
+                        } else {
+                            return;  // Abandon
+                        }
                     }
-                    BuildPipeline(*j);
+                    if (x) RunXlate(*x);
+                    else BuildPipeline(*j);
                 }
             });
         for (auto& t : compilers_) t.detach();
@@ -9532,6 +9672,16 @@ private:
         one_shot_waits_ = 0;
         desc_reused_ = 0;
         if (new_pipelines_) SavePipelineCache();
+        SaveShaderCache();
+        if (shaders_from_disk_ || shaders_async_ || shader_skips_ || shader_waits_) {
+            LOGI(kTag, "shaders: %llu loaded from the disk cache, %llu translated in the background (%.0f ms), %llu "
+                 "draws skipped while theirs translated, %llu waited for it (last 10 s)",
+                 (unsigned long long)shaders_from_disk_, (unsigned long long)shaders_async_, xlate_ms_,
+                 (unsigned long long)shader_skips_, (unsigned long long)shader_waits_);
+            shaders_from_disk_all_ += shaders_from_disk_;
+            shaders_from_disk_ = shaders_async_ = shader_skips_ = shader_waits_ = 0;
+            xlate_ms_ = 0;
+        }
         new_pipelines_ = 0;
         compile_ms_ = 0;
         fast_draws_ = 0;

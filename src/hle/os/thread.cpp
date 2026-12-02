@@ -406,6 +406,7 @@ void NoteBlocked(bool blocked) {
         // Stutter diagnostics: waits of 4 ms on (deliberate sleeps aside) go to the profiler, which lists the ones
         // that covered a slow frame.
         const char* kind = t->wait_kind.load(std::memory_order_relaxed);
+        if (since) profiler::NoteWait(kind ? kind : "an nn::os wait", now - since);
         if (since && now - since >= 4'000'000 && profiler::Enabled() && !(kind && strcmp(kind, "SleepThread") == 0)) {
             char what[200];
             int len = snprintf(what, sizeof(what), "%s @%llx", kind ? kind : "a wait",
