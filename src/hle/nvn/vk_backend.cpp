@@ -60,7 +60,6 @@
 #include "runtime/runtime.h"
 #include "hle/nvn/layout.h"
 #include "hle/nvn/hud_layout.h"
-#include "hle/os/write_watch.h"
 #include "hle/os/os.h"
 #include "hle/os/write_watch.h"
 #include "hle/nvn/shader/translator.h"
@@ -833,41 +832,14 @@ public:
                              (unsigned long long)dst->addr, src ? src->width : 0, src ? src->height : 0,
                              src ? src->nvn_format : 0, (unsigned long long)c.copy->src.addr,
                              src ? (src->written ? "drawn/uploaded" : "empty") : "no image", (unsigned long long)list_counter_);
-                    // Brightness investigation: copies of small textures (the exposure reader reads a 16x16 R32F
-                    // that nothing we write back holds), the first 40.
-                    if (small_copy_logs_ < 40 && (c.copy->src.tex.width * c.copy->src.tex.height <= 4096 ||
-                                                  c.copy->dst.tex.width * c.copy->dst.tex.height <= 4096)) {
-                        small_copy_logs_++;
-                        LOGI(kTag, "small copy: %dx%d fmt %d flags 0x%x @%llx (%s) -> %dx%d fmt %d flags 0x%x @%llx (%s), "
-                             "copy flags 0x%x", c.copy->src.tex.width, c.copy->src.tex.height, c.copy->src.tex.format,
-                             c.copy->src.tex.flags, (unsigned long long)c.copy->src.addr, src ? "image" : "no image",
-                             c.copy->dst.tex.width, c.copy->dst.tex.height, c.copy->dst.tex.format, c.copy->dst.tex.flags,
-                             (unsigned long long)c.copy->dst.addr, dst ? "image" : "no image", c.flags);
-                    }
                     if (!src || !dst || src == dst) break;
                     Begin();
                     EndRendering();
                     CopyImage(*src, c.copy->src_region, *dst, c.copy->dst_region, c.flags);
                     break;
                 }
-                case CmdType::CopyBufferToTexture:
-                    if (c.copy && small_copy_logs_ < 40 && c.copy->dst.tex.width * c.copy->dst.tex.height <= 4096) {
-                        small_copy_logs_++;
-                        LOGI(kTag, "small buffer-to-texture copy: buffer @%llx -> %dx%d fmt %d flags 0x%x @%llx",
-                             (unsigned long long)c.src_addr, c.copy->dst.tex.width, c.copy->dst.tex.height,
-                             c.copy->dst.tex.format, c.copy->dst.tex.flags, (unsigned long long)c.copy->dst.addr);
-                    }
-                    CopyBufferToTexture(c);
-                    break;
-                case CmdType::CopyTextureToBuffer:
-                    if (c.copy && t2b_logs_ < 40) {
-                        t2b_logs_++;
-                        LOGI(kTag, "texture-to-buffer copy: %dx%d fmt %d @%llx -> buffer @%llx", c.copy->src.tex.width,
-                             c.copy->src.tex.height, c.copy->src.tex.format, (unsigned long long)c.copy->src.addr,
-                             (unsigned long long)c.dst_addr);
-                    }
-                    CopyTextureToBuffer(c);
-                    break;
+                case CmdType::CopyBufferToTexture: CopyBufferToTexture(c); break;
+                case CmdType::CopyTextureToBuffer: CopyTextureToBuffer(c); break;
                 case CmdType::Report: {
                     Begin();
                     Readback rb{0, c.dst_addr, 0, 0, 1, 0, 0};
@@ -5324,19 +5296,9 @@ private:
                 const TextureLayout layout = ComputeLayout(rb.tex);
                 if (layout.levels.empty() || !GuestRangeValid(rb.dst, layout.levels[0].offset + layout.levels[0].size))
                     continue;
-                // Brightness investigation (detailed diagnostic files): who reads the R32F light-adaptation results
-                // written back here (ReportReadWatch). The page is opened before our write and closed after it.
-                const bool watch_reads = rb.tex.format == 10 && rb.row * rb.rows <= 4096 &&
-                                         dsr::GetRuntime().config.detailed_logs;
-                uint8_t* const level_dst = reinterpret_cast<uint8_t*>(rb.dst) + layout.levels[0].offset;
-                if (watch_reads) dsr::hle::os::ReadWatchBeforeWrite(level_dst, layout.levels[0].size);
-                WriteLevelRegion(level_dst, layout.levels[0],
+                WriteLevelRegion(reinterpret_cast<uint8_t*>(rb.dst) + layout.levels[0].offset, layout.levels[0],
                                  layout.linear, 0, 0, 0, uint32_t(rb.row), uint32_t(rb.rows), 1, sl.ptr + rb.off, rb.row,
                                  rb.row * rb.rows);
-                if (watch_reads) {
-                    read_watch_addrs_.insert(uintptr_t(level_dst));
-                    if (!dsr::hle::os::ReadWatchArm(level_dst, layout.levels[0].size)) read_watch_refused_++;
-                }
                 rt_writebacks_++;
                 if (rb.tex.format == 10 && rb.row * rb.rows <= 4096) {  // R32F luminance / exposure (diagnostics)
                     static std::chrono::steady_clock::time_point last;
@@ -5787,14 +5749,8 @@ private:
         }
         dst.written = dst.written || src.written;
         dst.cpu_source = false;
-        // A small texture copied into is written back to game memory too, like a small render target: the game may
-        // read a GPU result from a copy of it on the CPU (the light adaptation: the game's exposure stayed at its
-        // default 1.3 while the adapted value moved 1.0-1.9, and nothing read the render target's own memory, Thor
-        // 17:02 log).
-        if (size_t(dst.width) * size_t(dst.height) <= kWritebackTexels && dst.type == VK_IMAGE_TYPE_2D &&
-            !IsDepthFormat(dst.nvn_format))
-            small_rts_.insert(&dst);
-        // Each kind of copy once (sizes and formats), up to 64 kinds.
+        // Each kind of copy once (sizes and formats), up to 64 kinds (only the first 16 copies were logged: all
+        // start-up screen copies, never the per-frame ones).
         const uint64_t kind = uint64_t(sw) << 48 ^ uint64_t(sh) << 32 ^ uint64_t(dw) << 16 ^ uint64_t(dh) ^
                               uint64_t(src.nvn_format) << 24 ^ uint64_t(dst.nvn_format) << 40;
         if (copy_kinds_.size() < 64 && copy_kinds_.insert(kind).second)
@@ -5848,67 +5804,12 @@ private:
     // setting.
     static constexpr uint64_t kToneMapShaderHash = 0x9ea3c1ced6b87f4cull;
     uint64_t readbacks_done_ = 0, readbacks_recorded_ = 0, rt_writebacks_ = 0, reports_done_ = 0;
-    float tone_exp_min_ = 1e30f, tone_exp_max_ = -1e30f, tone_exp_last_ = 0;  // the game's c3[56].z (report)
-    uint64_t tone_exp_n_ = 0;
-    // Read watch report: accesses to the written-back R32F results, by code address, every 10 s.
-    std::set<uintptr_t> read_watch_addrs_;
-    uint64_t read_watch_refused_ = 0;
-    static std::string CodeLabel(uintptr_t a) {
-        if (!a) return "?";
-        const loader::Module& m = dsr::GetRuntime().main;
-        char buf[160];
-        if (m.base() && m.Contains(a)) {
-            snprintf(buf, sizeof(buf), "main+0x%lx", (unsigned long)(a - m.base()));
-            return buf;
-        }
-        Dl_info info{};
-        if (dladdr(reinterpret_cast<void*>(a), &info) && info.dli_fname) {
-            const char* file = strrchr(info.dli_fname, '/');
-            file = file ? file + 1 : info.dli_fname;
-            snprintf(buf, sizeof(buf), "%s+0x%lx%s%s", file, (unsigned long)(a - uintptr_t(info.dli_fbase)),
-                     info.dli_sname ? " " : "", info.dli_sname ? info.dli_sname : "");
-            return buf;
-        }
-        snprintf(buf, sizeof(buf), "0x%lx", (unsigned long)a);
-        return buf;
-    }
-    void ReportReadWatch() {
-        if (read_watch_addrs_.empty()) return;
-        dsr::hle::os::ReadWatchHit hits[256];
-        uint64_t lost = 0;
-        const size_t n = dsr::hle::os::ReadWatchTake(hits, 256, &lost);
-        std::map<std::tuple<uintptr_t, uintptr_t, bool>, std::pair<int, uintptr_t>> by_code;  // -> count, an address
-        for (size_t i = 0; i < n; i++) {
-            auto& e = by_code[{hits[i].pc, hits[i].lr, hits[i].in_range}];
-            e.first++;
-            e.second = hits[i].addr;
-        }
-        std::string s;
-        for (const auto& [k, v] : by_code) {
-            char b[64];
-            snprintf(b, sizeof(b), " x%d @%lx%s]", v.first, (unsigned long)v.second,
-                     std::get<2>(k) ? "" : " (same page, outside the texture)");
-            s += " [" + CodeLabel(std::get<0>(k)) + " from " + CodeLabel(std::get<1>(k)) + b;
-        }
-        std::string where;
-        for (uintptr_t a : read_watch_addrs_) {
-            char b[32];
-            snprintf(b, sizeof(b), " @%lx", (unsigned long)a);
-            where += b;
-        }
-        LOGI(kTag, "read watch (last 10 s) on the written-back light adaptation results (%zu:%s): %zu reads%s%s%s",
-             read_watch_addrs_.size(), where.c_str(), n, n ? ", by code:" : " (nothing read them)", s.c_str(),
-             read_watch_refused_ ? " | some could not be watched (shared page or no free slot)" : "");
-        read_watch_refused_ = 0;
-        (void)lost;
-    }
     // Small render targets (luminance / exposure textures) are copied back to game memory after each list, in
     // the texture's own layout: on Switch the CPU can read what the GPU rendered straight from memory, and the
     // game computes its auto exposure that way (it stayed at its default without it: too dark).
     static constexpr size_t kWritebackTexels = 64 * 64;
     std::unordered_set<Image*> small_rts_;
     std::unordered_set<uint64_t> copy_kinds_;  // copies logged (CopyImage)
-    int small_copy_logs_ = 0, t2b_logs_ = 0;  // brightness investigation
     uint64_t image_uids_ = 0, stale_writebacks_ = 0;
     void WriteBackSmallTargets() {
         if (small_rts_.empty()) return;
@@ -7231,15 +7132,6 @@ private:
                     // `exposure` setting: the tone-mapping pass's exposure constant (fs c3[56].z) is scaled. The
                     // data gets its own copy (cached uploads are shared between draws).
                     const float exposure = dsr::GetRuntime().config.exposure;
-                    // Brightness investigation: the game's own exposure constant, before the setting, every 10 s.
-                    if (stage == 1 && n == 3 && code.hash == kToneMapShaderHash && size >= 56 * 16 + 12) {
-                        float raw;
-                        memcpy(&raw, src + 56 * 16 + 8, 4);
-                        tone_exp_min_ = std::min(tone_exp_min_, raw);
-                        tone_exp_max_ = std::max(tone_exp_max_, raw);
-                        tone_exp_last_ = raw;
-                        tone_exp_n_++;
-                    }
                     const bool scale_exposure = exposure != 1.0f && stage == 1 && n == 3 &&
                                                 code.hash == kToneMapShaderHash && size >= 56 * 16 + 12;
                     if (scale_exposure) {
@@ -9299,15 +9191,6 @@ private:
             bg_levels_ = bg_dropped_ = 0;
             bg_ms_ = 0;
         }
-        ReportReadWatch();
-        if (tone_exp_n_) {
-            LOGI(kTag, "tone mapping (last 10 s): the game's exposure constant %.4f (%.4f to %.4f over %llu frames), "
-                 "times the exposure setting %.2f", tone_exp_last_, tone_exp_min_, tone_exp_max_,
-                 (unsigned long long)tone_exp_n_, dsr::GetRuntime().config.exposure);
-            tone_exp_n_ = 0;
-            tone_exp_min_ = 1e30f;
-            tone_exp_max_ = -1e30f;
-        }
         if (rt_writebacks_ || reports_done_) {
             LOGI(kTag, "small render targets written back to game memory: %llu (%llu dropped: memory reused); reports "
                  "written: %llu", (unsigned long long)rt_writebacks_, (unsigned long long)stale_writebacks_,
@@ -11258,7 +11141,7 @@ private:
     uint64_t last_video_present_ = 0, video_cadence_[5] = {};
     uint64_t presented_ = 0, drawn_ = 0, list_counter_ = 0, reuploads_ = 0;
     uint64_t image_serial_ = 0;
-    int swapchains_created_ = 0, images_created_ = 0, clear_colors_logged_ = 0, copies_logged_ = 0,
+    int swapchains_created_ = 0, images_created_ = 0, clear_colors_logged_ = 0,
         target_sets_logged_ = 0, shaders_translated_ = 0, shader_failures_logged_ = 0, uploads_ = 0, flushes_ = 0,
         b2t_logged_ = 0, constants_logged_ = 0, handles_logged_ = 0;
     bool logged_first_image_ = false;

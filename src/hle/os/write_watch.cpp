@@ -2,8 +2,6 @@
 #include "hle/os/write_watch.h"
 
 #include <signal.h>
-#include <sys/syscall.h>
-#include <ucontext.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -59,62 +57,8 @@ void Release(size_t i, bool count_fault) {
     }
 }
 
-// ---- read watch (diagnostics): who reads a few small ranges ----
-constexpr int kReadSlots = 16;
-struct ReadSlot {
-    std::atomic<uintptr_t> page{0};  // the protected (PROT_NONE) page, 0 = free
-    uintptr_t lo = 0, hi = 0;        // the watched bytes in it
-};
-ReadSlot g_rslots[kReadSlots];
-constexpr int kReadRecs = 256;
-ReadWatchHit g_rrecs[kReadRecs];
-std::atomic<uint32_t> g_rrec_head{0}, g_rrec_tail{0};
-std::atomic<uint64_t> g_rhits_lost{0};
-bool g_handler_installed = false;
-
-// A fault on a read-watched page: noted (pc, lr, address) and the page made accessible again (until it is armed
-// again). Async-signal-safe.
-bool ReadWatchFault(uintptr_t a, void* ctx) {
-    for (ReadSlot& sl : g_rslots) {
-        const uintptr_t pg = sl.page.load(std::memory_order_acquire);
-        if (!pg || a < pg || a >= pg + g_page) continue;
-        uintptr_t expected = pg;
-        if (sl.page.compare_exchange_strong(expected, 0, std::memory_order_acq_rel))
-            mprotect(reinterpret_cast<void*>(pg), g_page, PROT_READ | PROT_WRITE);
-        if (g_base && pg >= g_base && pg < g_end) {  // the write tracking's view of the page: written (conservative)
-            const size_t i = (pg - g_base) >> g_shift;
-            Release(i, false);
-            g_wepoch[i].store(g_epoch.load(std::memory_order_acquire), std::memory_order_release);
-        }
-        const uint32_t h = g_rrec_head.load(std::memory_order_relaxed);
-        if (h - g_rrec_tail.load(std::memory_order_acquire) < kReadRecs) {
-            ReadWatchHit& r = g_rrecs[h % kReadRecs];
-            r.addr = a;
-            r.in_range = a >= sl.lo && a < sl.hi;
-            r.tid = int(syscall(SYS_gettid));
-#if defined(__aarch64__)
-            const ucontext_t* uc = static_cast<const ucontext_t*>(ctx);
-            r.pc = uc ? uintptr_t(uc->uc_mcontext.pc) : 0;
-            r.lr = uc ? uintptr_t(uc->uc_mcontext.regs[30]) : 0;
-#else
-            (void)ctx;
-            r.pc = r.lr = 0;
-#endif
-            g_rrec_head.store(h + 1, std::memory_order_release);
-        } else {
-            g_rhits_lost.fetch_add(1, std::memory_order_relaxed);
-        }
-        return true;
-    }
-    return false;
-}
-
 void SegvHandler(int sig, siginfo_t* info, void* ctx) {
     const int saved_errno = errno;
-    if (info && ReadWatchFault(reinterpret_cast<uintptr_t>(info->si_addr), ctx)) {
-        errno = saved_errno;
-        return;
-    }
     // A write to a protected page is SEGV_ACCERR; some kernels (a OnePlus 6T's, Android 11) report it as
     // SEGV_MAPERR, for a page not touched before it was protected. The heap is mapped in full, so either code at a
     // heap address is ours to look at (otherwise the game crashed in its first copy into a watched buffer).
@@ -186,11 +130,10 @@ void WatchSetHeap(uintptr_t base, size_t reserve) {
     sa.sa_sigaction = SegvHandler;
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
     sigemptyset(&sa.sa_mask);
-    if (!g_handler_installed && sigaction(SIGSEGV, &sa, &g_old_segv) != 0) {
+    if (sigaction(SIGSEGV, &sa, &g_old_segv) != 0) {
         LOGW(kTag, "geometry write tracking off: the fault handler could not be installed");
         return;
     }
-    g_handler_installed = true;
     g_base = base;
     g_end = base + reserve;
     g_enabled = true;
@@ -262,69 +205,6 @@ void WatchEdges(const void* p, size_t size, WatchEdge out[2], int* n) {
     }
     if (first > a) out[(*n)++] = {0, size_t(first - a)};
     if (a + size > last) out[(*n)++] = {size_t(last - a), size_t(a + size - last)};
-}
-
-bool ReadWatchArm(const void* p, size_t size) {
-    if (!g_handler_installed) {
-        const long ps = sysconf(_SC_PAGESIZE);
-        if (!g_base) {
-            g_page = ps > 0 ? size_t(ps) : 4096;
-            g_shift = 0;
-            while ((size_t(1) << g_shift) < g_page) g_shift++;
-        }
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_sigaction = SegvHandler;
-        sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
-        sigemptyset(&sa.sa_mask);
-        if (sigaction(SIGSEGV, &sa, &g_old_segv) != 0) return false;
-        g_handler_installed = true;
-    }
-    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
-    const uintptr_t pg = a & ~uintptr_t(g_page - 1);
-    if (((a + size - 1) & ~uintptr_t(g_page - 1)) != pg) return false;  // one page only
-    for (ReadSlot& sl : g_rslots)
-        if (sl.page.load(std::memory_order_acquire) == pg) return true;  // already armed
-    for (ReadSlot& sl : g_rslots) {
-        if (sl.page.load(std::memory_order_acquire)) continue;
-        sl.lo = a;
-        sl.hi = a + size;
-        uintptr_t expected = 0;
-        if (!sl.page.compare_exchange_strong(expected, pg, std::memory_order_acq_rel)) continue;
-        if (mprotect(reinterpret_cast<void*>(pg), g_page, PROT_NONE) != 0) {
-            sl.page.store(0, std::memory_order_release);
-            return false;
-        }
-        return true;
-    }
-    return false;
-}
-
-void ReadWatchBeforeWrite(const void* p, size_t size) {
-    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
-    for (ReadSlot& sl : g_rslots) {
-        uintptr_t pg = sl.page.load(std::memory_order_acquire);
-        if (!pg || a + size <= pg || a >= pg + g_page) continue;
-        if (sl.page.compare_exchange_strong(pg, 0, std::memory_order_acq_rel)) {
-            mprotect(reinterpret_cast<void*>(pg), g_page, PROT_READ | PROT_WRITE);
-            if (g_base && pg >= g_base && pg < g_end) {
-                const size_t i = (pg - g_base) >> g_shift;
-                if (g_state[i].load(std::memory_order_acquire) == kWatched)
-                    g_state[i].store(kWritable, std::memory_order_release);
-                g_wepoch[i].store(g_epoch.load(std::memory_order_acquire), std::memory_order_release);
-            }
-        }
-    }
-}
-
-size_t ReadWatchTake(ReadWatchHit* out, size_t max, uint64_t* lost) {
-    size_t n = 0;
-    uint32_t t = g_rrec_tail.load(std::memory_order_relaxed);
-    const uint32_t h = g_rrec_head.load(std::memory_order_acquire);
-    while (t != h && n < max) out[n++] = g_rrecs[t++ % kReadRecs];
-    g_rrec_tail.store(h, std::memory_order_release);  // the rest is dropped
-    *lost = g_rhits_lost.exchange(0, std::memory_order_relaxed) + (h - t);
-    return n;
 }
 
 WatchStats WatchTakeStats() {

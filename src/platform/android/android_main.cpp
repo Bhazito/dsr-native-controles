@@ -519,8 +519,8 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                     "# gamma: extra display gamma on top of the in-game brightness (1.0 = as the game draws it;\n"
                     "# 1.2 - 1.6 lifts dark areas)\n"
                     "gamma = %.2f\n"
-                    "# exposure: scales the scene's exposure before tone mapping (default 1.37; 1.0 = exactly as the\n"
-                    "# game draws it; higher is brighter)\n"
+                    "# exposure: scales the scene's exposure before tone mapping (default 1.0 = exactly as the game\n"
+                    "# draws it, with its own light adaptation; higher is brighter)\n"
                     "exposure = %.2f\n"
                     "# pin_render_thread: 1 = keep the render thread on the fastest CPU core (was slower on an\n"
                     "# 8 Gen 2: the GPU then waited; 0 = let Android choose)\n"
@@ -533,7 +533,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                     "audio_smooth = 0\n"
                     PRESENT_MODE_HELP
                     "present_mode = fifo\n"
-                    "settings_version = 2\n"
+                    "settings_version = 3\n"
                     FACE_BUTTONS_HELP
                     "face_buttons = label\n"
                     "# lrz_workaround: 1 = refresh depth buffers written by shaders before reuse (experiment, off)\n"
@@ -706,6 +706,15 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                     LOGI(kTag, "settings: present_mode mailbox -> fifo (the new default) in %s", path.c_str());
                 }
             }
+        }
+        // Version 3: the exposure default went from 1.37 back to 1.0. 1.37 made up for the game's light adaptation,
+        // which never worked (its read-back command list was dropped before the game called it); now that it
+        // works, 1.37 on top of it is too bright. Every file's exposure goes back to 1.0, once.
+        if (settings_version < 3) {
+            cfg->exposure = 1.0f;
+            SaveSetting(path, "exposure", "1.00");
+            SaveSetting(path, "settings_version", "3");
+            LOGI(kTag, "settings: exposure reset to 1.00 (the new default) in %s", path.c_str());
         }
         // Settings added since the file was written are appended with their defaults, so they can be found.
         if (!have_present_mode)

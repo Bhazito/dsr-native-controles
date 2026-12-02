@@ -522,8 +522,9 @@ public final class SettingsMenu {
         choice("aspect_ratio", Strings.t("aspect_t"), Strings.t("aspect_n"),
                 new String[] {"16:9", "auto", "4:3", "21:9"},
                 new String[] {"16:9 " + Strings.t("default_mark"), Strings.t("aspect_fill"), "4:3", "21:9"}, "16:9");
-        choice("exposure", Strings.t("bright_t"), Strings.t("changes_now"), new String[] {"1.0", "1.37", "1.7"},
-                new String[] {Strings.t("bright_orig"), Strings.t("bright_def"), Strings.t("bright_more")}, "1.37");
+        // The game's own light adaptation works now (it never did before: 1.37 made up for it), so 1.0 is the default.
+        choice("exposure", Strings.t("bright_t"), Strings.t("changes_now"), new String[] {"1.0", "1.37"},
+                new String[] {Strings.t("bright_def"), Strings.t("bright_more")}, "1.0");
         choice("fps_counter", Strings.t("fpscounter_t"), Strings.t("fpscounter_n") + " " + Strings.t("fpsgraph_n") + " "
                         + Strings.t("changes_now"), new String[] {"0", "1", "2"},
                 new String[] {Strings.t("off"), Strings.t("fps_simple"), Strings.t("fps_detailed")}, "0");

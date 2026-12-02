@@ -544,8 +544,6 @@ final class Strings {
                 "在屏幕顶部显示帧率。由 Android 绘制在游戏之上，不会占用帧数。", "在螢幕頂端顯示影格率。由 Android 繪製於遊戲上層，不會占用影格。");
         put("bright_t", "Brightness", "Luminosité", "Helligkeit", "Luminosità", "Brillo", "Brilho", "Яркость", "明るさ",
                 "밝기", "亮度", "亮度");
-        put("bright_orig", "Original", "Originale", "Original", "Originale", "Original", "Original", "Исходная",
-                "オリジナル", "원본", "原始", "原始");
         put("bright_def", "Default", "Par défaut", "Standard", "Predefinita", "Predeterminado", "Padrão",
                 "По умолчанию", "既定", "기본값", "默认", "預設");
         put("bright_more", "Brighter", "Plus clair", "Heller", "Più luminosa", "Más brillo", "Mais claro", "Ярче",
