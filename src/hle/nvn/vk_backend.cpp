@@ -441,7 +441,12 @@ VkFormat BcDecodedFormat(int f) {
 // (settings bc_astc, experimental; encoder from pull request #47 by fernanfez00) as ASTC: BC1 / BC3 as RGBA, BC5 as
 // luminance + alpha (dual plane), with astc_block x astc_block blocks.
 enum class BcTo : uint8_t { Decoded, Etc2, Etc2Rgba8, Astc, AstcLa };
-int AstcBlock() { return AstcBlockDim(dsr::GetRuntime().config.astc_block); }
+// astc_block applies to bc_astc's encoder; BC1 rewritten as ASTC (bc1_astc) is always 4x4.
+int AstcBlock() {
+    const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+    return c.bc_astc ? AstcBlockDim(c.astc_block) : 4;
+}
+bool IsBc1Format(int f) { return f == 65 || f == 66 || f == 69 || f == 70; }
 VkFormat AstcFormat(int block, bool srgb) {
     switch (block) {
         case 6: return srgb ? VK_FORMAT_ASTC_6x6_SRGB_BLOCK : VK_FORMAT_ASTC_6x6_UNORM_BLOCK;
@@ -3768,6 +3773,13 @@ private:
             const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
             if ((p.optimalTilingFeatures & need) == need) return to;
         }
+        // bc1_astc: BC1 rewritten as ASTC 4x4 block for block (no encoding search; see TranscodeBc1ToAstc4x4).
+        if (c.bc1_astc && IsBc1Format(nvn_format) && features_.textureCompressionASTC_LDR) {
+            VkFormatProperties p;
+            vkGetPhysicalDeviceFormatProperties(phys_, ConvertedFormat(nvn_format, BcTo::Astc, 4), &p);
+            const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+            if ((p.optimalTilingFeatures & need) == need) return BcTo::Astc;
+        }
         if (!features_.textureCompressionETC2 || !c.bc_etc2) return BcTo::Decoded;
         BcTo to = BcTo::Decoded;
         if (IsEtcEncodable(nvn_format)) to = BcTo::Etc2;
@@ -3815,6 +3827,8 @@ private:
                 LOGI(kTag, "NVN format %d (block-compressed) not supported by the GPU: %s on upload (Vulkan format %d)",
                      nvn_format,
                      to == BcTo::Decoded ? "decoded"
+                     : to == BcTo::Astc && IsBc1Format(nvn_format) && !dsr::GetRuntime().config.bc_astc
+                         ? "rewritten as ASTC 4x4 (bc1_astc, block for block)"
                      : to == BcTo::Astc  ? (AstcBlock() > 4 ? "re-encoded as ASTC (world textures at the astc_block size, "
                                                              "the HUD, text and small textures 4x4)"
                                                            : "re-encoded as ASTC 4x4")
@@ -4267,6 +4281,9 @@ private:
     uint64_t bc_disk_hits_ = 0;  // levels read back from the texture disk cache (tex_disk_cache.h)
     double bc_disk_ms_ = 0;      // time those reads took (they run on the render thread)
 
+    // BC1 to ASTC 4x4: a block-for-block rewrite (TranscodeBc1ToAstc4x4) about as fast as a plain decode, so it is
+    // neither cached (memory or disk) nor deferred to the background with a quick preview.
+    static bool DirectBc1(const BcJob& j) { return j.kind == BcKind::BC1 && j.to == BcTo::Astc && AstcBlockDim(j.astc) == 4; }
     // Converts rows [k.row0, k.row0 + k.rows) of one slice of job `j` (quick: the preview encode).
     static void ConvertTask(const BcJob& j, const BcTask& k, bool quick) {
         thread_local std::vector<uint8_t> rgba;
@@ -4292,6 +4309,11 @@ private:
                     EncodeEtc2Rgba8(out + size_t(k.row0) * size_t(bxn) * 16, rgba.data(), j.w, hh, 1, quick);
                 break;
             case BcTo::Astc:
+                if (DirectBc1(j)) {  // BC1 at 4x4: rewritten block for block
+                    TranscodeBc1ToAstc4x4(out + size_t(k.row0) * size_t(bxn) * 16, blocks, j.bx, bxn, (hh + 3) / 4,
+                                          j.punch);
+                    break;
+                }
                 rgba.resize(size_t(j.w) * size_t(hh) * 4);
                 BcDecode(j.kind, blocks, j.bx, k.rows, rgba.data(), j.w, hh);
                 EncodeAstc(out + size_t(y0 / ab) * size_t(abx) * 16, rgba.data(), j.w, hh, 1, ab, quick);
@@ -4624,7 +4646,7 @@ private:
                               int(l.row_bytes / std::max(1, fi.bytes_per_block)), int(l.rows), w, h, l.depth,
                               stream_ptr_ + off, out_bytes, 0, img.astc_block};
                     bool cached = false;
-                    if (img.bc_to != BcTo::Decoded) {
+                    if (img.bc_to != BcTo::Decoded && !DirectBc1(job)) {
                         job.key = HashStep(Fnv(blocks, n), uint64_t(img.nvn_format) << 48 ^ uint64_t(w) << 24 ^
                                                                uint64_t(h) ^ uint64_t(l.depth) << 40 ^
                                                                uint64_t(img.bc_to) << 56 ^ uint64_t(img.astc_block) << 60) | 1;
@@ -4675,7 +4697,8 @@ private:
         bool deferred = false;
         if (img.bc_to != BcTo::Decoded && !bc_jobs_.empty() && !capture_active_) {
             size_t texels = 0;
-            for (const BcJob& j : bc_jobs_) texels += size_t(j.w) * size_t(j.h) * size_t(j.depth);
+            for (const BcJob& j : bc_jobs_)
+                if (!DirectBc1(j)) texels += size_t(j.w) * size_t(j.h) * size_t(j.depth);
             if (texels >= kBgTexels) {
                 DeferBcJobs(img, regions);
                 deferred = true;

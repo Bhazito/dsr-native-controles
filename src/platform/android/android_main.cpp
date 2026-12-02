@@ -627,6 +627,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "bc3_etc2")) cfg->bc3_etc2 = v != 0;
             else if (!strcmp(key, "tex_cache_mb")) cfg->tex_cache_mb = std::clamp(v, 0, 4096);
             else if (!strcmp(key, "bc_astc")) cfg->bc_astc = v != 0;
+            else if (!strcmp(key, "bc1_astc")) cfg->bc1_astc = v != 0;
             else if (!strcmp(key, "astc_block")) cfg->astc_block = v == 6 || v == 8 ? v : 4;
             else if (!strcmp(key, "mali_bc")) cfg->mali_bc = v == 1 || v == 2 ? v : 0;
             else if (!strcmp(key, "aspect_ratio")) {
@@ -815,9 +816,9 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
          cfg->hole_test);
     // The newer graphics settings (one line, so a report shows what was tried).
     LOGI(kTag, "settings: sharp_hud %d, fsr %d (half %d), fxaa %d, shadow_quality %d, anisotropy %d, skip_hidden %d, skip_prepass %d, "
-         "bc_astc %d, astc_block %d, mali_bc %d, bc3_etc2 %d, tex_cache_mb %d, geo_cache_mb %d, geo_watch %d, performance_mode %d, late_depth %d",
+         "bc_astc %d, bc1_astc %d, astc_block %d, mali_bc %d, bc3_etc2 %d, tex_cache_mb %d, geo_cache_mb %d, geo_watch %d, performance_mode %d, late_depth %d",
          int(cfg->sharp_hud), int(cfg->fsr), int(cfg->fsr_half), cfg->fxaa, cfg->shadow_quality, cfg->anisotropy, cfg->skip_hidden,
-         int(cfg->skip_prepass), int(cfg->bc_astc), cfg->astc_block, cfg->mali_bc, int(cfg->bc3_etc2), cfg->tex_cache_mb, cfg->geo_cache_mb, int(cfg->geo_watch),
+         int(cfg->skip_prepass), int(cfg->bc_astc), int(cfg->bc1_astc), cfg->astc_block, cfg->mali_bc, int(cfg->bc3_etc2), cfg->tex_cache_mb, cfg->geo_cache_mb, int(cfg->geo_watch),
          int(cfg->performance_mode), int(cfg->late_depth));
     LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d, depth_discard %d, pvr_safe %d",
          cfg->cpu_scaling, cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu), int(cfg->depth_discard),

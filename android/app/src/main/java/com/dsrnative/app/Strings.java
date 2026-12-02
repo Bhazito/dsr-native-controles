@@ -302,6 +302,22 @@ final class Strings {
         put("malibc_2", "Off (always convert)", "Désactivé (toujours convertir)", "Aus (immer umwandeln)",
                 "Disattivato (converti sempre)", "Desactivado (convertir siempre)", "Desligado (sempre converter)",
                 "Выкл (всегда преобразовывать)", "オフ (常に変換)", "끄기 (항상 변환)", "关闭（始终转换）", "關閉（一律轉換）");
+        put("bc1a_t", "Fast ASTC for BC1 textures", "ASTC rapide pour les textures BC1", "Schnelles ASTC für BC1-Texturen",
+                "ASTC veloce per le texture BC1", "ASTC rápido para texturas BC1", "ASTC rápido para texturas BC1",
+                "Быстрый ASTC для текстур BC1", "BC1 テクスチャの高速 ASTC", "BC1 텍스처용 빠른 ASTC", "BC1 纹理快速 ASTC",
+                "BC1 紋理快速 ASTC");
+        put("bc1a_n",
+                "For GPUs without BC textures but with ASTC (Mali): BC1 textures are rewritten as ASTC 4x4 with the same colours, about 100 times less CPU work than the ETC2 encode, but twice ETC2's GPU memory. Off: ETC2 as before.",
+                "Pour les GPU sans textures BC mais avec ASTC (Mali) : les textures BC1 sont réécrites en ASTC 4x4 avec les mêmes couleurs, environ 100 fois moins de travail CPU que l'encodage ETC2, mais deux fois la mémoire GPU de l'ETC2. Désactivé : ETC2 comme avant.",
+                "Für GPUs ohne BC-Texturen, aber mit ASTC (Mali): BC1-Texturen werden mit denselben Farben als ASTC 4x4 umgeschrieben, etwa 100-mal weniger CPU-Arbeit als die ETC2-Kodierung, aber doppelt so viel GPU-Speicher wie ETC2. Aus: ETC2 wie bisher.",
+                "Per GPU senza texture BC ma con ASTC (Mali): le texture BC1 vengono riscritte in ASTC 4x4 con gli stessi colori, circa 100 volte meno lavoro della CPU rispetto alla codifica ETC2, ma il doppio della memoria GPU di ETC2. Disattivato: ETC2 come prima.",
+                "Para GPU sin texturas BC pero con ASTC (Mali): las texturas BC1 se reescriben como ASTC 4x4 con los mismos colores, unas 100 veces menos trabajo de CPU que la codificación ETC2, pero el doble de memoria de GPU que ETC2. Desactivado: ETC2 como antes.",
+                "Para GPUs sem texturas BC mas com ASTC (Mali): as texturas BC1 são reescritas como ASTC 4x4 com as mesmas cores, cerca de 100 vezes menos trabalho de CPU que a codificação ETC2, mas o dobro da memória de GPU do ETC2. Desligado: ETC2 como antes.",
+                "Для GPU без текстур BC, но с ASTC (Mali): текстуры BC1 переписываются в ASTC 4x4 с теми же цветами — примерно в 100 раз меньше работы ЦП, чем кодирование ETC2, но вдвое больше видеопамяти, чем ETC2. Выкл: ETC2, как раньше.",
+                "BC テクスチャ非対応で ASTC 対応の GPU (Mali) 向け: BC1 テクスチャを同じ色のまま ASTC 4x4 に書き換えます。ETC2 エンコードより CPU 負荷が約 100 分の 1 ですが、GPU メモリは ETC2 の 2 倍です。オフ: 従来どおり ETC2。",
+                "BC 텍스처는 없지만 ASTC를 지원하는 GPU(Mali)용: BC1 텍스처를 같은 색 그대로 ASTC 4x4로 다시 씁니다. ETC2 인코딩보다 CPU 작업이 약 100분의 1이지만 GPU 메모리는 ETC2의 두 배입니다. 끄기: 기존처럼 ETC2.",
+                "适用于不支持 BC 纹理但支持 ASTC 的 GPU（Mali）：BC1 纹理以相同颜色改写为 ASTC 4x4，CPU 工作量约为 ETC2 编码的百分之一，但 GPU 内存是 ETC2 的两倍。关闭：照旧使用 ETC2。",
+                "適用於不支援 BC 紋理但支援 ASTC 的 GPU（Mali）：BC1 紋理以相同顏色改寫為 ASTC 4x4，CPU 工作量約為 ETC2 編碼的百分之一，但 GPU 記憶體是 ETC2 的兩倍。關閉：照舊使用 ETC2。");
         put("astc_t",
                 "ASTC textures",
                 "Textures ASTC",

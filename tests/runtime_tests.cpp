@@ -627,6 +627,53 @@ static void TestAbi() {
 // BC -> ETC2 re-encoding (GPUs without BC): blocks decode back close to the source (spec decoder), cut-out alpha is
 // kept exactly in the punch-through format (no individual mode there), and the work pool runs every task once.
 // ASTC encoder tests from pull request #47 (fernanfez00).
+// BC1 rewritten as ASTC 4x4 (TranscodeBc1ToAstc4x4): four-colour blocks match the BC1 decode within the
+// thirds' rounding; three-colour blocks go through the encoder (cut-outs stay transparent with punch-through,
+// index 3 stays opaque black without).
+static void TestBc1ToAstc() {
+    using namespace dsr::hle::nvn;
+    const int W = 37, H = 29, BXN = (W + 3) / 4, BYN = (H + 3) / 4, STRIDE = BXN + 2;  // padded source rows
+    uint32_t seed = 5;
+    auto rnd = [&] { return (seed = seed * 1103515245u + 12345u) >> 16; };
+    std::vector<uint8_t> bc(size_t(STRIDE) * BYN * 8);
+    for (int b = 0; b < STRIDE * BYN; b++) {
+        uint16_t c0 = uint16_t(rnd()), c1 = uint16_t(rnd());
+        if (b % 5 != 0 && c0 <= c1) std::swap(c0, c1), c0 = c0 == c1 ? uint16_t(c0 | 1) : c0, c1 = c0 == c1 ? 0 : c1;
+        if (b % 5 == 0 && c0 > c1) std::swap(c0, c1);  // every fifth block: three-colour mode
+        const uint32_t idx = rnd() | rnd() << 16;
+        uint8_t* p = &bc[size_t(b) * 8];
+        p[0] = uint8_t(c0), p[1] = uint8_t(c0 >> 8), p[2] = uint8_t(c1), p[3] = uint8_t(c1 >> 8);
+        memcpy(p + 4, &idx, 4);
+    }
+    for (int punch = 0; punch < 2; punch++) {
+        std::vector<uint8_t> out(size_t(BXN) * BYN * 16), ref(size_t(STRIDE) * 4 * size_t(BYN) * 4 * 4);
+        const size_t encoded = TranscodeBc1ToAstc4x4(out.data(), bc.data(), STRIDE, BXN, BYN, punch != 0);
+        CHECK(encoded > 0 && encoded < size_t(BXN) * BYN / 3);
+        BcDecode(BcKind::BC1, bc.data(), STRIDE, BYN, ref.data(), STRIDE * 4, BYN * 4);
+        int max4 = 0;
+        bool ok = true;
+        for (int by = 0; by < BYN; by++)
+            for (int bx = 0; bx < BXN; bx++) {
+                const uint8_t* s = &bc[(size_t(by) * STRIDE + bx) * 8];
+                const bool four = (s[0] | s[1] << 8) > (s[2] | s[3] << 8);
+                uint8_t d[16][4];
+                ok = ok && DecodeAstc4x4Block(&out[(size_t(by) * BXN + bx) * 16], d);
+                for (int t = 0; t < 16; t++) {
+                    const uint8_t* r = &ref[((size_t(by) * 4 + t / 4) * STRIDE * 4 + bx * 4 + t % 4) * 4];
+                    if (four) {
+                        for (int c = 0; c < 3; c++) max4 = std::max(max4, std::abs(int(d[t][c]) - int(r[c])));
+                        ok = ok && d[t][3] == 255;
+                    } else {
+                        const int ri = (s[4 + t / 4] >> (2 * (t % 4))) & 3;
+                        if (ri == 3) ok = ok && (punch ? d[t][3] < 64 : d[t][3] == 255);
+                    }
+                }
+            }
+        CHECK(ok);
+        CHECK(max4 <= 3);
+    }
+}
+
 static void TestAstcEncode() {
     using namespace dsr::hle::nvn;
     CHECK(IsAstcEncodable(65) && IsAstcEncodable(72) && !IsAstcEncodable(73) && IsAstcEncodable(77) && IsAstcEncodable(78) && !IsAstcEncodable(79));
@@ -1302,6 +1349,7 @@ int main() {
         {"block_linear", TestBlockLinear},
         {"etc_encode", TestEtcEncode},
         {"astc_encode", TestAstcEncode},
+        {"bc1_to_astc", TestBc1ToAstc},
         {"astc_block_sizes", TestAstcBlockSizes},
         {"bc7_bc6h", TestBc7Bc6h},
         {"guest_range_after_destroy", TestGuestRangeAfterDestroy},
