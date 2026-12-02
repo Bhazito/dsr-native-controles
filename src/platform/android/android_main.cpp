@@ -447,6 +447,9 @@ std::string g_custom_game_dir;  // settings.txt `game_dir`: a game folder the pl
     "# stick (a camera stick appears where you touch).\n"
 #define TOUCH_DEFAULTS "touch_controls = 1\ntouch_opacity = 0.7\ntouch_camera_speed = 1.0\ntouch_camera_invert = 0\n"
 
+#define DEPTH_DISCARD_HELP                                                                                \
+    "# depth_discard: 1 = a render pass's depth is not written back to memory when nothing reads it afterwards\n" \
+    "# (learned while playing; less memory traffic on Mali and Adreno). 0 = always written back\n"
 #define PVR_SAFE_HELP                                                                                     \
     "# pvr_safe (experimental, for PowerVR GPUs that crash at the first frame): 1 = plainer shaders (no debug\n" \
     "# names, no invariant position, variables zeroed by plain writes), no pipeline cache, and the first\n"     \
@@ -558,6 +561,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                     BC_ENABLER_HELP
                     "bc_enabler = 1\n"
                     PVR_SAFE_HELP "pvr_safe = 0\n"
+                    DEPTH_DISCARD_HELP "depth_discard = 1\n"
                     TOUCH_HELP TOUCH_DEFAULTS
                     ASPECT_HELP "aspect_ratio = 16:9\n",
                     cfg->target_fps, cfg->async_pipelines ? 1 : 0, cfg->auto_capture ? 1 : 0, cfg->profile ? 1 : 0,
@@ -569,7 +573,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
         }
     } else {
         bool have_present_mode = false, have_face_buttons = false, have_gpu_driver = false, have_bc_enabler = false;
-        bool have_touch = false, have_aspect = false, have_pvr_safe = false;
+        bool have_touch = false, have_aspect = false, have_pvr_safe = false, have_depth_discard = false;
         int settings_version = 1;
         char line[256];
         while (fgets(line, sizeof(line), f)) {
@@ -677,7 +681,10 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 have_present_mode = true;
             } else if (!strcmp(key, "settings_version")) settings_version = v;
             else if (!strcmp(key, "mali_barriers")) cfg->mali_barriers = v != 0;
-            else if (!strcmp(key, "pvr_safe")) {
+            else if (!strcmp(key, "depth_discard")) {
+                cfg->depth_discard = v != 0;
+                have_depth_discard = true;
+            } else if (!strcmp(key, "pvr_safe")) {
                 cfg->pvr_safe = v != 0;
                 have_pvr_safe = true;
             }
@@ -769,6 +776,12 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 fclose(w);
                 LOGI(kTag, "settings: added gpu_driver to %s", path.c_str());
             }
+        if (!have_depth_discard)
+            if (FILE* w = fopen(path.c_str(), "a")) {
+                fputs("\n" DEPTH_DISCARD_HELP "depth_discard = 1\n", w);
+                fclose(w);
+                LOGI(kTag, "settings: added depth_discard to %s", path.c_str());
+            }
         if (!have_pvr_safe)
             if (FILE* w = fopen(path.c_str(), "a")) {
                 fputs("\n" PVR_SAFE_HELP "pvr_safe = 0\n", w);
@@ -797,8 +810,9 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
          int(cfg->sharp_hud), int(cfg->fsr), int(cfg->fsr_half), cfg->fxaa, cfg->shadow_quality, cfg->anisotropy, cfg->skip_hidden,
          int(cfg->skip_prepass), int(cfg->bc_astc), cfg->astc_block, cfg->mali_bc, int(cfg->bc3_etc2), cfg->tex_cache_mb, cfg->geo_cache_mb, int(cfg->geo_watch),
          int(cfg->performance_mode), int(cfg->late_depth));
-    LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d", cfg->cpu_scaling,
-         cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu));
+    LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d, depth_discard %d, pvr_safe %d",
+         cfg->cpu_scaling, cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu), int(cfg->depth_discard),
+         int(cfg->pvr_safe));
     if (!g_custom_game_dir.empty()) LOGI(kTag, "settings: game_dir %s", g_custom_game_dir.c_str());
     LOGI(kTag, "settings: touch controls %s, opacity %.2f, camera speed %.2f%s", g_touch.enabled ? "on" : "off",
          g_touch.opacity, g_touch.camera_speed, g_touch.camera_invert ? ", camera inverted" : "");

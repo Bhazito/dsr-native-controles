@@ -617,6 +617,10 @@ struct Image {
     int mip_skip = 0;
     // Depth written by a fragment shader (gl_FragDepth) since the image was last attached: see LrzTouch.
     bool depth_exported = false;
+    // depth_discard: the depth this image's last pass left, until its next use shows whether it was needed (0 = none
+    // pending); store_dropped: that pass did not store it (predicted unneeded).
+    uint64_t store_key = 0;
+    bool store_dropped = false;
     // Ever had depth written by a fragment shader (gl_FragDepth): depth tests against it are done in the shader.
     bool fragdepth_written = false;
     BcKind bc = BcKind::None;  // block-compressed texture converted on upload (GPU without BC support)
@@ -1632,6 +1636,7 @@ public:
         if (Lost() || !EnsureDevice()) return;
         hud_menu_seen_ = false;
         marker_follow_ = 99;
+        depth_pass_ord_.clear();
         frame_world_draws_ = 0;
         hud_prev_group_ = -1;
         hud_prev_vs_ = 0;
@@ -5556,6 +5561,8 @@ private:
         });
     }
     void Transition(Image& img, VkImageLayout to) {
+        // Sampled, copied, cleared by a command...: anything but a pass on it reads (or may read) the depth left.
+        if (img.store_key && to != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) DepthStoreUsed(img, true);
         if (img.clear_pending) FlushClear(img);
         if (img.layout == to) return;
         RawBarrier(img.image, img.aspect, img.layout, to, uint32_t(img.levels), uint32_t(img.layers));
@@ -6126,6 +6133,56 @@ private:
     }
     bool load_skip_ = true;
     uint64_t loads_skipped_ = 0;
+    // ---- depth_discard: depth not stored when nothing reads it --------------------------------------------------
+    // A pass stores its depth when it ends (on a tile-based GPU: every tile written out, 3.7 MB at 1280x720 D24S8).
+    // Often nothing reads it: the next pass on the image clears it. Whether one does is only known at that next use,
+    // long after the pass's store op was recorded, so it is learned: each pass on a depth image is a slot (the image,
+    // and which of its passes this frame); a slot whose depth went unread 30 frames in a row is not stored. A slot
+    // whose dropped depth turns out to be read (a sample, a copy, a pass that loads it) is stored from then on
+    // (that frame's depth there was lost: at most one wrong frame per slot).
+    struct DepthSlot {
+        uint32_t unneeded_run = 0;
+        bool never = false;
+    };
+    std::unordered_map<uint64_t, DepthSlot> depth_slots_;
+    std::unordered_map<uint64_t, uint32_t> depth_pass_ord_;  // image serial -> its passes this frame
+    uint64_t depth_stores_ = 0, depth_unneeded_ = 0, depth_dropped_ = 0, depth_mispredicted_ = 0;
+    double depth_dropped_mb_ = 0, depth_unneeded_mb_ = 0;
+    static double DepthMb(const Image& img) { return double(img.width) * img.height * 4.0 / (1024.0 * 1024.0); }
+    void DepthStoreUsed(Image& img, bool needed) {
+        DepthSlot& sl = depth_slots_[img.store_key];
+        if (needed) {
+            if (img.store_dropped) {
+                sl.never = true;
+                depth_mispredicted_++;
+                LOGW(kTag, "depth_discard: the depth of a %dx%d pass was not stored but then read: that pass stores it "
+                           "from now on", img.width, img.height);
+            }
+            sl.unneeded_run = 0;
+        } else {
+            if (sl.unneeded_run < 1000000) sl.unneeded_run++;
+            depth_unneeded_++;
+            depth_unneeded_mb_ += DepthMb(img);
+        }
+        img.store_key = 0;
+        img.store_dropped = false;
+    }
+    VkAttachmentStoreOp DepthStoreOp(Image& depth) {
+        const uint32_t ord = std::min<uint32_t>(depth_pass_ord_[depth.serial]++, 255);
+        const uint64_t key = (depth.serial << 8 | ord) + 1;
+        depth.store_key = key;
+        depth.store_dropped = false;
+        depth_stores_++;
+        if (!dsr::GetRuntime().config.depth_discard || capture_active_ || depth.depth_exported)
+            return VK_ATTACHMENT_STORE_OP_STORE;
+        auto it = depth_slots_.find(key);
+        if (it == depth_slots_.end() || it->second.never || it->second.unneeded_run < 30)
+            return VK_ATTACHMENT_STORE_OP_STORE;
+        depth.store_dropped = true;
+        depth_dropped_++;
+        depth_dropped_mb_ += DepthMb(depth);
+        return VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    }
 
     bool EnsureRendering(const std::vector<Image*>& colors, Image* depth, VkExtent2D* extent) {
         std::vector<uint64_t>& key = scratch_rendering_key_;
@@ -6278,6 +6335,9 @@ private:
                 da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
                 da.clearValue = depth->clear_value;
             }
+            // depth_discard: the depth the last pass on this image left: needed if this pass loads it.
+            if (depth->store_key) DepthStoreUsed(*depth, da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
+            da.storeOp = DepthStoreOp(*depth);
             NoteWritten(depth);
             depth->written = true;
             depth->cpu_source = false;
@@ -7007,6 +7067,7 @@ private:
                     Image* copy = SampledCopy(*img, bt.texture);
                     if (copy) img = copy;
                 }
+                if (img->store_key) DepthStoreUsed(*img, true);  // read as a texture
                 if (depth == img) {
                     // Sampling the bound depth buffer (soft particles, fog): read a snapshot copy instead.
                     img = DepthSnapshot(*depth, st_.rts[size_t(st_.num_rt)]);
@@ -9254,6 +9315,17 @@ private:
                  top.c_str());
             resumed_passes_.clear();
         }
+        if (depth_stores_) {
+            LOGI(kTag, "depth_discard (last 10 s): %llu depth stores, %llu went unread by what came next (%.0f MB); "
+                 "%llu not stored (%.0f MB of writes saved)%s, %llu read after all%s",
+                 (unsigned long long)depth_stores_, (unsigned long long)depth_unneeded_, depth_unneeded_mb_,
+                 (unsigned long long)depth_dropped_, depth_dropped_mb_,
+                 dsr::GetRuntime().config.depth_discard ? "" : " (depth_discard off)",
+                 (unsigned long long)depth_mispredicted_, depth_slots_.size() > 4096 ? ", slots reset" : "");
+            if (depth_slots_.size() > 4096) depth_slots_.clear();  // images come and go (areas)
+            depth_stores_ = depth_unneeded_ = depth_dropped_ = depth_mispredicted_ = 0;
+            depth_dropped_mb_ = depth_unneeded_mb_ = 0;
+        }
         if (load_skip_ && loads_skipped_) {
             LOGI(kTag, "render target loads skipped (passes whose first draw overwrites them): %llu",
                  (unsigned long long)loads_skipped_);
@@ -9398,7 +9470,8 @@ private:
         }
     }
     VkRenderPass MakeRenderPass(const VkFormat* colors, uint32_t ncolors, VkFormat depth, VkFormat stencil_hint,
-                                const VkAttachmentLoadOp* color_load, VkAttachmentLoadOp depth_load) {
+                                const VkAttachmentLoadOp* color_load, VkAttachmentLoadOp depth_load,
+                                VkAttachmentStoreOp depth_store = VK_ATTACHMENT_STORE_OP_STORE) {
         std::vector<uint32_t> key;
         for (uint32_t i = 0; i < ncolors; i++) {
             key.push_back(uint32_t(colors[i]));
@@ -9407,6 +9480,7 @@ private:
         key.push_back(0xffffffffu);
         key.push_back(uint32_t(depth));
         key.push_back(uint32_t(depth_load));
+        key.push_back(uint32_t(depth_store));
         // The stencil hint decides the depth attachment's stencil load/store: two passes differing only in it need
         // two render passes (it was missing from the key; fix from PR #73 by Dann-os3d).
         key.push_back(uint32_t(stencil_hint));
@@ -9437,10 +9511,10 @@ private:
             a.format = depth;
             a.samples = VK_SAMPLE_COUNT_1_BIT;
             a.loadOp = depth_load;
-            a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            a.storeOp = depth_store;
             const bool stencil = stencil_hint != VK_FORMAT_UNDEFINED;
             a.stencilLoadOp = stencil ? depth_load : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-            a.stencilStoreOp = stencil ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            a.stencilStoreOp = stencil ? depth_store : VK_ATTACHMENT_STORE_OP_DONT_CARE;
             a.initialLayout = a.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             dref = {uint32_t(att.size()), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
             att.push_back(a);
@@ -9490,7 +9564,8 @@ private:
             views[nviews++] = bp.depth.imageView;
         }
         VkRenderPass rp = MakeRenderPass(colors, bp.count, dfmt, bp.has_stencil ? dfmt : VK_FORMAT_UNDEFINED, loads,
-                                         ds ? bp.depth.loadOp : VK_ATTACHMENT_LOAD_OP_LOAD);
+                                         ds ? bp.depth.loadOp : VK_ATTACHMENT_LOAD_OP_LOAD,
+                                         ds ? bp.depth.storeOp : VK_ATTACHMENT_STORE_OP_STORE);
         if (!rp) {
             LogOnce("framebuffer", "no render pass object");
             return;

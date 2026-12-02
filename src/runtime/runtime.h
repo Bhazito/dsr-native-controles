@@ -153,6 +153,10 @@ struct RuntimeConfig {
     // pvr_safe = 1 (settings.txt): plainer SPIR-V (dsr::spv::g_safe_spirv), no pipeline cache, the first pipelines
     // logged as they are built. For PowerVR drivers that crash compiling the first pipeline.
     bool pvr_safe = false;
+    // depth_discard = 1 (settings.txt, default): a pass's depth is not stored when what comes next never reads it
+    // (learned per pass over 30 frames; see vk_backend DepthStoreOp). Saves tile-based GPUs (Mali, Adreno) memory
+    // writes. 0 = always stored.
+    bool depth_discard = true;
     // performance_mode = 1: the engine's own lower-quality options: low-quality effects, 1024x1024 shadow maps instead
     // of 2048x2048 (read at start-up). The menu also sets render_scale 0.75 when it is turned on.
     bool performance_mode = false;
