@@ -43,6 +43,10 @@ final class HudEditor extends View {
     private int mDrag = -1, mDragPointer = -1, mPinchPointer = -1;
     private float mDragX, mDragY, mPinchDist, mPinchSize;
     private float mU = 1f, mK = 1f, mBx, mBy;  // layout unit (a tenth of the short side), pixels per HUD unit, HUD box origin
+    // Where zones may go, in 1280x720 layout units: the game's whole frame, which is wider (or taller) than the
+    // 16:9 HUD box with another aspect ratio. Unlimited until the view knows its size.
+    private float mLx0 = -1e6f, mLy0 = -1e6f, mLx1 = 1e6f, mLy1 = 1e6f;
+    private final RectF mFrame = new RectF();  // the game's frame on screen
     private int mW, mH;
     private final RectF[] mTool = {new RectF(), new RectF(), new RectF()};  // Save, Reset, Cancel
     private final RectF[] mSizeBtn = {new RectF(), new RectF()};  // smaller, bigger (the selected zone)
@@ -135,13 +139,35 @@ final class HudEditor extends View {
         };
     }
 
-    /** Keeps a zone's guide rectangle inside the 1280x720 HUD box. */
+    /** Keeps a zone's guide rectangle inside the game's frame (the 1280x720 HUD box and, on wider or taller
+     *  frames, the space beside it). */
     private void clampZone(int i) {
         float[] r = unitRect(i);
-        if (r[0] < 0f) mXf[i][0] -= r[0];
-        else if (r[2] > 1280f) mXf[i][0] -= r[2] - 1280f;
-        if (r[1] < 0f) mXf[i][1] -= r[1];
-        else if (r[3] > 720f) mXf[i][1] -= r[3] - 720f;
+        if (r[0] < mLx0) mXf[i][0] -= r[0] - mLx0;
+        else if (r[2] > mLx1) mXf[i][0] -= r[2] - mLx1;
+        if (r[1] < mLy0) mXf[i][1] -= r[1] - mLy0;
+        else if (r[3] > mLy1) mXf[i][1] -= r[3] - mLy1;
+    }
+
+    /** The game frame's width / height: the running game's, else the aspect_ratio setting's (16:9 by default). */
+    private float frameAspect(int w, int h) {
+        float a = 0f;
+        try {
+            a = SettingsMenu.nativeFrameAspect();
+        } catch (Throwable t) {
+            a = 0f;
+        }
+        if (a > 0.1f) return a;
+        String v = SettingsMenu.readSettings().get("aspect_ratio");
+        if (v == null || v.isEmpty() || v.equals("16:9")) return 16f / 9f;
+        if (v.equals("auto")) return Math.max(w, h) / (float) Math.max(1, Math.min(w, h));
+        String[] p = v.split(":");
+        try {
+            if (p.length == 2 && Float.parseFloat(p[1]) > 0f) return Float.parseFloat(p[0]) / Float.parseFloat(p[1]);
+        } catch (NumberFormatException e) {
+            // 16:9 below
+        }
+        return 16f / 9f;
     }
 
     private void putSize(int i, float size) {
@@ -209,11 +235,20 @@ final class HudEditor extends View {
         mW = w;
         mH = h;
         mU = Math.min(w, h) / 10f;
-        // The game's HUD box: the largest 16:9 rectangle in the screen, centred (what the renderer lays the HUD out in).
-        final float bw = Math.min((float) w, h * 16f / 9f), bh = bw * 9f / 16f;
+        // The game's frame: as large as fits the screen at its aspect ratio, centred (as the renderer shows it). The
+        // HUD box: the largest 16:9 rectangle in the frame, centred (what the renderer lays the HUD out in).
+        final float fa = frameAspect(w, h);
+        final float fw = Math.min((float) w, h * fa), fh = fw / fa;
+        mFrame.set((w - fw) / 2f, (h - fh) / 2f, (w + fw) / 2f, (h + fh) / 2f);
+        final float bw = Math.min(fw, fh * 16f / 9f), bh = bw * 9f / 16f;
         mBx = (w - bw) / 2f;
         mBy = (h - bh) / 2f;
         mK = bw / 1280f;
+        mLx0 = (mFrame.left - mBx) / mK;
+        mLx1 = (mFrame.right - mBx) / mK;
+        mLy0 = (mFrame.top - mBy) / mK;
+        mLy1 = (mFrame.bottom - mBy) / mK;
+        for (int i = 0; i < KEYS.length; i++) clampZone(i);
         // Save / Reset / Cancel in the middle of the screen, the size row (- size +) below them.
         final float tw = 3.0f * mU, th = 1.0f * mU, gap = 0.4f * mU, ty = h * 0.5f;
         for (int i = 0; i < 3; i++) {
@@ -349,9 +384,13 @@ final class HudEditor extends View {
     @Override
     protected void onDraw(Canvas c) {
         final float u = mU;
-        // The 16:9 box the game's HUD is laid out in.
+        // The 16:9 box the game's HUD is laid out in, and the game's frame when it is larger (zones may go there too).
         mStroke.setColor(0x70FFFFFF);
         c.drawRect(mBx, mBy, mBx + 1280f * mK, mBy + 720f * mK, mStroke);
+        if (mFrame.width() > 1280f * mK + 2f || mFrame.height() > 720f * mK + 2f) {
+            mStroke.setColor(0x40FFFFFF);
+            c.drawRect(mFrame, mStroke);
+        }
         // The zones.
         for (int i = 0; i < KEYS.length; i++) {
             screenRect(i, mZone);

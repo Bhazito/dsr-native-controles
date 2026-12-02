@@ -67,7 +67,8 @@ public final class SettingsMenu {
 
     /** 1: the GPU samples BC textures itself, 0: it does not (converted on the CPU), -1: not known yet. */
     static native int nativeGpuHasBc();
-    static native String nativeBuildId();  // the commit this build was made from (7 characters)
+    static native String nativeBuildId();
+    static native float nativeFrameAspect();  // the game frame's width / height while it runs (0 before)  // the commit this build was made from (7 characters)
 
     // Cheats (native runtime/cheats.h); text as UTF-8 bytes.
     /** "build\tID\tfile" then per cheat "on\tmaster\tname\terror"; empty before the game has started. */
@@ -998,7 +999,7 @@ public final class SettingsMenu {
         mBody.addView(bar, lp);
     }
 
-    // ---- Touch tab ----------------------------------------------------------------------------------------------
+    // ---- Controls tab (touch controls, vibration) ----------------------------------------------------------------------------------------------
 
     private void buildTouchTab() {
         section(Strings.t("sec_touch"));

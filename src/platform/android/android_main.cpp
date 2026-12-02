@@ -1385,6 +1385,12 @@ jint JNICALL MenuFrameGraph(JNIEnv* env, jclass, jint series, jfloatArray out) {
 // 1: the GPU samples BC textures itself, 0: it does not (converted on the CPU), -1: not known yet.
 jint JNICALL MenuGpuHasBc(JNIEnv*, jclass) { return jint(dsr::GpuHasBc()); }
 jstring JNICALL MenuBuildId(JNIEnv* env, jclass) { return env->NewStringUTF(DSR_BUILD_ID); }
+// The game frame's width / height (aspect_ratio and render scale applied at start), 0 before the game runs.
+jfloat JNICALL MenuFrameAspect(JNIEnv*, jclass) {
+    const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+    if (!g_game_started || c.render_width <= 0 || c.render_height <= 0) return 0.0f;
+    return float(c.render_width) / float(c.render_height);
+}
 
 // Cheats tab (runtime/cheats.h). Text crosses as UTF-8 bytes (names in cheat files need not be valid modified UTF-8).
 jbyteArray Bytes(JNIEnv* env, const std::string& s) {
@@ -1494,6 +1500,7 @@ void StartSettingsMenu(android_app* app, const std::string& base, const dsr::Run
         {const_cast<char*>("nativeFrameGraph"), const_cast<char*>("(I[F)I"), reinterpret_cast<void*>(&MenuFrameGraph)},
         {const_cast<char*>("nativeGpuHasBc"), const_cast<char*>("()I"), reinterpret_cast<void*>(&MenuGpuHasBc)},
         {const_cast<char*>("nativeBuildId"), const_cast<char*>("()Ljava/lang/String;"), reinterpret_cast<void*>(&MenuBuildId)},
+        {const_cast<char*>("nativeFrameAspect"), const_cast<char*>("()F"), reinterpret_cast<void*>(&MenuFrameAspect)},
         {const_cast<char*>("nativeCheats"), const_cast<char*>("()[B"), reinterpret_cast<void*>(&CheatList)},
         {const_cast<char*>("nativeCheatSet"), const_cast<char*>("(IZ)Z"), reinterpret_cast<void*>(&CheatSet)},
         {const_cast<char*>("nativeCheatAdd"), const_cast<char*>("([B)[B"), reinterpret_cast<void*>(&CheatAdd)},

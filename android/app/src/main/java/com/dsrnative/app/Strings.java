@@ -65,8 +65,8 @@ final class Strings {
                 "드라이버", "驱动", "驅動");
         put("tab_settings", "Settings", "Paramètres", "Einstellungen", "Impostazioni", "Ajustes", "Configurações",
                 "Настройки", "設定", "설정", "设置", "設定");
-        put("tab_touch", "Touch", "Tactile", "Touch", "Touch", "Táctil", "Toque", "Сенсор", "タッチ", "터치", "触控",
-                "觸控");
+        put("tab_touch", "Controls", "Commandes", "Steuerung", "Controlli", "Controles", "Controles", "Управление",
+                "操作", "조작", "控制", "控制");
         put("tab_language", "Language", "Langue", "Sprache", "Lingua", "Idioma", "Idioma", "Язык", "言語", "언어",
                 "语言", "語言");
         put("close", "Close", "Fermer", "Schließen", "Chiudi", "Cerrar", "Fechar", "Закрыть", "閉じる", "닫기", "关闭",

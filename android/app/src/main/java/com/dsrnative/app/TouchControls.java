@@ -320,7 +320,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
             if (readme.exists() || (!dir.isDirectory() && !dir.mkdirs())) return;
             StringBuilder b = new StringBuilder();
             b.append("Touch control skins. Make a folder here for each skin (its name is shown in the settings menu,\n")
-                    .append("Touch tab, Skin) and put PNG images in it, named:\n\n");
+                    .append("Controls tab, Skin) and put PNG images in it, named:\n\n");
             for (String n : SKIN_IMAGES) b.append("  ").append(n).append(".png\n");
             b.append("\nring.png is the camera stick, which appears where the right side of the screen is touched.\n")
                     .append("<name>_lit.png (for example a_lit.png) is shown while the button is pressed; without it the\n")
