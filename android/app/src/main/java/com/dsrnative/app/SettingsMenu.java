@@ -1030,6 +1030,11 @@ public final class SettingsMenu {
         toggle("touch_camera_invert", Strings.t("invert_t"), null, "1", "0", "0");
         toggle("touch_camera_recenter", Strings.t("drift_t"), Strings.t("drift_n"), "0", "1", "1");
 
+        section(Strings.t("sec_rumble"));
+        toggle("rumble", Strings.t("rumble_t"), Strings.t("rumble_n") + " " + Strings.t("changes_now"), "1", "0", "1");
+        choice("rumble_strength", Strings.t("rumble_s"), null, new String[] {"25", "50", "75", "100"},
+                new String[] {"25%", "50%", "75%", "100%"}, "100");
+
         section(Strings.t("sec_layout"));
         note(Strings.t("layout_n"));
         TextView edit = chip(Strings.t("edit_layout"), false);

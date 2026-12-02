@@ -542,6 +542,25 @@ final class Strings {
                 "画面上部にフレームレートを表示します。Android がゲームの上に描くため、フレームを消費しません。",
                 "화면 위쪽에 프레임 속도를 표시합니다. Android가 게임 위에 그리므로 프레임을 소모하지 않습니다.",
                 "在屏幕顶部显示帧率。由 Android 绘制在游戏之上，不会占用帧数。", "在螢幕頂端顯示影格率。由 Android 繪製於遊戲上層，不會占用影格。");
+        put("sec_rumble", "Vibration", "Vibration", "Vibration", "Vibrazione", "Vibración", "Vibração", "Вибрация",
+                "振動", "진동", "振动", "震動");
+        put("rumble_t", "Controller vibration", "Vibration de la manette", "Controller-Vibration",
+                "Vibrazione del controller", "Vibración del mando", "Vibração do controle", "Вибрация геймпада",
+                "コントローラーの振動", "컨트롤러 진동", "手柄振动", "控制器震動");
+        put("rumble_n", "The game's rumble on your controller's motors, or on the phone's when the controller has none.",
+                "Les vibrations du jeu sur les moteurs de la manette, ou sur ceux du téléphone si elle n'en a pas.",
+                "Die Vibration des Spiels über die Motoren des Controllers oder, falls er keine hat, des Telefons.",
+                "La vibrazione del gioco sui motori del controller, o su quello del telefono se il controller non ne ha.",
+                "La vibración del juego en los motores del mando, o en el del teléfono si el mando no tiene.",
+                "A vibração do jogo nos motores do controle, ou no do telefone se o controle não tiver.",
+                "Вибрация игры на моторах геймпада или на моторе телефона, если у геймпада их нет.",
+                "ゲームの振動をコントローラーのモーターで再生します（モーターがない場合はスマホで）。",
+                "게임의 진동을 컨트롤러 모터로 재생합니다(모터가 없으면 휴대폰으로).",
+                "在手柄的马达上播放游戏振动（手柄没有马达时使用手机马达）。",
+                "在控制器的馬達上播放遊戲震動（控制器沒有馬達時使用手機馬達）。");
+        put("rumble_s", "Vibration strength", "Intensité des vibrations", "Vibrationsstärke", "Intensità vibrazione",
+                "Intensidad de vibración", "Intensidade da vibração", "Сила вибрации", "振動の強さ", "진동 세기", "振动强度",
+                "震動強度");
         put("bright_t", "Brightness", "Luminosité", "Helligkeit", "Luminosità", "Brillo", "Brilho", "Яркость", "明るさ",
                 "밝기", "亮度", "亮度");
         put("bright_def", "Default", "Par défaut", "Standard", "Predefinita", "Predeterminado", "Padrão",

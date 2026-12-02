@@ -1,5 +1,6 @@
 #include "common/platform.h"
 
+#include <cmath>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -484,6 +485,27 @@ double WaitWhilePaused(int grace_ms) {
 }
 namespace {
 std::atomic<ShowNoticeFn> g_show_notice{nullptr};
+std::mutex g_rumble_mutex;
+std::condition_variable g_rumble_cv;
+float g_rumble[2] = {0, 0};
+uint64_t g_rumble_gen = 0;
+}
+void SetRumble(int side, float strength) {
+    if (side < 0 || side > 1) return;
+    strength = std::clamp(strength, 0.0f, 1.0f);
+    std::lock_guard<std::mutex> lk(g_rumble_mutex);
+    if (std::fabs(g_rumble[side] - strength) < 1.0f / 64 && (strength > 0) == (g_rumble[side] > 0)) return;
+    g_rumble[side] = strength;
+    g_rumble_gen++;
+    g_rumble_cv.notify_all();
+}
+void WaitRumble(int timeout_ms, float* left, float* right) {
+    std::unique_lock<std::mutex> lk(g_rumble_mutex);
+    const uint64_t gen = g_rumble_gen;
+    g_rumble_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] { return g_rumble_gen != gen; });
+    const bool paused = IsPaused();
+    *left = paused ? 0 : g_rumble[0];
+    *right = paused ? 0 : g_rumble[1];
 }
 void SetShowNotice(ShowNoticeFn fn) { g_show_notice.store(fn); }
 void ShowNotice(const char* text) {

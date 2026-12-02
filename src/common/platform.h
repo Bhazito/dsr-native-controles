@@ -80,6 +80,13 @@ uint64_t FramesShown();
 
 void SetPaused(bool paused);
 bool IsPaused();
+
+// Controller vibration. The game's rumble (nn::hid::SendVibrationValue) as one strength per side, 0..1
+// (SetRumble, from the game's threads); the platform forwards it (Android: android_main.cpp, the dsr-rumble
+// thread, to the controller's or the phone's vibration motors). WaitRumble blocks until the values change or
+// `timeout_ms` passes and returns the current ones (0 while paused).
+void SetRumble(int side, float strength);
+void WaitRumble(int timeout_ms, float* left, float* right);
 // Blocks while paused; returns the milliseconds waited (0 if not paused). `grace_ms`: only block once the
 // pause has lasted that long (threads mid-way through something short, like writing the save, finish it).
 double WaitWhilePaused(int grace_ms = 0);

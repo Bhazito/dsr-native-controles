@@ -425,6 +425,9 @@ struct TouchSettings {
     float camera_speed = 1.0f;
     bool camera_invert = false;
 } g_touch;
+// Controller vibration (`rumble`, `rumble_strength`): read by the dsr-rumble thread (StartRumble).
+std::atomic<bool> g_rumble_on{true};
+std::atomic<int> g_rumble_strength{100};  // percent
 std::atomic<bool> g_touch_visible{false};  // the on-screen controls show (set by TouchControls.java)
 // Settings menu (com.dsrnative.app.SettingsMenu), opened by holding - and + for a second.
 std::atomic<uint64_t> g_pad_buttons{0};    // the controller's buttons (copy of g_pad.buttons, for other threads)
@@ -530,6 +533,9 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                     "record_thread = 1\n"
                     "# fast_cores: 1 = keep the game's main, recording and submit threads on the performance cores\n"
                     "fast_cores = 1\n"
+                    "# rumble: 1 = the game's controller vibration on the controller's motors (or the phone's when no\n"
+                    "# controller has any); rumble_strength: 0 - 100 (percent)\n"
+                    "rumble = 1\nrumble_strength = 100\n"
                     "# audio_smooth: 1 = release audio buffers to the game at a smoothed pace (experimental)\n"
                     "audio_smooth = 0\n"
                     PRESENT_MODE_HELP
@@ -617,6 +623,10 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             } else if (!strcmp(key, "touch_controls")) {
                 g_touch.enabled = v != 0;
                 have_touch = true;
+            } else if (!strcmp(key, "rumble")) {
+                g_rumble_on = v != 0;
+            } else if (!strcmp(key, "rumble_strength")) {
+                g_rumble_strength = std::clamp(v, 0, 100);
             } else if (!strcmp(key, "touch_opacity")) {
                 const float o = float(atof(value));
                 g_touch.opacity = o >= 0.1f && o <= 1.0f ? o : 0.7f;
@@ -1209,6 +1219,67 @@ void StartTouchControls(android_app* app) {
     }
 }
 
+// ---- controller vibration (com.dsrnative.app.Rumble) ---------------------------------------------------------
+// The game's rumble (platform::SetRumble, from nn::hid::SendVibrationValue) is passed to Rumble.set(left, right) on
+// a thread of its own: on each change, and every 100 ms while it lasts (Rumble plays pulses of 200 ms, so a
+// steady rumble does not stop between updates). The `rumble` and `rumble_strength` settings apply here.
+void StartRumble(android_app* app) {
+    static bool started = false;
+    if (started) return;
+    JNIEnv* env = GlueEnv(app);
+    if (!env) return;
+    jobject activity = app->activity->clazz;
+    jclass act_cls = env->GetObjectClass(activity);
+    jmethodID get_loader = env->GetMethodID(act_cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+    jobject loader = env->CallObjectMethod(activity, get_loader);
+    jclass loader_cls = env->FindClass("java/lang/ClassLoader");
+    jmethodID load = env->GetMethodID(loader_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+    jstring name = env->NewStringUTF("com.dsrnative.app.Rumble");
+    auto cls = static_cast<jclass>(env->CallObjectMethod(loader, load, name));
+    env->DeleteLocalRef(name);
+    jmethodID attach = cls ? env->GetStaticMethodID(cls, "attach", "(Landroid/app/Activity;)V") : nullptr;
+    jmethodID set = cls ? env->GetStaticMethodID(cls, "set", "(FF)V") : nullptr;
+    if (env->ExceptionCheck() || !cls || !attach || !set) {
+        env->ExceptionClear();
+        LOGW(kTag, "vibration: class not found");
+        return;
+    }
+    env->CallStaticVoidMethod(cls, attach, activity);
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        return;
+    }
+    started = true;
+    auto gcls = static_cast<jclass>(env->NewGlobalRef(cls));
+    JavaVM* vm = app->activity->vm;
+    std::thread([vm, gcls, set] {
+        pthread_setname_np(pthread_self(), "dsr-rumble");
+        JNIEnv* e = nullptr;
+        if (vm->AttachCurrentThread(&e, nullptr) != JNI_OK || !e) return;
+        float sent_l = 0, sent_r = 0;
+        auto sent_at = std::chrono::steady_clock::now();
+        for (;;) {
+            float l, r;
+            dsr::platform::WaitRumble(50, &l, &r);
+            const float k = g_rumble_on.load() ? float(g_rumble_strength.load()) / 100.0f : 0.0f;
+            l *= k;
+            r *= k;
+            const auto now = std::chrono::steady_clock::now();
+            const bool changed = std::fabs(l - sent_l) >= 1.0f / 64 || std::fabs(r - sent_r) >= 1.0f / 64 ||
+                                 (l > 0) != (sent_l > 0) || (r > 0) != (sent_r > 0);
+            const bool refresh = (l > 0 || r > 0) && now - sent_at >= std::chrono::milliseconds(100);
+            if (!changed && !refresh) continue;
+            e->CallStaticVoidMethod(gcls, set, jfloat(l), jfloat(r));
+            if (e->ExceptionCheck()) e->ExceptionClear();
+            sent_l = l;
+            sent_r = r;
+            sent_at = now;
+        }
+    }).detach();
+    LOGI(kTag, "vibration: %s, strength %d%%", g_rumble_on.load() ? "on" : "off", g_rumble_strength.load());
+}
+
 // ---- settings menu (com.dsrnative.app.SettingsMenu) ---------------------------------------------------------
 std::string JString(JNIEnv* env, jstring js) {
     if (!js) return "";
@@ -1239,6 +1310,12 @@ jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
         now = true;
     } else if (key == "touch_camera_mode") {
         dsr::input::SetTouchSwipe(value != "stick");
+        now = true;
+    } else if (key == "rumble") {
+        g_rumble_on = atoi(value.c_str()) != 0;
+        now = true;
+    } else if (key == "rumble_strength") {
+        g_rumble_strength = std::clamp(atoi(value.c_str()), 0, 100);
         now = true;
     } else if (key == "touch_controls") {  // the overlay itself is changed by the menu (Java)
         g_touch.enabled = atoi(value.c_str()) != 0;
@@ -1678,6 +1755,7 @@ void StartGame(android_app* app) {
     cfg.game_dir = game;
     LOGI(kTag, "game dir: %s", cfg.game_dir.c_str());
     StartTouchControls(app);
+    StartRumble(app);
     StartSettingsMenu(app, base, cfg);
     const dsr::RuntimeConfig run_cfg = cfg;
     StartThermalWatch();
