@@ -370,6 +370,52 @@ void ReportSlowFrames() {
     }
 }
 
+// ---- call chains of one thread (RequestChains) ----
+std::mutex g_chain_mutex;
+std::string g_chain_thread, g_chain_why;
+// The thread's most frequent call chains in the game's code over the samples in the ring (~10 s): what it is
+// doing when it does nothing visible (a loading screen that never ends: the main thread runs its loop, polling).
+void ReportChains() {
+    std::string name, why;
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mutex);
+        if (g_chain_thread.empty()) return;
+        name.swap(g_chain_thread);
+        why.swap(g_chain_why);
+    }
+    const int n = g_nslots.load();
+    int slot = -1;
+    for (int i = 0; i < n && slot < 0; i++)
+        if (name == g_slots[i].name) slot = i;
+    if (slot < 0) return;
+    const size_t end = g_write.load();
+    const size_t begin = end > kMaxSamples ? end - kMaxSamples : 0;
+    std::map<std::string, int> chains;
+    int total = 0;
+    for (size_t i = begin; i < end; i++) {
+        const Sample& sm = g_samples[i & (kMaxSamples - 1)];
+        if (sm.slot != slot) continue;
+        total++;
+        std::string chain;
+        int found = 0;
+        for (int d = 0; d < sm.depth && found < 10; d++) {
+            const uintptr_t a = d == 0 ? sm.pc[0] : sm.pc[d] - 4;
+            const Where x = Locate(a);
+            if (x.kind != 0) continue;
+            chain += (found ? " < " : "") + x.label;
+            found++;
+        }
+        if (chain.empty()) chain = "(outside the game's code: " + Locate(sm.pc[0] & ~uintptr_t(63)).label + ")";
+        chains[chain]++;
+    }
+    std::vector<std::pair<int, std::string>> v;
+    for (auto& [k, c] : chains) v.push_back({c, k});
+    std::sort(v.rbegin(), v.rend());
+    LOGI(kTag, "call chains of '%s' (%s): %d samples", name.c_str(), why.c_str(), total);
+    for (size_t i = 0; i < v.size() && i < 8; i++)
+        LOGI(kTag, "  %4.1f%% %s", 100.0 * v[i].first / std::max(1, total), v[i].second.c_str());
+}
+
 void StartReporter() {
     static bool started = false;
     if (started) return;
@@ -378,6 +424,7 @@ void StartReporter() {
         for (int i = 1;; i++) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
             ReportSlowFrames();
+            ReportChains();
             if (i % 10 == 0) {
                 Report();
                 if (auto hook = g_report_hook.load()) hook();
@@ -408,6 +455,13 @@ void StartTimer(ThreadSlot& t) {
 }  // namespace
 
 bool Enabled() { return g_enabled.load(); }
+
+void RequestChains(const char* thread_name, const char* why) {
+    if (!g_enabled.load()) return;
+    std::lock_guard<std::mutex> lk(g_chain_mutex);
+    g_chain_thread = thread_name ? thread_name : "";
+    g_chain_why = why ? why : "";
+}
 
 void NoteSlowFrame(int64_t from_ns, int64_t to_ns, double ms, const char* what, const char* sched) {
     if (!g_enabled.load()) return;

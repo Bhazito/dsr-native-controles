@@ -19,6 +19,7 @@
 
 #include "common/platform.h"
 #include "common/log.h"
+#include "common/profiler.h"
 #include "hle/nvn.h"
 #include "hle/nvn/backend.h"
 #include "runtime/runtime.h"
@@ -637,6 +638,9 @@ void QueuePresentTexture(void* queue, void* window, int index) {
                 std::snprintf(why, sizeof why, "%.0f s of light frames (%llu draws): a loading screen?", light_s,
                               (unsigned long long)frame_draws);
                 os::DumpGuestThreads(why);
+                // What the game's main thread loops on meanwhile (its code polls something that never comes:
+                // issue #134, Thor 19:07): its call chains, for reading the game's code at those addresses.
+                dsr::profiler::RequestChains("MainThread", why);
             }
         }
     }
