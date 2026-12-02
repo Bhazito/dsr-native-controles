@@ -168,9 +168,11 @@ HLE_FUNC(_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKj
 HLE_FUNC(_ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE, void, hid_InitializeVibrationDevice,
          (const void*)) {}
 HLE_FUNC(_ZN2nn3hid22GetVibrationDeviceInfoEPNS0_19VibrationDeviceInfoERKNS0_21VibrationDeviceHandleE, void,
-         hid_GetVibrationDeviceInfo, (uint32_t * info, const void*)) {
+         hid_GetVibrationDeviceInfo, (uint32_t * info, const uint32_t* handle)) {
     info[0] = 1;  // VibrationDeviceType_LinearResonantActuator
-    info[1] = 0;
+    // VibrationDevicePosition: 1 left, 2 right. The game sends rumble only to devices at a position (0 = none left
+    // it silent: sub_813188 checks this field before each SendVibrationValue).
+    info[1] = handle && (*handle & 1) ? 2 : 1;
 }
 HLE_FUNC(_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE, void,
          hid_SendVibrationValue, (const uint32_t* handle, const VibrationValue* v)) {
