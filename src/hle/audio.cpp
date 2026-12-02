@@ -198,9 +198,13 @@ private:
             GuestBuffer* b;
             {
                 std::unique_lock<std::mutex> lk(m_);
-                cv_.wait(lk, [&] { return !running_ || !queued_.empty(); });
+                // Also wakes for a pause (the settings menu, the background) while the game sends nothing: the
+                // stream is paused at once, not when the game's next buffer comes. Left running with nothing to
+                // play, some phones' audio paths repeat their last few ms of samples (a loud static tone).
+                while (!cv_.wait_for(lk, std::chrono::milliseconds(50),
+                                     [&] { return !running_ || !queued_.empty() || dsr::platform::IsPaused(); })) {}
                 if (!running_) return;
-                b = queued_.front();
+                b = queued_.empty() ? nullptr : queued_.front();
             }
             if (dsr::platform::IsPaused()) {
                 // In the background: the stream is paused (silence, no audio focus held) and nothing more is
@@ -213,6 +217,7 @@ private:
                 if (stream_) AAudioStream_requestStart(stream_);
 #endif
             }
+            if (!b) continue;  // woken by the pause alone
             const size_t frames = b->data_size / (sizeof(int16_t) * size_t(channels_));
             const int16_t* pcm = ToStereo(static_cast<const int16_t*>(b->data), frames);
             Report(pcm, frames);
