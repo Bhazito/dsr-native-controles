@@ -1637,6 +1637,7 @@ public:
         hud_menu_seen_ = false;
         marker_follow_ = 99;
         depth_pass_ord_.clear();
+        depth_pass_seg_.clear();
         present_count_++;
         frame_world_draws_ = 0;
         hud_prev_group_ = -1;
@@ -5563,7 +5564,8 @@ private:
     }
     void Transition(Image& img, VkImageLayout to) {
         // Sampled, copied, cleared by a command...: anything but a pass on it reads (or may read) the depth left.
-        if (img.store_key && to != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) DepthStoreUsed(img, true);
+        if (img.store_key && to != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL && !img.clear_pending)
+            DepthStoreUsed(img, true);
         if (img.clear_pending) FlushClear(img);
         if (img.layout == to) return;
         RawBarrier(img.image, img.aspect, img.layout, to, uint32_t(img.levels), uint32_t(img.layers));
@@ -5619,6 +5621,10 @@ private:
     // ======================================================================================================
     // Performs a deferred clear (outside a render pass).
     void FlushClear(Image& img, int why = 0) {
+        // depth_discard: a clear of the whole image (every aspect; one level and layer) overwrites the depth the last
+        // pass left without reading it (the game clears its main depth buffer this way about once a frame).
+        if (img.store_key)
+            DepthStoreUsed(img, !(img.clear_aspect == img.aspect && img.levels == 1 && img.layers == 1));
         img.clear_pending = false;
         // Predicts the next clear of this image: done early (EarlyClear) only if this one cost a pass. A clear done
         // separately with no pass open costs nothing extra, and predicting from it made the prediction stick: the
@@ -6146,7 +6152,9 @@ private:
         bool never = false;
     };
     std::unordered_map<uint64_t, DepthSlot> depth_slots_;
-    std::unordered_map<uint64_t, uint32_t> depth_pass_ord_;  // image serial -> its passes this frame
+    std::unordered_map<uint64_t, uint32_t> depth_pass_ord_;  // image serial -> its passes this frame (not resumed ones)
+    std::unordered_map<uint64_t, uint32_t> depth_pass_seg_;  // image serial -> part of its current pass (splits)
+    bool begin_resumed_ = false;  // the pass being started continues the one just split
     uint64_t depth_stores_ = 0, depth_unneeded_ = 0, depth_dropped_ = 0, depth_mispredicted_ = 0;
     double depth_dropped_mb_ = 0, depth_unneeded_mb_ = 0;
     static double DepthMb(const Image& img) { return double(img.width) * img.height * 4.0 / (1024.0 * 1024.0); }
@@ -6169,8 +6177,19 @@ private:
         img.store_dropped = false;
     }
     VkAttachmentStoreOp DepthStoreOp(Image& depth) {
-        const uint32_t ord = std::min<uint32_t>(depth_pass_ord_[depth.serial]++, 255);
-        const uint64_t key = (depth.serial << 8 | ord) + 1;
+        // The pass's identity: which of this image's passes this frame (passes resumed after a split not counted,
+        // so a split elsewhere does not renumber the rest), and which part of it (0, or the part after the n-th
+        // split: only the last part's depth can go unread).
+        uint32_t& n = depth_pass_ord_[depth.serial];
+        uint32_t& seg = depth_pass_seg_[depth.serial];
+        if (begin_resumed_ && n) {
+            seg = std::min<uint32_t>(seg + 1, 255);
+        } else {
+            n++;
+            seg = 0;
+        }
+        const uint32_t ord = std::min<uint32_t>(n - 1, 255);
+        const uint64_t key = ((depth.serial << 16) | (uint64_t(ord) << 8) | seg) + 1;
         depth.store_key = key;
         depth.store_dropped = false;
         depth_stores_++;
@@ -6217,7 +6236,8 @@ private:
         if (rendering_ && key == rendering_key_) return true;
         // A pass that starts again on the targets of the pass ended last, by something other than a change of
         // targets: split (its tiles stored, then loaded again). Counted by what ended it.
-        if (!rendering_ && key == ended_key_ && ended_line_) resumed_passes_[ended_line_]++;
+        begin_resumed_ = !rendering_ && key == ended_key_ && ended_line_;
+        if (begin_resumed_) resumed_passes_[ended_line_]++;
         EndRendering();
         ended_line_ = 0;
         // Work done between passes (and the copies / clears recorded since the last pass started) is its own
