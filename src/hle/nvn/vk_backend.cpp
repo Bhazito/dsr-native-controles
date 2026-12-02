@@ -7578,6 +7578,23 @@ private:
                          (unsigned long long)r.size);
                 desc += b;
             }
+            // HUD draws (the 1280x720 2D projection): where in the layout, which texture and which part of it (world
+            // markers such as the lock-on icon and enemy health bars are told apart from the fixed HUD by these).
+            {
+                float sx, sy, x0, x1, y0, y1;
+                if (Projection2D(&sx, &sy) && std::fabs(sx - 2.0f / 1280.0f) < 1e-6f &&
+                    std::fabs(sy + 2.0f / 720.0f) < 1e-6f && DrawBounds(p, vin, &x0, &x1, &y0, &y1)) {
+                    float u0 = 0, u1 = 0, v0 = 0, v1 = 0;
+                    const bool uv = DrawBounds(p, vin, &u0, &u1, &v0, &v1, nullptr, 0, -1, 2);
+                    BoundTexture bt = st_.textures[1][0];
+                    if (!bt.valid) bt = HandleFromUniforms(1, 0);
+                    LOGI(kTag, "capture hud q%d: %.0f..%.0f x %.0f..%.0f, uv %s%.3f..%.3f x %.3f..%.3f, texture %s @%llx "
+                               "%dx%d fmt %d, colour blend %d",
+                         d.query == UINT32_MAX ? -1 : int(d.query), x0, x1, y0, y1, uv ? "" : "(none) ", u0, u1, v0,
+                         v1, bt.valid ? "" : "(none)", (unsigned long long)bt.texture.addr, bt.texture.tex.width,
+                         bt.texture.tex.height, bt.texture.tex.format, int(st_.color.blend_enable & 1));
+                }
+            }
             desc += " | attribs:";
             for (const VkVertexInputAttributeDescription& a : vin.attributes) {
                 snprintf(b, sizeof(b), " %u:s%u fmt %d +%u", a.location, a.binding, st_.attribs[a.location].format, a.offset);
@@ -9573,12 +9590,12 @@ private:
         return fmt == 21 || fmt == 20 || fmt == 44 || fmt == 45 || fmt == 17 || fmt == 41 || fmt == 22 || fmt == 34 ||
                fmt == 46;
     }
-    bool PosInit(const DrawParams& p, const VertexInput& vin, PosReader* r, const char** why) {
+    bool PosInit(const DrawParams& p, const VertexInput& vin, PosReader* r, const char** why, uint32_t loc = 0) {
         const char* dummy;
         if (!why) why = &dummy;
         const VkVertexInputAttributeDescription* pos = nullptr;
         for (const VkVertexInputAttributeDescription& a : vin.attributes)
-            if (a.location == 0) pos = &a;
+            if (a.location == loc) pos = &a;
         if (!pos) {
             *why = "no position attribute";
             return false;
@@ -9594,7 +9611,7 @@ private:
         uint32_t stride = 0;
         for (const VkVertexInputBindingDescription& b : vin.bindings)
             if (b.binding == pos->binding) stride = b.stride;
-        const int fmt = st_.attribs[0].format;
+        const int fmt = st_.attribs[loc].format;
         if (!PosFormatOk(fmt)) {
             *why = "position format";
             return false;
@@ -9670,9 +9687,9 @@ private:
     // cannot be read (`why` then says what stopped it). `from` / `n`: only that range of the draw's vertices or
     // indices (n < 0: all of them).
     bool DrawBounds(const DrawParams& p, const VertexInput& vin, float* x0, float* x1, float* y0, float* y1,
-                    const char** why = nullptr, int from = 0, int n = -1) {
+                    const char** why = nullptr, int from = 0, int n = -1, uint32_t loc = 0) {
         PosReader r;
-        if (!PosInit(p, vin, &r, why)) return false;
+        if (!PosInit(p, vin, &r, why, loc)) return false;
         if (n < 0) n = p.count - from;
         if (from < 0 || n <= 0 || from + n > p.count) {
             if (why) *why = "vertex range";
