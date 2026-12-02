@@ -6149,7 +6149,8 @@ private:
     // (that frame's depth there was lost: at most one wrong frame per slot).
     struct DepthSlot {
         uint32_t unneeded_run = 0;
-        bool never = false;
+        uint32_t misses = 0;  // dropped, then read after all: each one doubles the run needed (30, 60, ...)
+        bool never = false;   // after 4 of them
     };
     std::unordered_map<uint64_t, DepthSlot> depth_slots_;
     std::unordered_map<uint64_t, uint32_t> depth_pass_ord_;  // image serial -> its passes this frame (not resumed ones)
@@ -6162,10 +6163,13 @@ private:
         DepthSlot& sl = depth_slots_[img.store_key];
         if (needed) {
             if (img.store_dropped) {
-                sl.never = true;
                 depth_mispredicted_++;
+                // Often a one-off (the frame's passes change at a load or a menu): stored again for a while, for
+                // good after the 4th time (Thor log: the main depth's drop stopped for the whole run by one at the
+                // first load).
+                sl.never = ++sl.misses >= 4;
                 LOGW(kTag, "depth_discard: the depth of a %dx%d pass was not stored but then read: that pass stores it "
-                           "from now on", img.width, img.height);
+                           "%s", img.width, img.height, sl.never ? "from now on" : "again for a while");
             }
             sl.unneeded_run = 0;
         } else {
@@ -6196,7 +6200,7 @@ private:
         if (!dsr::GetRuntime().config.depth_discard || capture_active_ || depth.depth_exported)
             return VK_ATTACHMENT_STORE_OP_STORE;
         auto it = depth_slots_.find(key);
-        if (it == depth_slots_.end() || it->second.never || it->second.unneeded_run < 30)
+        if (it == depth_slots_.end() || it->second.never || it->second.unneeded_run < (30u << (2 * it->second.misses)))
             return VK_ATTACHMENT_STORE_OP_STORE;
         depth.store_dropped = true;
         depth_dropped_++;
