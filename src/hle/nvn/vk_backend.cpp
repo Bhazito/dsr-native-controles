@@ -1642,6 +1642,7 @@ public:
         frame_world_draws_ = 0;
         hud_prev_group_ = -1;
         hud_prev_vs_ = 0;
+        hud_bc_age_ = 99;
         FinishUploads();
         ReportDraws();
         ProfCollect();
@@ -7628,6 +7629,7 @@ private:
         // the full width and 9/16 of it high on narrower ones, so the HUD keeps its shape and layout. Full-screen
         // quads (fades, dimming behind menus) still cover the whole frame.
         bool hud_boxed_now = false;
+        marker_fix_ = false;
         if (hud_box_w_ && int(dyn_extent.height) == dsr::GetRuntime().config.render_height &&
             int(dyn_extent.width) == dsr::GetRuntime().config.render_width && HudBoxed(p, vin)) {
             hud_boxed_now = true;
@@ -7661,6 +7663,21 @@ private:
             sc.offset = {il, it};
             sc.extent = {uint32_t(std::max(0, ir - il)), uint32_t(std::max(0, ib - it))};
             hud_draws_boxed_++;
+        } else if (marker_fix_) {
+            // A marker on the 3D world goes where the game puts it on the wide frame (its centre), at the HUD's own
+            // scale: stretched with the frame it was 1680/1280 as wide (a wide lock-on icon, enemy bars and damage
+            // numbers). The game's 2D projection maps layout x to vp.x + vp.width * x / 1280 (y likewise, flipped).
+            VkViewport& vp = d.dyn.vp;
+            const float kx = float(hud_box_w_) / 1280.0f, ky = float(hud_box_h_) / 720.0f;
+            const float X = vp.x + vp.width * marker_ax_ / 1280.0f;
+            const float Y = vp.y + vp.height - vp.height * marker_ay_ / 720.0f;
+            const float w = kx * 1280.0f * (vp.width < 0 ? -1.0f : 1.0f);
+            const float h = -ky * 720.0f * (vp.height < 0 ? 1.0f : -1.0f);
+            vp.x = X - w * marker_ax_ / 1280.0f;
+            vp.width = w;
+            vp.y = Y - h + h * marker_ay_ / 720.0f;
+            vp.height = h;
+            markers_reshaped_++;
         }
         // The player's HUD layout (settings hud_pos_*, "Edit HUD" in the settings menu): the zone a HUD draw is in
         // moves and grows by its viewport and scissor, in the frame's own size (the sharp image scaling follows).
@@ -9301,11 +9318,11 @@ private:
         sharp_draws_ = sharp_restarts_ = sharp_dropped_ = 0;
         if (dsr::hud::Active()) {
             LOGI(kTag, "hud layout: last 10 s: %llu draws moved (zones tl %llu, tr %llu, bl %llu, br %llu, bc %llu seen); "
-                 "%llu markers on the 3D world (lock-on, enemy bars) left in place",
+                 "%llu markers on the 3D world (lock-on, enemy bars) left in place (%llu kept at the HUD's scale)",
                  (unsigned long long)hud_layout_draws_, (unsigned long long)hud_zone_draws_[0],
                  (unsigned long long)hud_zone_draws_[1], (unsigned long long)hud_zone_draws_[2],
                  (unsigned long long)hud_zone_draws_[3], (unsigned long long)hud_zone_draws_[4],
-                 (unsigned long long)std::exchange(world_markers_, 0));
+                 (unsigned long long)std::exchange(world_markers_, 0), (unsigned long long)std::exchange(markers_reshaped_, 0));
             LOGI(kTag, "hud layout: last 10 s: left where the game puts them: %llu unreadable, %llu in no zone, %llu after a "
                  "menu or panel; joined a zone by its box %llu, by the draw before it %llu; %llu draws split by zone, %llu text "
                  "lines kept whole",
@@ -9902,6 +9919,10 @@ private:
     float marker_x0_ = 0, marker_x1_ = 0, marker_y0_ = 0, marker_y1_ = 0;
     int marker_follow_ = 99;  // draws since the last enemy bar this frame (text right after it may belong to it)
     uint64_t world_markers_ = 0;
+    bool marker_fix_ = false;                  // this draw is a marker (set by WorldMarker, used by Draw)
+    float marker_ax_ = 0, marker_ay_ = 0;      // ... the point it is scaled around (layout units)
+    float bar_ax_ = 0, bar_ay_ = 0;            // the current enemy bar's centre
+    uint64_t markers_reshaped_ = 0;
     bool WorldMarker(const DrawParams& p, const VertexInput& vin, float x0, float x1, float y0, float y1) {
         if (marker_follow_ < 99) marker_follow_++;
         BoundTexture bt = st_.textures[1][0];
@@ -9911,6 +9932,19 @@ private:
             DrawBounds(p, vin, &u0, &u1, &v0, &v1, nullptr, 0, -1, 2)) {
             const bool lock_on = u0 >= 147.0f && u1 <= 187.0f && v0 >= 64.0f && v1 <= 141.0f;
             const bool enemy_bar = u0 >= 262.0f && u1 <= 319.0f && v0 >= 278.0f && v1 <= 298.0f;
+            // The shape fix (Draw) scales each marker around a point: its own centre, but for an enemy bar's
+            // pieces the centre of its back (the full-length piece, drawn first: v 293..297), so the narrower
+            // pieces stay lined up with its left end.
+            marker_ax_ = (x0 + x1) * 0.5f;
+            marker_ay_ = (y0 + y1) * 0.5f;
+            if (enemy_bar) {
+                if (v0 >= 292.0f || marker_follow_ > 3) {
+                    bar_ax_ = marker_ax_;
+                    bar_ay_ = marker_ay_;
+                }
+                marker_ax_ = bar_ax_;
+                marker_ay_ = bar_ay_;
+            }
             if (enemy_bar) {
                 marker_x0_ = x0;
                 marker_x1_ = x1;
@@ -9920,6 +9954,7 @@ private:
             }
             if (lock_on || enemy_bar) {
                 world_markers_++;
+                marker_fix_ = true;
                 return true;
             }
         }
@@ -9930,6 +9965,9 @@ private:
                 cy <= marker_y1_ + 20.0f) {
                 marker_follow_ = 0;
                 world_markers_++;
+                marker_ax_ = cx;
+                marker_ay_ = cy;
+                marker_fix_ = true;
                 return true;
             }
         }
@@ -9972,7 +10010,7 @@ private:
         }
         // A band is not boxed, so HudGroupOf never sees it: the darkening behind dialogue and subtitles marks what
         // follows (the subtitle line, its speaker's name) as not the player's HUD here.
-        if (band && HudMenuPanel(x0, x1, y0, y1, p.count)) hud_menu_seen_ = true;
+        if (band && HudMenuPanel(x0, x1, y0, y1, p.count, p, vin)) hud_menu_seen_ = true;
         return !full && !band;
     }
     // The zone (dsr::hud) of the game's 2D HUD draw being made, or -1 when it is not one the player can move: not a
@@ -10003,7 +10041,7 @@ private:
         // Lock-on icon, enemy health bars: on the 3D world, not part of the player's layout (with a box they
         // never get here: HudBoxed left them unboxed).
         if (!hud_box_w_ && WorldMarker(p, vin, x0, x1, y0, y1)) return -1;
-        if (HudMenuPanel(x0, x1, y0, y1, p.count)) {
+        if (HudMenuPanel(x0, x1, y0, y1, p.count, p, vin)) {
             hud_menu_seen_ = true;
             return -1;
         }
@@ -10012,7 +10050,28 @@ private:
             return -1;
         }
         int how = -1;
-        const int g = hud_zones_.Classify(x0, x1, y0, y1, &how);
+        int g = hud_zones_.Classify(x0, x1, y0, y1, &how);
+        // The boss bar's end caps (its frame's left and right ends, ~80 wide) have their centres in the bottom
+        // corner zones, outside the bar's strip, and went with the item slots / souls (Thor 15:33 capture): a piece
+        // drawn right after a bottom-centre draw, level with it and touching it, goes with it.
+        if (hud_bc_age_ < 99) hud_bc_age_++;
+        if ((g == 2 || g == 3) && hud_bc_age_ <= 4) {
+            const float cy = (y0 + y1) * 0.5f;
+            if (cy >= hud_bc_y0_ - 24.0f && cy <= hud_bc_y1_ + 24.0f && x1 >= hud_bc_x0_ - 16.0f &&
+                x0 <= hud_bc_x1_ + 16.0f) {
+                g = 4;
+                how = 3;
+            }
+        }
+        if (g == 4) {
+            if (hud_bc_age_ > 4) {
+                hud_bc_x0_ = x0, hud_bc_x1_ = x1, hud_bc_y0_ = y0, hud_bc_y1_ = y1;
+            } else {
+                hud_bc_x0_ = std::min(hud_bc_x0_, x0), hud_bc_x1_ = std::max(hud_bc_x1_, x1);
+                hud_bc_y0_ = std::min(hud_bc_y0_, y0), hud_bc_y1_ = std::max(hud_bc_y1_, y1);
+            }
+            hud_bc_age_ = 0;
+        }
         if (how == 0) hud_zones_.Learn(g, x0, x1, y0, y1);
         hud_prev_group_ = g;
         hud_prev_vs_ = vs_hash;
@@ -10043,15 +10102,28 @@ private:
     // (Thor 14:14 captures: a bonfire menu's frame and rows split three ways, a picked-up item's icon in the
     // bottom left zone, a subtitle line in three pieces). The HUD's own large quads are in a zone (item slots,
     // boss bar) or thin (life / stamina bars).
-    bool HudMenuPanel(float x0, float x1, float y0, float y1, int count) {
+    // A message box at the top (a floor message being read: its left part's centre is in the top left zone, its
+    // right part's in the top right) is told by its texture instead: the frame of the game's message boxes, in the
+    // 2048x2048 menu atlas at u 200..512, v 300..430 (texel coordinates; Thor 15:32 capture; the item pickup box
+    // uses the same frame).
+    bool MenuFrame(const DrawParams& p, const VertexInput& vin) {
+        BoundTexture bt = st_.textures[1][0];
+        if (!bt.valid) bt = HandleFromUniforms(1, 0);
+        float u0, u1, v0, v1;
+        return bt.valid && bt.texture.tex.width == 2048 && bt.texture.tex.height == 2048 &&
+               DrawBounds(p, vin, &u0, &u1, &v0, &v1, nullptr, 0, -1, 2) && u0 >= 199.0f && u1 <= 513.0f &&
+               v0 >= 299.0f && v1 <= 431.0f;
+    }
+    bool HudMenuPanel(float x0, float x1, float y0, float y1, int count, const DrawParams& p, const VertexInput& vin) {
         if (x0 <= 2.0f && x1 >= 1278.0f && y0 <= 2.0f && y1 >= 718.0f) return false;  // the whole screen
         const float cx0 = std::max(x0, 0.0f), cx1 = std::min(x1, 1280.0f), cy0 = std::max(y0, 0.0f),
                     cy1 = std::min(y1, 720.0f);
         if (cx1 <= cx0 || cy1 <= cy0) return false;
         const float area = (cx1 - cx0) * (cy1 - cy0);
-        const bool panel = count <= 6 && cx1 - cx0 >= 300.0f && cy1 - cy0 >= 80.0f &&
-                           area >= 0.04f * 1280.0f * 720.0f &&
-                           dsr::hud::GroupAt((cx0 + cx1) * 0.5f, (cy0 + cy1) * 0.5f) < 0;
+        const bool big = count <= 6 && cx1 - cx0 >= 300.0f && cy1 - cy0 >= 80.0f;
+        const bool panel = big && ((area >= 0.04f * 1280.0f * 720.0f &&
+                                    dsr::hud::GroupAt((cx0 + cx1) * 0.5f, (cy0 + cy1) * 0.5f) < 0) ||
+                                   MenuFrame(p, vin));
         if (!panel && area < 0.4f * 1280.0f * 720.0f) return false;
         const uint64_t vs = st_.program[0] ? st_.program[0]->hash : 0;
         const uint64_t key = vs ^ (uint64_t(int(x0) & 0xFFFF) << 16) ^ (uint64_t(int(y0) & 0xFFFF) << 32) ^ uint64_t(count);
@@ -10063,6 +10135,8 @@ private:
         return true;
     }
     std::unordered_set<uint64_t> hud_menu_logged_;
+    int hud_bc_age_ = 99;  // HudGroupOf: draws since the last bottom-centre one this frame
+    float hud_bc_x0_ = 0, hud_bc_x1_ = 0, hud_bc_y0_ = 0, hud_bc_y1_ = 0;  // ... the bottom-centre pieces' box
     std::vector<std::pair<float, float>> hud_split_xs_;  // HudSplit: each unit's x extent
     uint64_t hud_lines_whole_ = 0;                       // HudSplit: text lines kept whole
     // The player's HUD layout is for play only: loading screens and the title screen draw no 3D world (no
@@ -10127,7 +10201,7 @@ private:
                 blind = true;
             }
         }
-        if (HudMenuPanel(ax0, ax1, ay0, ay1, p.count)) {  // a menu's backing (or a full-screen quad): what follows stays put
+        if (HudMenuPanel(ax0, ax1, ay0, ay1, p.count, p, vin)) {  // a menu's backing (or a full-screen quad): what follows stays put
             hud_menu_seen_ = true;
             return false;
         }

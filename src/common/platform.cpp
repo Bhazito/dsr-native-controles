@@ -489,11 +489,14 @@ std::mutex g_rumble_mutex;
 std::condition_variable g_rumble_cv;
 float g_rumble[2] = {0, 0};
 uint64_t g_rumble_gen = 0;
+std::chrono::steady_clock::time_point g_rumble_sent_at[2];  // the game's last value for each side
+bool g_rumble_stale_logged = false;
 }
 void SetRumble(int side, float strength) {
     if (side < 0 || side > 1) return;
     strength = std::clamp(strength, 0.0f, 1.0f);
     std::lock_guard<std::mutex> lk(g_rumble_mutex);
+    g_rumble_sent_at[side] = std::chrono::steady_clock::now();
     if (std::fabs(g_rumble[side] - strength) < 1.0f / 64 && (strength > 0) == (g_rumble[side] > 0)) return;
     g_rumble[side] = strength;
     g_rumble_gen++;
@@ -504,8 +507,25 @@ void WaitRumble(int timeout_ms, float* left, float* right) {
     const uint64_t gen = g_rumble_gen;
     g_rumble_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] { return g_rumble_gen != gen; });
     const bool paused = IsPaused();
-    *left = paused ? 0 : g_rumble[0];
-    *right = paused ? 0 : g_rumble[1];
+    // The game sends its rumble every frame while it lasts. One that stops sending with a value still on (a loading
+    // screen, a cutscene, its thread stopped) left the controller vibrating until the next rumble (Thor 15:30 log):
+    // a side the game has not sent to for half a second is still.
+    const auto now = std::chrono::steady_clock::now();
+    float v[2];
+    for (int i = 0; i < 2; i++) {
+        v[i] = paused ? 0 : g_rumble[i];
+        if (v[i] > 0 && now - g_rumble_sent_at[i] > std::chrono::milliseconds(500)) {
+            if (!g_rumble_stale_logged) {
+                g_rumble_stale_logged = true;
+                LOGI("platform", "vibration: the game stopped sending with rumble on (side %d, %.2f): stopped", i,
+                     v[i]);
+            }
+            g_rumble[i] = 0;
+            v[i] = 0;
+        }
+    }
+    *left = v[0];
+    *right = v[1];
 }
 void SetShowNotice(ShowNoticeFn fn) { g_show_notice.store(fn); }
 std::atomic<SaveSettingFn> g_save_setting{nullptr};
