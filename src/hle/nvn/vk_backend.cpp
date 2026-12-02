@@ -2417,6 +2417,12 @@ private:
     int64_t pin_bias_ = 0;    // how much before its refresh a frame is asked for (ns)
     int64_t pin_base_ = 0;    // pin_lat_ as learned (the schedule moves back no earlier than this)
     int pin_late_run_ = 0, pin_calm_ = 0;
+    // Late frames that were not ready, by frame number (the last few): a refresh more once 3 fall within 2 s. Scattered
+    // misses of a scene whose GPU time sits near the deadline (Thor, ~16 ms of 33) never came 3 in a row.
+    uint64_t pin_frame_n_ = 0, pin_late_at_[3] = {};
+    uint64_t pin_earlier_at_ = 0;  // frame number of the last move back earlier
+    int pin_calm_mult_ = 1;
+    std::atomic<uint64_t> pin_not_ready_n_{0}, pin_unknown_n_{0};  // late held frames: not ready / not known        // calm time multiplier: doubled when a move back earlier soon proved too early
     std::atomic<uint64_t> pin_moves_later_{0}, pin_moves_earlier_{0};
     std::atomic<uint64_t> pin_on_target_{0}, pin_late_{0}, pin_early_{0}, pin_overheld_n_{0};
     std::atomic<bool> pin_reset_req_{false};
@@ -2425,6 +2431,9 @@ private:
         pin_bias_ = 0;  // set again on the next held frame (half a refresh)
         lat_samples_.clear();
         pin_late_run_ = pin_calm_ = 0;
+        pin_late_at_[0] = pin_late_at_[1] = pin_late_at_[2] = 0;
+        pin_earlier_at_ = 0;
+        pin_calm_mult_ = 1;
     }
     // Every frame shown: before holding starts, the latency is learned from it.
     void PinLearn(const VkPastPresentationTimingGOOGLE& p) {
@@ -2460,34 +2469,55 @@ private:
         const int64_t off = int64_t(p.actualPresentTime) - meant;
         const int64_t refreshes = (off + (off >= 0 ? vp / 2 : -vp / 2)) / vp;
         const double rd = vp / 1e6;
-        const int calm_frames = int(5000.0 / (span * rd));
+        const int calm_frames = int(5000.0 / (span * rd)) * pin_calm_mult_;
+        const uint64_t fn = ++pin_frame_n_;
+        const auto move_later = [&] {
+            if (pin_lat_ + vp > pin_base_ + vp + vp / 4) return false;
+            pin_lat_ += vp;
+            pin_moves_later_++;
+            pin_late_at_[0] = pin_late_at_[1] = pin_late_at_[2] = 0;
+            // Back earlier and soon late again: stay later for longer next time (up to 8 x 5 s).
+            if (pin_earlier_at_ && fn - pin_earlier_at_ < uint64_t(2 * calm_frames))
+                pin_calm_mult_ = std::min(pin_calm_mult_ * 2, 8);
+            return true;
+        };
         if (refreshes == 0) {
             pin_on_target_++;
             pin_late_run_ = 0;
             pin_lat_ += off / 10;  // follow the screen's refresh times
         } else if (refreshes > 0) {
             pin_late_++;
-            if (!usable) {
-                // not known whether it was ready: neither way
+            // No usable margin: the earliest time it could have been shown still tells whether it was ready for its
+            // refresh (Thor 21:19 log: up to 139 of 300 held frames late, nearly all without a usable margin, and
+            // the schedule never moved).
+            bool unknown = !usable;
+            if (unknown && p.earliestPresentTime && p.earliestPresentTime <= p.actualPresentTime &&
+                int64_t(p.earliestPresentTime) > meant + vp / 4) {
+                unknown = false;  // could not have been shown on its refresh: not ready
+                waited = false;
+            }
+            if (!unknown && !(waited && !heavy)) pin_not_ready_n_++;
+            if (unknown) {
+                pin_unknown_n_++;  // not known whether it was ready: neither way
             } else if (waited && !heavy) {  // it was ready: asked for too late
                 pin_overheld_n_++;
                 if (pin_bias_ < 3 * vp / 4) {
                     pin_bias_ = std::min(pin_bias_ + vp / 4, 3 * vp / 4);
-                } else if (pin_lat_ + vp <= pin_base_ + vp + vp / 4) {
-                    pin_lat_ += vp;
+                } else if (move_later()) {
                     pin_bias_ = vp / 2;
                     pin_late_run_ = 0;
                     pin_calm_ = 0;
-                    pin_moves_later_++;
                 }
             } else {
                 pin_calm_ = 0;
-                if (++pin_late_run_ >= 3) {
+                // Not ready in time: 3 in a row, or 3 within 2 s (frames take longer now): a refresh more.
+                pin_late_at_[0] = pin_late_at_[1];
+                pin_late_at_[1] = pin_late_at_[2];
+                pin_late_at_[2] = fn;
+                const uint64_t window = uint64_t(std::max(3.0, 2000.0 / (span * rd)));
+                if (++pin_late_run_ >= 3 || (pin_late_at_[0] && fn - pin_late_at_[0] < window)) {
                     pin_late_run_ = 0;
-                    if (pin_lat_ + vp <= pin_base_ + vp + vp / 4) {
-                        pin_lat_ += vp;  // frames take longer now: a refresh more
-                        pin_moves_later_++;
-                    }
+                    move_later();
                 }
             }
         } else {
@@ -2500,6 +2530,7 @@ private:
             if (pin_lat_ - vp >= pin_base_ - vp / 4) {
                 pin_lat_ -= vp;
                 pin_moves_earlier_++;
+                pin_earlier_at_ = fn;
             }
         }
     }
@@ -8945,7 +8976,7 @@ private:
                      "came a refresh or more late (a frame repeated or one dropped); %llu never shown (replaced); longest "
                      "gap %.1f ms; ready %.1f ms before the compositor took them on average (%llu within 15%% of a "
                      "refresh of missing it, %llu quick corrections; aim %.1f ms; %llu came a refresh early; %llu held to their "
-                     "refresh, %llu of them waited: %llu on it, %llu late (%llu though ready), %llu early, asked %.1f ms "
+                     "refresh, %llu of them waited: %llu on it, %llu late (%llu though ready, %llu not ready, %llu not known), %llu early, asked %.1f ms "
                      "before it, shown %.1f ms after the refresh paced on, moved a refresh later %llu times and earlier "
                      "%llu); frame pacing %s%s",
                      (unsigned long long)sn, sn ? ss / 1e3 / double(sn) : 0.0, (unsigned long long)sl,
@@ -8954,6 +8985,7 @@ private:
                      (unsigned long long)early_n_.exchange(0), (unsigned long long)pinned_n_.exchange(0),
                      (unsigned long long)held_.exchange(0), (unsigned long long)pin_on_target_.exchange(0),
                      (unsigned long long)pin_late_.exchange(0), (unsigned long long)pin_overheld_n_.exchange(0),
+                     (unsigned long long)pin_not_ready_n_.exchange(0), (unsigned long long)pin_unknown_n_.exchange(0),
                      (unsigned long long)pin_early_.exchange(0), pin_bias_ / 1e6, pin_lat_ / 1e6,
                      (unsigned long long)pin_moves_later_.exchange(0), (unsigned long long)pin_moves_earlier_.exchange(0),
                      dsr::GetRuntime().config.mailbox_pacing ? "synced" : "classic",
