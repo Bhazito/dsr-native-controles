@@ -153,10 +153,10 @@ struct RuntimeConfig {
     // pvr_safe = 1 (settings.txt): plainer SPIR-V (dsr::spv::g_safe_spirv), no pipeline cache, the first pipelines
     // logged as they are built. For PowerVR drivers that crash compiling the first pipeline.
     bool pvr_safe = false;
-    // depth_discard = 1 (settings.txt, default): a pass's depth is not stored when what comes next never reads it
+    // depth_discard = 1 (settings.txt; off by default, experimental): a pass's depth is not stored when what comes next never reads it
     // (learned per pass over 30 frames; see vk_backend DepthStoreOp). Saves tile-based GPUs (Mali, Adreno) memory
     // writes. 0 = always stored.
-    bool depth_discard = true;
+    bool depth_discard = false;
     // early_depth = 1 (settings.txt, default): a depth copy a shader needs mid-pass is made at that pass's start when
     // nothing writes depth before the read (no pass split). 0 = copied where needed (splits the pass).
     bool early_depth = true;

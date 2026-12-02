@@ -449,7 +449,8 @@ std::string g_custom_game_dir;  // settings.txt `game_dir`: a game folder the pl
 
 #define DEPTH_DISCARD_HELP                                                                                \
     "# depth_discard: 1 = a render pass's depth is not written back to memory when nothing reads it afterwards\n" \
-    "# (learned while playing; less memory traffic on Mali and Adreno). 0 = always written back\n"
+    "# (learned while playing; less memory traffic on Mali and Adreno; experimental: the game reads some depth only\n" \
+    "# now and then, which can show a wrong frame). 0 = always written back (default)\n"
 #define PVR_SAFE_HELP                                                                                     \
     "# pvr_safe (experimental, for PowerVR GPUs that crash at the first frame): 1 = plainer shaders (no debug\n" \
     "# names, no invariant position, variables zeroed by plain writes), no pipeline cache, and the first\n"     \
@@ -549,7 +550,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                     "audio_smooth = 0\n"
                     PRESENT_MODE_HELP
                     "present_mode = fifo\n"
-                    "settings_version = 3\n"
+                    "settings_version = 4\n"
                     FACE_BUTTONS_HELP
                     "face_buttons = label\n"
                     "# lrz_workaround: 1 = refresh depth buffers written by shaders before reuse (experiment, off)\n"
@@ -561,7 +562,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                     BC_ENABLER_HELP
                     "bc_enabler = 1\n"
                     PVR_SAFE_HELP "pvr_safe = 0\n"
-                    DEPTH_DISCARD_HELP "depth_discard = 1\n"
+                    DEPTH_DISCARD_HELP "depth_discard = 0\n"
                     TOUCH_HELP TOUCH_DEFAULTS
                     ASPECT_HELP "aspect_ratio = 16:9\n",
                     cfg->target_fps, cfg->async_pipelines ? 1 : 0, cfg->auto_capture ? 1 : 0, cfg->profile ? 1 : 0,
@@ -746,6 +747,13 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             SaveSetting(path, "settings_version", "3");
             LOGI(kTag, "settings: exposure reset to 1.00 (the new default) in %s", path.c_str());
         }
+        // Version 4: depth_discard defaults to off (Thor log: the one pass where it saved anything has its depth read
+        // every 0.5-2 s; dropping it there would show a wrong frame that often). Files that got it on go off, once.
+        if (settings_version < 4) {
+            cfg->depth_discard = false;
+            if (have_depth_discard) SaveSetting(path, "depth_discard", "0");
+            SaveSetting(path, "settings_version", "4");
+        }
         // Settings added since the file was written are appended with their defaults, so they can be found.
         if (!have_present_mode)
             if (FILE* w = fopen(path.c_str(), "a")) {
@@ -779,7 +787,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             }
         if (!have_depth_discard)
             if (FILE* w = fopen(path.c_str(), "a")) {
-                fputs("\n" DEPTH_DISCARD_HELP "depth_discard = 1\n", w);
+                fputs("\n" DEPTH_DISCARD_HELP "depth_discard = 0\n", w);
                 fclose(w);
                 LOGI(kTag, "settings: added depth_discard to %s", path.c_str());
             }
