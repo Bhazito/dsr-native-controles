@@ -782,10 +782,14 @@ void FrameLimiter(uint8_t* self, int /*fps*/) {
             window_start = tn;
             in_window = 0;
         }
-        if (work_ms > 25.0 && work_ms < 2000.0 && in_window++ < 20) {
+        const bool slow = work_ms > 25.0 && work_ms < 2000.0 && in_window < 20;
+        // Scheduler counters of the frame-critical threads, every frame (a slow one logs what they did in it).
+        const std::string sched = profiler::SchedFrame(slow);
+        if (slow) {
+            in_window++;
             LOGI("hooks", "slow frame: %.1f ms from one frame's start to the next (the cap allows %.1f)", work_ms,
                  1000.0 / fps);
-            profiler::NoteSlowFrame(last.time_since_epoch().count(), tn, work_ms);
+            profiler::NoteSlowFrame(last.time_since_epoch().count(), tn, work_ms, "slow frame", sched.c_str());
         }
     }
     if (!rt.config.mailbox_pacing) {

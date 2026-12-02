@@ -996,13 +996,15 @@ public:
     // What a slow list spent its time on (stutters): counters at the start of the list.
     struct ListMarks {
         std::chrono::steady_clock::time_point t;
-        double drain, wait, compile;
+        double drain, wait, compile, translate, phase[7];
         uint64_t draws, geo_bytes, upload_bytes, pipelines, reuploads, uploads, flushes, waits, barriers, passes;
     };
     ListMarks Marks() const {
-        return {std::chrono::steady_clock::now(), drain_ms_, wait_ms_, compile_ms_, drawn_, geo_bytes_, upload_bytes_,
-                uint64_t(new_pipelines_), reuploads_, uint64_t(uploads_), uint64_t(flushes_), pipeline_waits_,
-                barriers_, render_passes_};
+        ListMarks m{std::chrono::steady_clock::now(), drain_ms_, wait_ms_, compile_ms_, translate_ms_, {},
+                    drawn_, geo_bytes_, upload_bytes_, uint64_t(new_pipelines_), reuploads_, uint64_t(uploads_),
+                    uint64_t(flushes_), pipeline_waits_, barriers_, render_passes_};
+        for (int i = 0; i < 7; i++) m.phase[i] = phase_ms_[i];
+        return m;
     }
     int slow_lists_logged_ = 0;
     std::chrono::steady_clock::time_point slow_window_;
@@ -1024,6 +1026,27 @@ public:
              (unsigned long long)(b.uploads - a.uploads), (unsigned long long)(b.reuploads - a.reuploads),
              (b.geo_bytes - a.geo_bytes) / 1048576.0, (b.upload_bytes - a.upload_bytes) / 1048576.0,
              (unsigned long long)(b.flushes - a.flushes));
+        // Where the render thread's time went in it: the draw phases (one draw in 8 timed, scaled), shader
+        // translation, waits, and the rest (copies, clears, state, list overhead). The 10 s report resets the phase
+        // totals: a list across it shows none.
+        std::string ph;
+        double in_draws = 0;
+        for (int i = 0; i < 7; i++) {
+            const double d = b.phase[i] - a.phase[i];
+            if (d < 0) {
+                ph.clear();
+                in_draws = 0;
+                break;
+            }
+            in_draws += d;
+            char t[48];
+            snprintf(t, sizeof(t), " %s %.1f", kPhaseNames[i], d);
+            ph += t;
+        }
+        const double waits = (b.drain - a.drain) + (b.wait - a.wait);
+        LOGI(kTag, "  slow list time (ms): draws ~%.1f (%s; shader translation %.1f of it), waiting %.1f, other ~%.1f",
+             in_draws, ph.empty() ? " not measured" : ph.c_str() + 1, b.translate - a.translate, waits,
+             std::max(0.0, ms - in_draws - waits));
     }
 
     void Execute(const CmdList& cmds) override {
@@ -1767,6 +1790,20 @@ public:
         st_ = st;
     }
     void SetGeneration(int g) { generation_ = g; }
+    // The small tables the game fills once with a buffer -> texture copy (the brightness ramp the final pass
+    // reads) exist only on the GPU: rebuilt from the game's memory after a recovery they were empty, and every
+    // pixel of the picture came out black from then on (Thor 16:04 test, Galaxy A15 Mali-G57 log). The new
+    // renderer gets the copies, marked changed: its first list repeats them from their sources.
+    void HandOverTableCopies(VulkanBackend* n) {
+        std::lock_guard<std::mutex> lk(m_);
+        for (WatchedCopy w : watched_copies_) {
+            w.hash = 0;
+            n->watched_copies_.push_back(w);
+        }
+        if (!watched_copies_.empty())
+            LOGI(kTag, "GPU recovery: %zu table copies (the brightness ramp) are repeated by the new renderer",
+                 watched_copies_.size());
+    }
 
     // Stops this backend for good and gives back its GPU objects, device and window surface (render thread; the
     // window can then take a new surface). Workers that might still be inside a driver call after a few seconds:
@@ -6417,7 +6454,9 @@ private:
             return &it->second;
         }
         Shader& s = shaders_[key];
+        const auto tr0 = std::chrono::steady_clock::now();
         shader::TranslateResult r = shader::Translate(code.code.data(), code.code.size(), opt);
+        translate_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
         if (!r.ok) {
             s.error = r.error;
             if (shader_failures_logged_++ < 24)
@@ -6794,6 +6833,7 @@ private:
     static constexpr const char* kPhaseNames[7] = {"setup", "targets", "textures", "uniforms", "vertices",
                                                    "pipeline", "pass+queue"};
     double phase_ms_[7] = {};
+    double translate_ms_ = 0;  // shader translation on the render thread (GetShader), all time
     std::chrono::steady_clock::time_point phase_t_;
     bool phase_timing_ = false;  // one draw in 8 is timed (7 clock reads per draw showed up in profiles)
     void Phase(int finished) {
@@ -11648,6 +11688,7 @@ private:
         VulkanBackend* n = new VulkanBackend;
         n->SetGeneration(generation_);
         n->AdoptState(st);
+        old->HandOverTableCopies(n);
         made_ = std::chrono::steady_clock::now();
         cur_.store(n, std::memory_order_release);
         return n;

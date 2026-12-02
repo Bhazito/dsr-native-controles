@@ -1,6 +1,7 @@
 #include "common/profiler.h"
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/syscall.h>
@@ -254,6 +255,7 @@ struct SlowFrame {
     int64_t from, to;
     double ms;
     const char* what;  // a string literal
+    std::string sched;  // SchedFrame's text for it (may be empty)
 };
 std::mutex g_slow_mutex;
 std::vector<SlowFrame> g_slow;
@@ -364,6 +366,7 @@ void ReportSlowFrames() {
         LOGI(kTag, "%s (%.1f ms): %s", f.what, f.ms, line.empty() ? "no thread used the CPU much (waiting?)" : line.c_str());
         const std::string blocked = BlockedIn(f.from, f.to);
         if (!blocked.empty()) LOGI(kTag, "  blocked during it: %s", blocked.c_str());
+        if (!f.sched.empty()) LOGI(kTag, "  scheduling during it: %s", f.sched.c_str());
     }
 }
 
@@ -406,10 +409,129 @@ void StartTimer(ThreadSlot& t) {
 
 bool Enabled() { return g_enabled.load(); }
 
-void NoteSlowFrame(int64_t from_ns, int64_t to_ns, double ms, const char* what) {
+void NoteSlowFrame(int64_t from_ns, int64_t to_ns, double ms, const char* what, const char* sched) {
     if (!g_enabled.load()) return;
     std::lock_guard<std::mutex> lk(g_slow_mutex);
-    if (g_slow.size() < 32) g_slow.push_back({from_ns, to_ns, ms, what});
+    if (g_slow.size() < 32) g_slow.push_back({from_ns, to_ns, ms, what, sched ? sched : ""});
+}
+
+namespace {
+// ---- scheduling (SchedFrame) ----
+// The frame-critical threads' scheduler counters (/proc/self/task/<tid>/schedstat: time on a CPU, time ready
+// but waiting for one), read at every frame's end. A slow frame in which no thread used the CPU (the game's
+// graphics thread waiting for its three command-recording threads, which neither ran nor waited in anything
+// tracked: Thor 15:48 and 16:01 logs) shows whether they were ready to run but got no CPU, or slept.
+struct SchedWatch {
+    int tid = 0;
+    int fd = -1;
+    bool watched = false;
+    bool primed = false;
+    uint64_t run = 0, wait = 0;  // ns, at the previous frame's end
+    char name[32] = {};
+};
+SchedWatch g_sched[kMaxThreads];
+
+bool SchedWatchedName(const char* n) {
+    static const char* const kNames[] = {"MainThread", "HighGraphics", "MTR_", "render", "dsr-record",
+                                         "AsyncFileLoad"};
+    for (const char* k : kNames)
+        if (strncmp(n, k, strlen(k)) == 0) return true;
+    return false;
+}
+
+bool ReadSchedstat(int fd, uint64_t* run, uint64_t* wait) {
+    char b[128];
+    const ssize_t r = pread(fd, b, sizeof(b) - 1, 0);
+    if (r <= 0) return false;
+    b[r] = 0;
+    unsigned long long a = 0, c = 0;
+    if (sscanf(b, "%llu %llu", &a, &c) != 2) return false;
+    *run = a;
+    *wait = c;
+    return true;
+}
+
+// The thread's state letter (R running or ready, S sleeping, D uninterruptible) and the CPU it last ran on.
+void ReadState(int tid, char* state, int* cpu) {
+    *state = '?';
+    *cpu = -1;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    char b[1024];
+    const ssize_t r = read(fd, b, sizeof(b) - 1);
+    close(fd);
+    if (r <= 0) return;
+    b[r] = 0;
+    const char* p = strrchr(b, ')');
+    if (!p || p[1] != ' ') return;
+    p += 2;
+    *state = *p;
+    // Fields after the name start at 3 (state); the CPU is field 39.
+    for (int field = 3; field < 39 && p; field++) {
+        p = strchr(p, ' ');
+        if (p) p++;
+    }
+    if (p) *cpu = atoi(p);
+}
+}  // namespace
+
+std::string SchedFrame(bool slow) {
+    std::string out;
+#ifdef __linux__
+    if (!g_enabled.load(std::memory_order_relaxed)) return out;
+    const int n = g_nslots.load(std::memory_order_acquire);
+    for (int i = 0; i < n; i++) {
+        SchedWatch& w = g_sched[i];
+        const int tid = g_slots[i].tid.load(std::memory_order_relaxed);
+        if (w.tid != tid) {
+            if (w.fd >= 0) close(w.fd);
+            w = SchedWatch{};
+            w.tid = tid;
+            // The thread's own name (guest threads may be named after they start), else the profiler's.
+            char path[64];
+            snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
+            const int cf = open(path, O_RDONLY | O_CLOEXEC);
+            if (cf >= 0) {
+                const ssize_t r = read(cf, w.name, sizeof(w.name) - 1);
+                close(cf);
+                if (r > 0) w.name[r - (w.name[r - 1] == '\n' ? 1 : 0)] = 0;
+            }
+            if (!w.name[0] || !strcmp(w.name, "guest")) snprintf(w.name, sizeof(w.name), "%s", g_slots[i].name);
+            w.watched = SchedWatchedName(w.name) || SchedWatchedName(g_slots[i].name);
+            if (w.watched) {
+                snprintf(path, sizeof(path), "/proc/self/task/%d/schedstat", tid);
+                w.fd = open(path, O_RDONLY | O_CLOEXEC);
+                if (w.fd < 0) w.watched = false;
+            }
+        }
+        if (!w.watched) continue;
+        uint64_t run, wait;
+        if (!ReadSchedstat(w.fd, &run, &wait)) {
+            close(w.fd);
+            w.fd = -1;
+            w.watched = false;
+            continue;
+        }
+        const bool had = w.primed;
+        const uint64_t drun = run - w.run, dwait = wait - w.wait;
+        w.run = run;
+        w.wait = wait;
+        w.primed = true;
+        if (!slow || !had) continue;
+        char st;
+        int cpu;
+        ReadState(tid, &st, &cpu);
+        char b[160];
+        snprintf(b, sizeof(b), "%s%s ran %.1f ms, ready but waiting for a CPU %.1f ms, now %c on CPU %d",
+                 out.empty() ? "" : " | ", w.name, drun / 1e6, dwait / 1e6, st, cpu);
+        out += b;
+    }
+#else
+    (void)slow;
+#endif
+    return out;
 }
 
 void NoteBlockedSpan(const char* who, const char* what, uintptr_t where, int64_t from_ns, int64_t to_ns) {
