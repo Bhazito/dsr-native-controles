@@ -306,7 +306,18 @@ struct ShaderData {
     uint64_t address;
     const void* control;
 };
+// Stalled loads (issue #134): the game's main thread kept running a shader-bundle load (.vpo / .fpo programs,
+// main+0x1bb83c in the Thor's version) while the loading screen never ended. Counted per 10 s: whether the same
+// programs are made again and again (a load that is retried) or new ones (a load that is slow).
+std::atomic<uint64_t> g_set_shaders{0}, g_set_shaders_again{0};
+std::mutex g_set_shaders_mutex;
+std::unordered_map<uint64_t, uint32_t> g_set_shaders_seen;  // code address -> times set
 bool ProgramSetShaders(void* program, int count, const ShaderData* stages) {
+    g_set_shaders.fetch_add(1, std::memory_order_relaxed);
+    if (stages && count > 0) {
+        std::lock_guard<std::mutex> lk(g_set_shaders_mutex);
+        if (g_set_shaders_seen[stages[0].address]++) g_set_shaders_again.fetch_add(1, std::memory_order_relaxed);
+    }
     for (int i = 0; i < count && stages; i++) {
         uint64_t a = stages[i].address;
         size_t n = BufferBytesFrom(a);
@@ -695,6 +706,25 @@ void QueuePresentTexture(void* queue, void* window, int index) {
                  wait_present, wait_sync, dsr::FrameRateNow(), dsr::GetRuntime().config.dynamic_fps ? " (auto)" : "");
         ft_sum = ft_max = step_sum = 0;
         ft_n = ft_hitches = 0;
+        if (const uint64_t sets = g_set_shaders.exchange(0)) {
+            const uint64_t again = g_set_shaders_again.exchange(0);
+            std::string most;
+            {
+                std::lock_guard<std::mutex> lk(g_set_shaders_mutex);
+                std::vector<std::pair<uint32_t, uint64_t>> v;
+                for (auto& [a, c] : g_set_shaders_seen)
+                    if (c > 1) v.push_back({c, a});
+                std::sort(v.rbegin(), v.rend());
+                for (size_t i = 0; i < v.size() && i < 4; i++) {
+                    char b[64];
+                    snprintf(b, sizeof(b), "%s@%llx x%u", i ? ", " : "", (unsigned long long)v[i].second, v[i].first);
+                    most += b;
+                }
+            }
+            LOGI(kTag, "shader programs set (nvnProgramSetShaders): %llu in the last 10 s, %llu of them with code set "
+                 "before%s%s", (unsigned long long)sets, (unsigned long long)again, most.empty() ? "" : "; most often: ",
+                 most.c_str());
+        }
         GpuStats s = Stats();
         double f = double(std::max<uint64_t>(1, n - frames_at_report));
         LOGI(kTag,
