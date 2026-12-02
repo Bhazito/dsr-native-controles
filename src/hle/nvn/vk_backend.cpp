@@ -1637,6 +1637,7 @@ public:
         hud_menu_seen_ = false;
         marker_follow_ = 99;
         depth_pass_ord_.clear();
+        present_count_++;
         frame_world_draws_ = 0;
         hud_prev_group_ = -1;
         hud_prev_vs_ = 0;
@@ -6223,6 +6224,7 @@ private:
         // interval when there is any, not part of the previous pass's time.
         if (!late_depth_q_.empty() || !early_clears_.empty()) ProfStamp("between passes");
         FlushLateDepth();
+        EarlyDepthCopy(depth);
         FlushEarlyClears(&colors, depth);
         ProfMark(colors, depth, w, h);
         if (depth && depth->depth_exported && dsr::GetRuntime().config.lrz_workaround) LrzTouch(*depth);
@@ -6555,7 +6557,31 @@ private:
             snap = CreateImage(snap_ref);
         if (!snap) return nullptr;
         auto& gen = snapshot_gen_[snap_ref.addr];
+        EarlyDepth* ed = nullptr;
+        if (auto e = early_depth_.find(depth.serial); e != early_depth_.end()) ed = &e->second;
+        if (ed && ed->armed) {
+            ed->armed = false;
+            if (gen == depth_gen_ + 1) {  // nothing wrote depth since the copy at the pass start: it is current
+                early_depth_hits_++;
+                ed->miss_run = 0;
+                ed->frame = present_count_;  // still needed
+            } else if (++ed->miss_run >= 120) {
+                ed->off_until = present_count_ + 1800;  // depth always written in between here: rest ~30-60 s
+                ed->miss_run = 0;
+            }
+        }
+        if (gen != depth_gen_ + 1 && rendering_ && InOpenPass(&depth) && !capture_active_) {
+            // About to split the open pass for a copy: copy at the start of this pass next frame instead (exact
+            // when nothing writes depth before this point; checked by depth_gen_ above).
+            const uint32_t ord = depth_pass_ord_[depth.serial];
+            EarlyDepth& e = early_depth_[depth.serial];
+            e.ord = ord ? ord - 1 : 0;
+            e.snap = snap_ref.addr;
+            e.snap_serial = snap->serial;
+            e.frame = present_count_;
+        }
         if (gen != depth_gen_ + 1) {
+            if (rendering_ && InOpenPass(&depth)) depth_snapshot_splits_++;
             // late_depth: the depth buffer is in the open pass (a copy now splits it: its tiles stored, copied and
             // loaded again, about once a frame). Shaders read the copy taken when that pass ends (last frame's
             // depth, the first time in a frame) and the copy is made then (FlushLateDepth).
@@ -6566,6 +6592,7 @@ private:
                 if (!queued && late_depth_q_.size() < 8)
                     late_depth_q_.push_back({depth.addr, depth.serial, snap_ref.addr, snap->serial});
                 late_depth_reads_++;
+                depth_snapshot_splits_--;  // not split: last frame's copy read
                 return snap;
             }
             EndRendering();
@@ -6613,6 +6640,43 @@ private:
     bool late_depth_ = false;
     std::vector<LateDepth> late_depth_q_;
     uint64_t late_depth_reads_ = 0, late_depth_copies_ = 0;
+    // Early depth copy: a shader reading the depth buffer of the open pass (soft particles, fog) needs a copy of it,
+    // and a copy splits the pass (on tile-based GPUs every tile of colour and depth stored, then loaded again; Mali
+    // G68 log: about once a frame). When nothing writes depth in that pass before the read (the depth-only pass
+    // before it laid it down), the depth then is what it was when the pass started: copied there, between passes,
+    // where it splits nothing. Learned per depth image (which of its passes this frame needed the copy); used only
+    // when depth_gen_ shows no depth write since (else the pass splits as before).
+    struct EarlyDepth {
+        uint32_t ord = 0;
+        uint64_t snap = 0, snap_serial = 0, frame = 0, off_until = 0;
+        uint32_t miss_run = 0;
+        bool armed = false;
+    };
+    std::unordered_map<uint64_t, EarlyDepth> early_depth_;  // depth image serial ->
+    uint64_t present_count_ = 0;  // frames presented (early depth copies: what was needed lately)
+    uint64_t early_depth_copies_ = 0, early_depth_hits_ = 0, depth_snapshot_splits_ = 0;
+    void EarlyDepthCopy(Image* depth) {
+        if (!depth || capture_active_ || rendering_ || !dsr::GetRuntime().config.early_depth) return;
+        auto it = early_depth_.find(depth->serial);
+        if (it == early_depth_.end()) return;
+        EarlyDepth& e = it->second;
+        if (present_count_ < e.off_until || present_count_ > e.frame + 120) return;  // resting, or not needed lately
+        auto ord = depth_pass_ord_.find(depth->serial);
+        if ((ord == depth_pass_ord_.end() ? 0u : ord->second) != e.ord) return;  // not the pass that needs it
+        if (depth->clear_pending || !depth->written) return;  // the pass starts from a clear: not this depth
+        auto sn = images_.find(e.snap);
+        if (sn == images_.end() || sn->second.serial != e.snap_serial || sn->second.width != depth->width ||
+            sn->second.height != depth->height || sn->second.vk_format != depth->vk_format)
+            return;
+        Image& snap = sn->second;
+        CopyImage(*depth, CopyRegion{}, snap, CopyRegion{}, 0);
+        snap.written = true;
+        snapshot_gen_[e.snap] = depth_gen_ + 1;
+        Transition(*depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        Transition(snap, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        e.armed = true;
+        early_depth_copies_++;
+    }
     void FlushLateDepth() {
         if (late_depth_q_.empty() || rendering_) return;
         for (const LateDepth& l : late_depth_q_) {
@@ -9291,6 +9355,13 @@ private:
             LOGI(kTag, "late_depth: %llu draws read the depth copied at a pass end, %llu copies made there",
                  (unsigned long long)late_depth_reads_, (unsigned long long)late_depth_copies_);
         late_depth_reads_ = late_depth_copies_ = 0;
+        if (depth_snapshot_splits_ || early_depth_copies_)
+            LOGI(kTag, "depth copies for shaders (last 10 s): %llu passes split for one, %llu copies made early at a pass "
+                       "start (%llu used: no split)%s",
+                 (unsigned long long)depth_snapshot_splits_, (unsigned long long)early_depth_copies_,
+                 (unsigned long long)early_depth_hits_, dsr::GetRuntime().config.early_depth ? "" : " (early_depth off)");
+        depth_snapshot_splits_ = early_depth_copies_ = early_depth_hits_ = 0;
+        if (early_depth_.size() > 256) early_depth_.clear();
         if (clears_early_ || clears_breaking_)
             LOGI(kTag, "separate clears: %llu done early at a pass boundary, %llu still ended an open pass",
                  (unsigned long long)clears_early_, (unsigned long long)clears_breaking_);

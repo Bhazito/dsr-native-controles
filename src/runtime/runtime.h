@@ -157,6 +157,9 @@ struct RuntimeConfig {
     // (learned per pass over 30 frames; see vk_backend DepthStoreOp). Saves tile-based GPUs (Mali, Adreno) memory
     // writes. 0 = always stored.
     bool depth_discard = true;
+    // early_depth = 1 (settings.txt, default): a depth copy a shader needs mid-pass is made at that pass's start when
+    // nothing writes depth before the read (no pass split). 0 = copied where needed (splits the pass).
+    bool early_depth = true;
     // performance_mode = 1: the engine's own lower-quality options: low-quality effects, 1024x1024 shadow maps instead
     // of 2048x2048 (read at start-up). The menu also sets render_scale 0.75 when it is turned on.
     bool performance_mode = false;
