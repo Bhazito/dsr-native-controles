@@ -44,6 +44,7 @@
     X(vkCmdBlitImage)                \
     X(vkCmdClearAttachments)         \
     X(vkCmdClearColorImage)          \
+    X(vkCmdFillBuffer)               \
     X(vkCmdClearDepthStencilImage)   \
     X(vkCmdCopyBufferToImage)        \
     X(vkCmdCopyImage)                \
