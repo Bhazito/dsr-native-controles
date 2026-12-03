@@ -595,16 +595,17 @@ final class Strings {
         put("swap_t", "Swap A / B and X / Y inputs", "Inverser A / B et X / Y", "A / B und X / Y tauschen",
                 "Scambia A / B e X / Y", "Intercambiar A / B y X / Y", "Trocar A / B e X / Y", "Поменять A / B и X / Y",
                 "A / B と X / Y を入れ替える", "A / B와 X / Y 바꾸기", "交换 A / B 与 X / Y", "交換 A / B 與 X / Y");
-        put("swap_n", "On: the face buttons act by position, as on a Switch (the right button confirms).",
-                "Activé : les boutons agissent selon leur position, comme sur Switch (le bouton de droite valide).",
-                "An: Die Tasten wirken nach ihrer Position wie auf der Switch (die rechte Taste bestätigt).",
-                "Sì: i pulsanti agiscono in base alla posizione, come su Switch (il pulsante a destra conferma).",
-                "Sí: los botones actúan según su posición, como en Switch (el botón derecho confirma).",
-                "Ligado: os botões agem pela posição, como no Switch (o botão da direita confirma).",
-                "Вкл: кнопки работают по расположению, как на Switch (правая кнопка — подтверждение).",
-                "オン：ボタンは Switch と同じく位置で動作します（右のボタンで決定）。",
-                "켜기: 버튼이 Switch처럼 위치에 따라 동작합니다(오른쪽 버튼이 확인).", "开：按键按位置生效，与 Switch 相同（右侧按键为确认）。",
-                "開：按鍵依位置作用，與 Switch 相同（右側按鍵為確認）。");
+        put("swap_n", "Swaps the A/B and X/Y inputs on your controller.",
+                "Inverse les entrées A/B et X/Y de votre manette.",
+                "Tauscht die Eingaben A/B und X/Y deines Controllers.",
+                "Scambia gli input A/B e X/Y del controller.",
+                "Intercambia las entradas A/B y X/Y de tu mando.",
+                "Troca as entradas A/B e X/Y do seu controle.",
+                "Меняет местами кнопки A/B и X/Y на вашем контроллере.",
+                "コントローラーの A/B と X/Y の入力を入れ替えます。",
+                "컨트롤러의 A/B와 X/Y 입력을 서로 바꿉니다.",
+                "交换控制器上的 A/B 与 X/Y 输入。",
+                "交換控制器上的 A/B 與 X/Y 輸入。");
         put("sec_folder", "Game folder", "Dossier du jeu", "Spielordner", "Cartella del gioco", "Carpeta del juego",
                 "Pasta do jogo", "Папка игры", "ゲームフォルダー", "게임 폴더", "游戏文件夹", "遊戲資料夾");
         put("folder_inuse", "Game files in use: %s", "Fichiers du jeu utilisés : %s", "Verwendete Spieldateien: %s",

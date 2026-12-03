@@ -2196,6 +2196,181 @@ private:
              (unsigned long long)pcheck_presents_, m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2],
              frame_lit && screen_dark ? ": the copy to the screen image FAILED" : "");
     }
+    // bc1_astc self-check, once per renderer before the first texture: BC1 test blocks (every index, both end
+    // orders, near-black and near-white ends) rewritten by TranscodeBc1ToAstc4x4 are uploaded as an ASTC 4x4 image,
+    // the GPU blits that into an RGBA8 image (its own ASTC decoder), and the result read back must match the BC1
+    // colours within 4 levels. A mismatch, an error, or a GPU that cannot blit from ASTC turns the fast path off for
+    // this renderer (BC1 goes to ETC2 as before) and says why: a mistake of ours in the block layout, or a driver that
+    // decodes ASTC wrongly, shows up here instead of as garbled textures.
+    bool bc1_astc_ok_ = false;
+    void VerifyBc1Astc() {
+        const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+        bc1_astc_ok_ = false;
+        if (!c.bc1_astc || c.bc_astc || !features_.textureCompressionASTC_LDR || features_.textureCompressionBC) return;
+        constexpr int kW = 32, kH = 16, kBX = kW / 4, kBY = kH / 4;  // 32 blocks
+        const VkFormat astc_fmt = VK_FORMAT_ASTC_4x4_UNORM_BLOCK, rgba_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+        const char* why = nullptr;
+        VkFormatProperties pa, pr;
+        vkGetPhysicalDeviceFormatProperties(phys_, astc_fmt, &pa);
+        vkGetPhysicalDeviceFormatProperties(phys_, rgba_fmt, &pr);
+        if (!(pa.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
+            !(pr.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT))
+            why = "the GPU cannot blit from ASTC images to check it";
+        // Test data: four-colour BC1 blocks (c0 > c1) covering every index in every block and varied ends.
+        uint8_t bc[kBX * kBY * 8];
+        uint32_t seed = 0x2545F491u;
+        auto rnd = [&] { return seed = seed * 1664525u + 1013904223u; };
+        for (int b = 0; b < kBX * kBY; b++) {
+            uint16_t c0 = uint16_t(rnd() >> 16), c1 = uint16_t(rnd() >> 16);
+            if (b == 0) c0 = 0xFFFF, c1 = 0x0000;                 // white to black
+            if (b == 1) c0 = 0x0821, c1 = 0x0000;                 // near black
+            if (b == 2) c0 = 0xFFFF, c1 = 0xF7DE;                 // near white
+            if (b == 3) c0 = 0x001F, c1 = 0x0000;                 // blue only (end order and blue contraction)
+            if (b == 4) c0 = 0xF800, c1 = 0x07E0;                 // red over green: the darker end comes second
+            if (c0 == c1) c0 ^= 1;
+            if (c0 < c1) std::swap(c0, c1);
+            uint32_t idx = 0;
+            for (int t = 0; t < 16; t++) idx |= uint32_t((t + b) & 3) << (2 * t);  // every index, shuffled
+            uint8_t* p = bc + b * 8;
+            p[0] = uint8_t(c0), p[1] = uint8_t(c0 >> 8), p[2] = uint8_t(c1), p[3] = uint8_t(c1 >> 8);
+            memcpy(p + 4, &idx, 4);
+        }
+        uint8_t astc[kBX * kBY * 16];
+        TranscodeBc1ToAstc4x4(astc, bc, kBX, kBX, kBY, false);
+        std::vector<uint8_t> want(size_t(kW) * kH * 4);
+        BcDecode(BcKind::BC1, bc, kBX, kBY, want.data(), kW, kH);
+
+        VkImage img[2] = {};
+        VkDeviceMemory img_mem[2] = {};
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkDeviceMemory buf_mem = VK_NULL_HANDLE;
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        void* map = nullptr;
+        const VkDeviceSize buf_size = VkDeviceSize(kW) * kH * 4;  // the ASTC data in, the RGBA8 result out
+        int worst = -1, bad = 0;
+        if (!why) {
+            for (int i = 0; i < 2 && !why; i++) {
+                VkImageCreateInfo ic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+                ic.imageType = VK_IMAGE_TYPE_2D;
+                ic.format = i == 0 ? astc_fmt : rgba_fmt;
+                ic.extent = {uint32_t(kW), uint32_t(kH), 1};
+                ic.mipLevels = ic.arrayLayers = 1;
+                ic.samples = VK_SAMPLE_COUNT_1_BIT;
+                ic.tiling = VK_IMAGE_TILING_OPTIMAL;
+                ic.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                ic.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                if (vkCreateImage(device_, &ic, nullptr, &img[i]) != VK_SUCCESS) {
+                    img[i] = VK_NULL_HANDLE;
+                    why = "a test image could not be made";
+                    break;
+                }
+                VkMemoryRequirements req;
+                vkGetImageMemoryRequirements(device_, img[i], &req);
+                VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                ai.allocationSize = req.size;
+                ai.memoryTypeIndex = FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                if (vkAllocateMemory(device_, &ai, nullptr, &img_mem[i]) != VK_SUCCESS ||
+                    vkBindImageMemory(device_, img[i], img_mem[i], 0) != VK_SUCCESS)
+                    why = "test image memory could not be allocated";
+            }
+        }
+        if (!why) {
+            VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bci.size = buf_size;
+            bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            VkMemoryRequirements req{};
+            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            if (vkCreateBuffer(device_, &bci, nullptr, &buf) != VK_SUCCESS) {
+                buf = VK_NULL_HANDLE;
+                why = "a test buffer could not be made";
+            } else {
+                vkGetBufferMemoryRequirements(device_, buf, &req);
+                ai.allocationSize = req.size;
+                ai.memoryTypeIndex = FindMemory(req.memoryTypeBits, host);
+                if ((mem_props_.memoryTypes[ai.memoryTypeIndex].propertyFlags & host) != host ||
+                    vkAllocateMemory(device_, &ai, nullptr, &buf_mem) != VK_SUCCESS ||
+                    vkBindBufferMemory(device_, buf, buf_mem, 0) != VK_SUCCESS ||
+                    vkMapMemory(device_, buf_mem, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS || !map)
+                    why = "test buffer memory could not be allocated";
+            }
+        }
+        if (!why) {
+            memcpy(map, astc, sizeof(astc));
+            VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            cai.commandPool = pool_;
+            cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            cai.commandBufferCount = 1;
+            VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+            if (vkAllocateCommandBuffers(device_, &cai, &cb) != VK_SUCCESS ||
+                vkCreateFence(device_, &fci, nullptr, &fence) != VK_SUCCESS)
+                why = "no command buffer for the test";
+        }
+        if (!why) {
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkBeginCommandBuffer(cb, &bi);
+            CmdImageBarrier(cb, img[0], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            CmdImageBarrier(cb, img[1], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkBufferImageCopy up{};
+            up.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            up.imageExtent = {uint32_t(kW), uint32_t(kH), 1};
+            vkCmdCopyBufferToImage(cb, buf, img[0], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &up);
+            CmdImageBarrier(cb, img[0], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkImageBlit bl{};
+            bl.srcSubresource = bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            bl.srcOffsets[1] = bl.dstOffsets[1] = {kW, kH, 1};
+            vkCmdBlitImage(cb, img[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, img[1], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           1, &bl, VK_FILTER_NEAREST);
+            CmdImageBarrier(cb, img[1], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            vkCmdCopyImageToBuffer(cb, img[1], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &up);
+            VkBufferMemoryBarrier hb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+            hb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            hb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            hb.srcQueueFamilyIndex = hb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            hb.buffer = buf;
+            hb.size = VK_WHOLE_SIZE;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &hb,
+                                 0, nullptr);
+            vkEndCommandBuffer(cb);
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cb;
+            if (vkQueueSubmit(queue_, 1, &si, fence) != VK_SUCCESS)
+                why = "the test submission failed";
+            else if (vkWaitForFences(device_, 1, &fence, VK_TRUE, 2000000000ull) != VK_SUCCESS)
+                why = "the test did not finish on the GPU";
+        }
+        if (!why) {
+            const uint8_t* got = static_cast<const uint8_t*>(map);
+            for (int i = 0; i < kW * kH; i++)
+                for (int ch = 0; ch < 4; ch++) {
+                    const int d = std::abs(int(got[i * 4 + ch]) - int(want[size_t(i) * 4 + ch]));
+                    worst = std::max(worst, d);
+                    if (d > 4) bad++;
+                }
+            if (bad) why = "the GPU decoded the test blocks differently";
+        }
+        if (fence) vkDestroyFence(device_, fence, nullptr);
+        if (cb) vkFreeCommandBuffers(device_, pool_, 1, &cb);
+        if (buf) vkDestroyBuffer(device_, buf, nullptr);
+        if (buf_mem) vkFreeMemory(device_, buf_mem, nullptr);
+        for (int i = 0; i < 2; i++) {
+            if (img[i]) vkDestroyImage(device_, img[i], nullptr);
+            if (img_mem[i]) vkFreeMemory(device_, img_mem[i], nullptr);
+        }
+        bc1_astc_ok_ = !why;
+        if (why)
+            LOGW(kTag, "bc1_astc self-check failed: %s%s; BC1 textures use ETC2 instead", why,
+                 bad ? (" (" + std::to_string(bad) + " channel values off by more than 4, worst " +
+                        std::to_string(worst) + ")").c_str()
+                     : "");
+        else
+            LOGI(kTag, "bc1_astc self-check passed: the GPU decodes the rewritten BC1 blocks as BC1 (worst difference "
+                       "%d of 255)",
+                 worst);
+    }
     static void CmdImageBarrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImageLayout to) {
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
@@ -3196,6 +3371,7 @@ private:
                        "initializers), no pipeline cache");
         else
             LoadPipelineCache();
+        VerifyBc1Astc();
         init_failed_ = false;
         LOGI(kTag, "device ready (queue family %u)", family_);
         return true;
@@ -3814,7 +3990,7 @@ private:
             if ((p.optimalTilingFeatures & need) == need) return to;
         }
         // bc1_astc: BC1 rewritten as ASTC 4x4 block for block (no encoding search; see TranscodeBc1ToAstc4x4).
-        if (c.bc1_astc && IsBc1Format(nvn_format) && features_.textureCompressionASTC_LDR) {
+        if (c.bc1_astc && bc1_astc_ok_ && IsBc1Format(nvn_format) && features_.textureCompressionASTC_LDR) {
             VkFormatProperties p;
             vkGetPhysicalDeviceFormatProperties(phys_, ConvertedFormat(nvn_format, BcTo::Astc, 4), &p);
             const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
