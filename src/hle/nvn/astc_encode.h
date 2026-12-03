@@ -54,6 +54,12 @@ void EncodeAstc4x4(uint8_t* out, const uint8_t* rgba, int width, int height, int
 size_t TranscodeBc1ToAstc4x4(uint8_t* out, const uint8_t* blocks, int src_stride_blocks, int bxn, int byn,
                              bool punch_through);
 
+// BC3 blocks (16 bytes) to ASTC 4x4, laid out as TranscodeBc1ToAstc4x4: blocks with one alpha value throughout are
+// rewritten (the colour as BC1's, that alpha as both alpha ends); the others are decoded and encoded (quick: the
+// preview encode). Returns how many were encoded.
+size_t TranscodeBc3ToAstc4x4(uint8_t* out, const uint8_t* blocks, int src_stride_blocks, int bxn, int byn,
+                             bool quick = false);
+
 bool DecodeAstc4x4Block(const uint8_t* block, uint8_t out[16][4]);
 
 }  // namespace dsr::hle::nvn

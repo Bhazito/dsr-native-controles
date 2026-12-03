@@ -718,6 +718,61 @@ static void TestBc1ToAstc() {
     }
 }
 
+static void TestBc3ToAstc() {
+    using namespace dsr::hle::nvn;
+    const int BXN = 9, BYN = 7, STRIDE = BXN + 1;
+    uint32_t seed = 9;
+    auto rnd = [&] { return (seed = seed * 1103515245u + 12345u) >> 16; };
+    std::vector<uint8_t> bc(size_t(STRIDE) * BYN * 16);
+    std::vector<int> kind(size_t(STRIDE) * BYN);  // 0: opaque, 1: one alpha level, 2: alpha varies
+    for (int b = 0; b < STRIDE * BYN; b++) {
+        uint8_t* p = &bc[size_t(b) * 16];
+        const int k = b % 3;
+        kind[size_t(b)] = k;
+        uint64_t aidx = 0;
+        if (k == 0) p[0] = 255, p[1] = 255;                                  // a0 == a1 == 255: opaque
+        else if (k == 1) p[0] = uint8_t(rnd()), p[1] = p[0];                 // one level
+        else {
+            p[0] = uint8_t(rnd() | 0x80), p[1] = uint8_t(rnd() & 0x7f);      // eight levels, all used
+            for (int t = 0; t < 16; t++) aidx |= uint64_t(t & 7) << (3 * t);
+        }
+        if (k == 1 && b % 2) aidx = 0x249249249249ull & 0xFFFFFFFFFFFFull;   // index 1 everywhere: still one level
+        for (int i = 0; i < 6; i++) p[2 + i] = uint8_t(aidx >> (8 * i));
+        uint16_t c0 = uint16_t(rnd()), c1 = uint16_t(rnd());
+        if (b % 4 == 0 && c0 > c1) std::swap(c0, c1);  // c0 <= c1: BC3 still decodes four colours
+        const uint32_t idx = rnd() | rnd() << 16;
+        p[8] = uint8_t(c0), p[9] = uint8_t(c0 >> 8), p[10] = uint8_t(c1), p[11] = uint8_t(c1 >> 8);
+        memcpy(p + 12, &idx, 4);
+    }
+    std::vector<uint8_t> out(size_t(BXN) * BYN * 16), ref(size_t(STRIDE) * 4 * size_t(BYN) * 4 * 4);
+    const size_t encoded = TranscodeBc3ToAstc4x4(out.data(), bc.data(), STRIDE, BXN, BYN);
+    size_t varied = 0;
+    for (int by = 0; by < BYN; by++)
+        for (int bx = 0; bx < BXN; bx++) varied += kind[size_t(by) * STRIDE + bx] == 2;
+    CHECK(encoded == varied);
+    BcDecode(BcKind::BC3, bc.data(), STRIDE, BYN, ref.data(), STRIDE * 4, BYN * 4);
+    int max_rewrite = 0, max_alpha_enc = 0;
+    bool ok = true;
+    for (int by = 0; by < BYN; by++)
+        for (int bx = 0; bx < BXN; bx++) {
+            uint8_t d[16][4];
+            ok = ok && DecodeAstc4x4Block(&out[(size_t(by) * BXN + bx) * 16], d);
+            const int k = kind[size_t(by) * STRIDE + bx];
+            for (int t = 0; t < 16; t++) {
+                const uint8_t* r = &ref[((size_t(by) * 4 + t / 4) * STRIDE * 4 + bx * 4 + t % 4) * 4];
+                if (k == 2) {
+                    max_alpha_enc = std::max(max_alpha_enc, std::abs(int(d[t][3]) - int(r[3])));
+                    continue;
+                }
+                for (int c = 0; c < 3; c++) max_rewrite = std::max(max_rewrite, std::abs(int(d[t][c]) - int(r[c])));
+                ok = ok && d[t][3] == r[3];  // one alpha level: exact
+            }
+        }
+    CHECK(ok);
+    CHECK(max_rewrite <= 3);
+    (void)max_alpha_enc;  // blocks whose alpha varies: the encoder's (lossy) result, as with bc_astc
+}
+
 static void TestAstcEncode() {
     using namespace dsr::hle::nvn;
     CHECK(IsAstcEncodable(65) && IsAstcEncodable(72) && !IsAstcEncodable(73) && IsAstcEncodable(77) && IsAstcEncodable(78) && !IsAstcEncodable(79));
@@ -1394,6 +1449,7 @@ int main() {
         {"etc_encode", TestEtcEncode},
         {"astc_encode", TestAstcEncode},
         {"bc1_to_astc", TestBc1ToAstc},
+        {"bc3_to_astc", TestBc3ToAstc},
         {"flat_map", TestFlatMap},
         {"astc_block_sizes", TestAstcBlockSizes},
         {"bc7_bc6h", TestBc7Bc6h},

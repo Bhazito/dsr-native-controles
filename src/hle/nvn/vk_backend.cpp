@@ -364,12 +364,15 @@ VkFormat BcDecodedFormat(int f) {
 // (settings bc_astc, experimental; encoder from pull request #47 by fernanfez00) as ASTC: BC1 / BC3 as RGBA, BC5 as
 // luminance + alpha (dual plane), with astc_block x astc_block blocks.
 enum class BcTo : uint8_t { Decoded, Etc2, Etc2Rgba8, Astc, AstcLa };
-// astc_block applies to bc_astc's encoder; BC1 rewritten as ASTC (bc1_astc) is always 4x4.
+// astc_block applies to bc_astc's encoder; BC1 / BC3 rewritten as ASTC (bc1_astc, "Fast ASTC") are always 4x4.
 int AstcBlock() {
     const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
     return c.bc_astc ? AstcBlockDim(c.astc_block) : 4;
 }
 bool IsBc1Format(int f) { return f == 65 || f == 66 || f == 69 || f == 70; }
+bool IsBc3Format(int f) { return f == 68 || f == 72; }
+// Fast ASTC blocks (BC3): rewritten vs. encoded (alpha varying inside the block), for the 10 s statistics.
+std::atomic<uint64_t> g_bc3_rewritten{0}, g_bc3_encoded{0};
 VkFormat AstcFormat(int block, bool srgb) {
     switch (block) {
         case 6: return srgb ? VK_FORMAT_ASTC_6x6_SRGB_BLOCK : VK_FORMAT_ASTC_6x6_UNORM_BLOCK;
@@ -2115,18 +2118,20 @@ private:
              (unsigned long long)pcheck_presents_, m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2],
              frame_lit && screen_dark ? ": the copy to the screen image FAILED" : "");
     }
-    // bc1_astc self-check, once per renderer before the first texture: BC1 test blocks (every index, both end
-    // orders, near-black and near-white ends) rewritten by TranscodeBc1ToAstc4x4 are uploaded as an ASTC 4x4 image,
+    // Fast ASTC (bc1_astc) self-check, once per renderer before the first texture: BC1 test blocks (every index, both
+    // end orders, near-black and near-white ends) rewritten by TranscodeBc1ToAstc4x4, and BC3 blocks with one alpha
+    // level (opaque and not) rewritten by TranscodeBc3ToAstc4x4, are uploaded as an ASTC 4x4 image,
     // the GPU blits that into an RGBA8 image (its own ASTC decoder), and the result read back must match the BC1
     // colours within 4 levels. A mismatch, an error, or a GPU that cannot blit from ASTC turns the fast path off for
-    // this renderer (BC1 goes to ETC2 as before) and says why: a mistake of ours in the block layout, or a driver that
+    // this renderer (BC1 goes to ETC2 and BC3 is decoded as before, or bc_astc's encoder) and says why: a mistake of ours in the block layout, or a driver that
     // decodes ASTC wrongly, shows up here instead of as garbled textures.
-    bool bc1_astc_ok_ = false;
+    bool fast_astc_ok_ = false;
     void VerifyBc1Astc() {
         const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
-        bc1_astc_ok_ = false;
-        if (!c.bc1_astc || c.bc_astc || !features_.textureCompressionASTC_LDR || features_.textureCompressionBC) return;
-        constexpr int kW = 32, kH = 16, kBX = kW / 4, kBY = kH / 4;  // 32 blocks
+        fast_astc_ok_ = false;
+        if (!c.bc1_astc || !features_.textureCompressionASTC_LDR || features_.textureCompressionBC) return;
+        // 32 BC1 blocks (the top 16 rows), then 32 BC3 blocks.
+        constexpr int kW = 32, kH = 32, kBX = kW / 4, kBY = kH / 8;
         const VkFormat astc_fmt = VK_FORMAT_ASTC_4x4_UNORM_BLOCK, rgba_fmt = VK_FORMAT_R8G8B8A8_UNORM;
         const char* why = nullptr;
         VkFormatProperties pa, pr;
@@ -2154,10 +2159,33 @@ private:
             p[0] = uint8_t(c0), p[1] = uint8_t(c0 >> 8), p[2] = uint8_t(c1), p[3] = uint8_t(c1 >> 8);
             memcpy(p + 4, &idx, 4);
         }
-        uint8_t astc[kBX * kBY * 16];
+        // BC3: the colour blocks above (BC3 decodes them as four-colour blocks whatever the end order: some with
+        // c0 <= c1), each after an alpha block of one level: 255 (opaque), a constant level, or one index used
+        // everywhere of an eight-level block.
+        uint8_t bc3[kBX * kBY * 16];
+        for (int b = 0; b < kBX * kBY; b++) {
+            uint8_t* p = bc3 + b * 16;
+            memcpy(p + 8, bc + b * 8, 8);
+            if (b % 4 == 1) std::swap(p[8], p[10]), std::swap(p[9], p[11]);  // c0 < c1
+            uint64_t aidx = 0;
+            const uint8_t level = uint8_t(rnd() >> 16);
+            switch (b % 3) {
+                case 0: p[0] = p[1] = 255; break;
+                case 1: p[0] = p[1] = level; break;
+                default:
+                    p[0] = uint8_t(level | 0x80), p[1] = uint8_t(level & 0x7f);
+                    aidx = 0x924924924924ull;  // index 4 in every texel: one interpolated level
+                    break;
+            }
+            for (int i = 0; i < 6; i++) p[2 + i] = uint8_t(aidx >> (8 * i));
+        }
+        uint8_t astc[2 * kBX * kBY * 16];
         TranscodeBc1ToAstc4x4(astc, bc, kBX, kBX, kBY, false);
+        const size_t bc3_encoded = TranscodeBc3ToAstc4x4(astc + kBX * kBY * 16, bc3, kBX, kBX, kBY);
         std::vector<uint8_t> want(size_t(kW) * kH * 4);
-        BcDecode(BcKind::BC1, bc, kBX, kBY, want.data(), kW, kH);
+        BcDecode(BcKind::BC1, bc, kBX, kBY, want.data(), kW, kH / 2);
+        BcDecode(BcKind::BC3, bc3, kBX, kBY, want.data() + size_t(kW) * (kH / 2) * 4, kW, kH / 2);
+        if (bc3_encoded) why = "the BC3 test blocks were not rewritten";
 
         VkImage img[2] = {};
         VkDeviceMemory img_mem[2] = {};
@@ -2279,15 +2307,15 @@ private:
             if (img[i]) vkDestroyImage(device_, img[i], nullptr);
             if (img_mem[i]) vkFreeMemory(device_, img_mem[i], nullptr);
         }
-        bc1_astc_ok_ = !why;
+        fast_astc_ok_ = !why;
         if (why)
-            LOGW(kTag, "bc1_astc self-check failed: %s%s; BC1 textures use ETC2 instead", why,
+            LOGW(kTag, "Fast ASTC (bc1_astc) self-check failed: %s%s; BC1 / BC3 textures converted as before", why,
                  bad ? (" (" + std::to_string(bad) + " channel values off by more than 4, worst " +
                         std::to_string(worst) + ")").c_str()
                      : "");
         else
-            LOGI(kTag, "bc1_astc self-check passed: the GPU decodes the rewritten BC1 blocks as BC1 (worst difference "
-                       "%d of 255)",
+            LOGI(kTag, "Fast ASTC (bc1_astc) self-check passed: the GPU decodes the rewritten BC1 and BC3 blocks as BC1 "
+                       "/ BC3 (worst difference %d of 255)",
                  worst);
     }
     static void CmdImageBarrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImageLayout to) {
@@ -3896,8 +3924,22 @@ private:
     // What a BC texture is converted into when the GPU cannot sample BC: ETC2 when the GPU has it (BC1 always;
     // BC3 with settings bc3_etc2), else decoded. ETC2 keeps BC1 textures at their compressed size (8 bytes per
     // 4x4 block; decoded RGBA8 is 4x larger), which saves memory and texture bandwidth on Mali.
+    // Fast ASTC (settings bc1_astc, on by default): BC1 and BC3 rewritten as ASTC 4x4 block for block (no encoding
+    // search; TranscodeBc1ToAstc4x4 / TranscodeBc3ToAstc4x4), when the self-check passed and the GPU takes ASTC 4x4.
+    bool FastAstc(int nvn_format) {
+        const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+        if (!c.bc1_astc || !fast_astc_ok_ || !features_.textureCompressionASTC_LDR ||
+            !(IsBc1Format(nvn_format) || IsBc3Format(nvn_format)))
+            return false;
+        VkFormatProperties p;
+        vkGetPhysicalDeviceFormatProperties(phys_, ConvertedFormat(nvn_format, BcTo::Astc, 4), &p);
+        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        return (p.optimalTilingFeatures & need) == need;
+    }
     BcTo BcTarget(int nvn_format) {
         const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+        // Fast ASTC first (also with bc_astc: its encoder then takes BC5 / BC7 and the BC3 blocks whose alpha varies).
+        if (FastAstc(nvn_format)) return BcTo::Astc;
         // bc_astc (experimental): BC1 / BC3 as ASTC RGBA and BC5 (normal maps) as ASTC luminance + alpha when the GPU
         // has ASTC (all Mali GPUs); a format it cannot take falls through to the choices below.
         if (c.bc_astc && features_.textureCompressionASTC_LDR &&
@@ -3907,13 +3949,6 @@ private:
             vkGetPhysicalDeviceFormatProperties(phys_, ConvertedFormat(nvn_format, to), &p);
             const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
             if ((p.optimalTilingFeatures & need) == need) return to;
-        }
-        // bc1_astc: BC1 rewritten as ASTC 4x4 block for block (no encoding search; see TranscodeBc1ToAstc4x4).
-        if (c.bc1_astc && bc1_astc_ok_ && IsBc1Format(nvn_format) && features_.textureCompressionASTC_LDR) {
-            VkFormatProperties p;
-            vkGetPhysicalDeviceFormatProperties(phys_, ConvertedFormat(nvn_format, BcTo::Astc, 4), &p);
-            const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
-            if ((p.optimalTilingFeatures & need) == need) return BcTo::Astc;
         }
         if (!features_.textureCompressionETC2 || !c.bc_etc2) return BcTo::Decoded;
         BcTo to = BcTo::Decoded;
@@ -3962,8 +3997,10 @@ private:
                 LOGI(kTag, "NVN format %d (block-compressed) not supported by the GPU: %s on upload (Vulkan format %d)",
                      nvn_format,
                      to == BcTo::Decoded ? "decoded"
-                     : to == BcTo::Astc && IsBc1Format(nvn_format) && !dsr::GetRuntime().config.bc_astc
-                         ? "rewritten as ASTC 4x4 (bc1_astc, block for block)"
+                     : to == BcTo::Astc && FastAstc(nvn_format)
+                         ? (IsBc1Format(nvn_format) ? "rewritten as ASTC 4x4 (Fast ASTC, block for block)"
+                                                    : "rewritten as ASTC 4x4 (Fast ASTC: block for block where the "
+                                                      "alpha is one level, encoded where it varies)")
                      : to == BcTo::Astc  ? (AstcBlock() > 4 ? "re-encoded as ASTC (world textures at the astc_block size, "
                                                              "the HUD, text and small textures 4x4)"
                                                            : "re-encoded as ASTC 4x4")
@@ -4273,6 +4310,7 @@ private:
             const bool world_art = img.levels >= 4 && std::min(t.tex.width, t.tex.height) >= 128 &&
                                    t.tex.target != kTarget3D && t.tex.target != kTarget1D && t.tex.target != kTarget1DArray;
             if (blk > 4 && !world_art) blk = 4;
+            if (img.bc_to == BcTo::Astc && FastAstc(t.tex.format)) blk = 4;  // the rewrite is 4x4 only
             img.astc_block = blk;
             if (blk != AstcBlock()) {
                 const VkFormat bf = ConvertedFormat(t.tex.format, img.bc_to, blk);
@@ -4407,6 +4445,7 @@ private:
         uint64_t key;  // ETC2 / ASTC cache key (0: not cached)
         int astc;      // ASTC block size (4, 6, 8) when `to` is ASTC
         uint64_t tag = 0;  // second hash of the source blocks, for the texture disk cache (0: not stored on disk)
+        bool fast = false;  // Fast ASTC: BC1 / BC3 rewritten block for block (BC3 blocks with varying alpha encoded)
     };
     struct BcTask {
         uint32_t job;
@@ -4427,8 +4466,9 @@ private:
     double bc_disk_ms_ = 0;      // time those reads took (they run on the render thread)
 
     // BC1 to ASTC 4x4: a block-for-block rewrite (TranscodeBc1ToAstc4x4) about as fast as a plain decode, so it is
-    // neither cached (memory or disk) nor deferred to the background with a quick preview.
-    static bool DirectBc1(const BcJob& j) { return j.kind == BcKind::BC1 && j.to == BcTo::Astc && AstcBlockDim(j.astc) == 4; }
+    // neither cached (memory or disk) nor deferred to the background with a quick preview. BC3 (Fast ASTC) is
+    // cached: its blocks with varying alpha go through the encoder.
+    static bool DirectBc1(const BcJob& j) { return j.fast && j.kind == BcKind::BC1; }
     // Converts rows [k.row0, k.row0 + k.rows) of one slice of job `j` (quick: the preview encode).
     static void ConvertTask(const BcJob& j, const BcTask& k, bool quick) {
         thread_local std::vector<uint8_t> rgba;
@@ -4457,6 +4497,14 @@ private:
                 if (DirectBc1(j)) {  // BC1 at 4x4: rewritten block for block
                     TranscodeBc1ToAstc4x4(out + size_t(k.row0) * size_t(bxn) * 16, blocks, j.bx, bxn, (hh + 3) / 4,
                                           j.punch);
+                    break;
+                }
+                if (j.fast && j.kind == BcKind::BC3) {  // BC3 at 4x4: rewritten where the alpha is one level
+                    const int rows = (hh + 3) / 4;
+                    const size_t enc = TranscodeBc3ToAstc4x4(out + size_t(k.row0) * size_t(bxn) * 16, blocks, j.bx,
+                                                             bxn, rows, quick);
+                    g_bc3_encoded.fetch_add(enc, std::memory_order_relaxed);
+                    g_bc3_rewritten.fetch_add(size_t(bxn) * size_t(rows) - enc, std::memory_order_relaxed);
                     break;
                 }
                 rgba.resize(size_t(j.w) * size_t(hh) * 4);
@@ -4792,6 +4840,7 @@ private:
                     BcJob job{img.bc, img.bc_to, EtcHasPunchThrough(img.nvn_format), blocks,
                               int(l.row_bytes / std::max(1, fi.bytes_per_block)), int(l.rows), w, h, l.depth,
                               stream_ptr_ + off, out_bytes, 0, img.astc_block};
+                    job.fast = img.bc_to == BcTo::Astc && img.astc_block == 4 && FastAstc(img.nvn_format);
                     bool cached = false;
                     if (img.bc_to != BcTo::Decoded && !DirectBc1(job)) {
                         job.key = HashStep(Fnv(blocks, n), uint64_t(img.nvn_format) << 48 ^ uint64_t(w) << 24 ^
@@ -4845,7 +4894,8 @@ private:
         if (img.bc_to != BcTo::Decoded && !bc_jobs_.empty() && !capture_active_) {
             size_t texels = 0;
             for (const BcJob& j : bc_jobs_)
-                if (!DirectBc1(j)) texels += size_t(j.w) * size_t(j.h) * size_t(j.depth);
+                if (!DirectBc1(j))  // Fast ASTC BC3: mostly rewritten, so it counts a quarter
+                    texels += size_t(j.w) * size_t(j.h) * size_t(j.depth) / (j.fast ? 4 : 1);
             if (texels >= kBgTexels) {
                 DeferBcJobs(img, regions);
                 deferred = true;
@@ -9774,6 +9824,10 @@ private:
             LOGI(kTag, "BC textures converted on the CPU: %llu levels in %.0f ms, %llu from the memory cache (%.0f MB)",
                  (unsigned long long)bc_converted_levels_, bc_convert_ms_, (unsigned long long)bc_cache_hits_,
                  etc_cache_bytes_ / 1048576.0);
+            const uint64_t rw = g_bc3_rewritten.exchange(0), en = g_bc3_encoded.exchange(0);
+            if (rw || en)
+                LOGI(kTag, "Fast ASTC BC3 blocks: %llu rewritten (one alpha level), %llu encoded (alpha varies: %.1f%%)",
+                     (unsigned long long)rw, (unsigned long long)en, 100.0 * double(en) / double(rw + en));
             if (TexDiskCache::Get().Enabled()) {
                 const TexDiskCache::Stats ds = TexDiskCache::Get().GetStats();
                 LOGI(kTag, "texture disk cache: %llu levels read back in %.0f ms; on disk %llu levels, %.0f MB "
