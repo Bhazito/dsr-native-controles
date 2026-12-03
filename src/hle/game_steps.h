@@ -3,4 +3,6 @@
 // which step a stuck loading screen sits in (game_steps.cpp).
 namespace dsr::hle::game {
 void LogLoadingSteps();
+// Before the game runs (build df3766a2): logs why STEP_AreaResCheck keeps failing, if it does (issue #134).
+void InstallAreaResProbe();
 }

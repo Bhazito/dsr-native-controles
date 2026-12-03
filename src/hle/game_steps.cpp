@@ -21,6 +21,9 @@
 #include <string>
 #include <vector>
 
+#include <chrono>
+
+#include "arch/arch.h"
 #include "common/log.h"
 #include "hle/os/heap.h"
 #include "runtime/runtime.h"
@@ -223,6 +226,134 @@ void LogLoadingSteps() {
         c.last = now;
         if (!found) LOGW(kTag, "%s: no object in the guest heap (not loading a map through it)", c.name);
     }
+}
+
+// ---- STEP_AreaResCheck probe (issue #134; game build df3766a2 only) ----
+// The step (main+0x6b86fc) passes once two checks on the area object A (MoveMapStep +0x60) do:
+//   main+0x3426e8 (A, dt, two global floats): true when four resource managers all report their sets ready -
+//     M1 main+0x399c1c (M1, A+0x78): per item main+0x38ff08, with progress counters at M1+0x1160..0x1168
+//     M2 main+0x3aa0ec (M2): per item main+0x3a6dc8, counters at M2+0xed8..0xee0
+//     M3 main+0x3d2cd8 (M3): per item main+0x3cce00
+//     M4 main+0x3180e8 (M4)
+//   main+0x34ec64 (A+0x8): every area entry idle or done (the #134 log shows this one passing)
+// The step is replaced by the same code in C++ (same calls, same order, on the main thread); while it has been
+// failing for 10 s it logs, every 20 s, which manager says no and which of its items are not ready.
+namespace {
+uintptr_t g_b = 0;  // main's base
+constexpr uint64_t kStep = 0x6b86fc, kAreaReady = 0x3426e8, kAreaUpdate = 0x33f7b8, kEntriesDone = 0x33f734;
+constexpr uint64_t kM1Got = 0x2275a00, kM2Got = 0x22759f8, kM3Got = 0x2272f78, kM4Got = 0x2272638;
+constexpr uint64_t kM1Check = 0x399c1c, kM2Check = 0x3aa0ec, kM3Check = 0x3d2cd8, kM4Check = 0x3180e8;
+constexpr uint64_t kM1Item = 0x38ff08, kM2Item = 0x3a6dc8, kM3Item = 0x3cce00, kEntriesCheck = 0x34ec64;
+constexpr uint64_t kF1Got = 0x227b910, kF2Got = 0x227b918;
+
+template <typename R = void, typename... A>
+R Call(uint64_t off, A... a) {
+    return arch::GuestCall<R>(reinterpret_cast<const void*>(g_b + off), a...);
+}
+uint64_t Global(uint64_t got) {  // the value of the global the GOT slot points at
+    uint64_t p = 0, v = 0;
+    if (!Read(g_b + got, &p, 8) || !p || !Read(p, &v, 8)) return 0;
+    return v;
+}
+template <typename T>
+T Field(uint64_t a, uint64_t off) {
+    T v{};
+    if (a) Read(a + off, &v, sizeof v);
+    return v;
+}
+
+void ProbeAreaRes(uint64_t a, double stalled_s) {
+    const uint64_t m1 = Global(kM1Got), m2 = Global(kM2Got), m3 = Global(kM3Got), m4 = Global(kM4Got);
+    const uint64_t set = Field<uint64_t>(a, 0x78), entries = Field<uint64_t>(a, 0x8);
+    const bool r1 = m1 && Call<bool>(kM1Check, m1, set);
+    const bool r2 = m2 && Call<bool>(kM2Check, m2);
+    const bool r3 = m3 && Call<bool>(kM3Check, m3);
+    const bool r4 = m4 && Call<bool>(kM4Check, m4);
+    const bool r5 = entries && Call<bool>(kEntriesCheck, entries);
+    LOGW(kTag,
+         "STEP_AreaResCheck failing for %.0f s: M1 %s (0x%llx, counters %d %d %d) | M2 %s (0x%llx, counters %d %d "
+         "%d) | M3 %s (0x%llx) | M4 %s (0x%llx, +0x1e18 %llx) | area entries %s | A+0x78 0x%llx",
+         stalled_s, r1 ? "ready" : "NOT READY", (unsigned long long)m1, Field<int32_t>(m1, 0x1160),
+         Field<int32_t>(m1, 0x1164), Field<int32_t>(m1, 0x1168), r2 ? "ready" : "NOT READY", (unsigned long long)m2,
+         Field<int32_t>(m2, 0xed8), Field<int32_t>(m2, 0xedc), Field<int32_t>(m2, 0xee0), r3 ? "ready" : "NOT READY",
+         (unsigned long long)m3, r4 ? "ready" : "NOT READY", (unsigned long long)m4,
+         (unsigned long long)Field<uint64_t>(m4, 0x1e18), r5 ? "done" : "NOT DONE", (unsigned long long)set);
+    auto items = [&](const char* name, uint64_t m, uint64_t count_off, uint64_t items_off, auto check) {
+        const int n = Field<int32_t>(m, count_off);
+        const uint64_t base = Field<uint64_t>(m, items_off);
+        int shown = 0;
+        for (int i = 0; base && i < n && shown < 16; i++) {
+            const uint64_t it = base + uint64_t(i) * 0x20;
+            int32_t c[3] = {};
+            if (check(it, c)) continue;
+            shown++;
+            const uint64_t obj = Field<uint64_t>(it, 0);
+            LOGW(kTag, "  %s item %d of %d not ready (counters %d %d %d): %s | *item: %s", name, i, n, c[0], c[1],
+                 c[2], Hex(it, 0x20).c_str(), obj ? Hex(obj, 0x60).c_str() : "-");
+        }
+    };
+    if (!r1)
+        items("M1", m1, 0x14, 0x18, [&](uint64_t it, int32_t* c) {
+            return Call<bool>(kM1Item, it, set, Field<int32_t>(m1, 0x10), &c[0], &c[1], &c[2]);
+        });
+    if (!r2) items("M2", m2, 0x10, 0x18, [&](uint64_t it, int32_t* c) { return Call<bool>(kM2Item, it, &c[0], &c[1], &c[2]); });
+    if (!r3) items("M3", m3, 0x10, 0x18, [&](uint64_t it, int32_t*) { return Call<bool>(kM3Item, it); });
+    if (!r4) LOGW(kTag, "  M4: %s | +0x170: %s", Hex(m4, 0x40).c_str(), Hex(m4 + 0x170, 0x60).c_str());
+}
+
+void AreaResCheckStep(uint8_t* self, float dt) {
+    using Clock = std::chrono::steady_clock;
+    static Clock::time_point since{}, last_probe{};
+    static bool failing = false;
+    const uint64_t a = *reinterpret_cast<uint64_t*>(self + 0x60);
+    const float f1 = **reinterpret_cast<float**>(g_b + kF1Got), f2 = **reinterpret_cast<float**>(g_b + kF2Got);
+    const bool ready = Call<bool>(kAreaReady, a, dt, f1, f2);
+    Call<void>(kAreaUpdate, a, dt, 1, 1, 0);
+    const bool done = ready && Call<bool>(kEntriesDone, a);
+    const Clock::time_point now = Clock::now();
+    if (done) {
+        if (failing) {
+            const double s = std::chrono::duration<double>(now - since).count();
+            if (s >= 10) LOGW(kTag, "STEP_AreaResCheck passed after %.1f s", s);
+        }
+        failing = false;
+        (*reinterpret_cast<int32_t*>(self + 0xc))++;
+        return;
+    }
+    if (!failing) {
+        failing = true;
+        since = now;
+        last_probe = now - std::chrono::seconds(20);
+        return;
+    }
+    const double s = std::chrono::duration<double>(now - since).count();
+    if (s >= 10 && now - last_probe >= std::chrono::seconds(20)) {
+        last_probe = now;
+        ProbeAreaRes(a, s);
+    }
+}
+}  // namespace
+
+void InstallAreaResProbe() {
+    Runtime& rt = dsr::GetRuntime();
+    if (rt.main_nso.build_id_hex.rfind("df3766a2", 0) != 0) return;
+    g_b = rt.main.base();
+    // The step's first instructions: str d8,[sp,#-0x30]! / stp x20,x19,[sp,#0x10]; and the callees' entries.
+    const struct { uint64_t at; uint32_t insn; } want[] = {
+        {kStep, 0xfc1d0fe8}, {kStep + 4, 0xa9014ff4}, {kAreaReady, 0xf81a0ffc}, {kAreaUpdate, 0xd10243ff},
+        {kEntriesDone, 0xf9400400}, {kM1Check, 0xa9bb67fa}, {kM2Check, 0xf81b0ff9}, {kM3Check, 0xa9bd57f6},
+        {kM4Check, 0xd101c3ff}, {kM1Item, 0xf81a0ffb}, {kM2Item, 0xf81b0ff9}, {kM3Item, 0xa9bd57f6},
+        {kEntriesCheck, 0xb98d7008}};
+    for (const auto& w : want)
+        if (*reinterpret_cast<const uint32_t*>(g_b + w.at) != w.insn) {
+            LOGW(kTag, "area resource probe not installed: main+0x%lx differs", (unsigned long)w.at);
+            return;
+        }
+    std::string err;
+    if (rt.main.HookFunction(kStep, reinterpret_cast<void*>(&AreaResCheckStep), &err))
+        LOGI(kTag, "area resource probe on STEP_AreaResCheck (main+0x%lx)", (unsigned long)kStep);
+    else
+        LOGW(kTag, "area resource probe not installed: %s", err.c_str());
 }
 
 }  // namespace dsr::hle::game
