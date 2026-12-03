@@ -812,7 +812,13 @@ int DecGetOutputBuffer(void* self, int index, void* buffer) {
             ct = d->crop_top;
         }
         const size_t pitch = size_t(w) * 4;
-        const size_t need_src = size_t(o.offset) + size_t(stride) * size_t(slice) * 3 / 2;
+        // The bytes the conversion reads (ConvertNv12Rows): up to the end of the last row it uses in each plane.
+        // Not stride * slice * 3/2: some decoders (Exynos, Galaxy A56: issue #113, 128 bytes short) leave out the
+        // padding after the last chroma row, and the whole video was copied raw (black) instead of converted.
+        const size_t last_y = size_t(h - 1 + ct) * size_t(stride) + size_t(cl) + size_t(w);
+        const size_t last_uv = size_t(stride) * size_t(slice) + size_t((h - 1 + ct) / 2) * size_t(stride) +
+                               size_t(cl & ~1) + size_t((w + 1) & ~1);
+        const size_t need_src = size_t(o.offset) + std::max(last_y, last_uv);
         if (size_t(cap) < need_src) {
             if (!d->logged_convert) {
                 d->logged_convert = true;

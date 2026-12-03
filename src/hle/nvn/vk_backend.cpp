@@ -44,6 +44,7 @@
 #include <sys/resource.h>
 #include <dlfcn.h>
 #include <unistd.h>
+#include <utility>
 
 #include "common/log.h"
 #include "common/profiler.h"
@@ -59,8 +60,10 @@
 #include "hle/nvn/parallel.h"
 #include "runtime/runtime.h"
 #include "hle/nvn/layout.h"
+#include "hle/nvn/hud_layout.h"
 #include "hle/os/os.h"
 #include "hle/os/write_watch.h"
+#include "hle/nvn/shader/spirv_builder.h"
 #include "hle/nvn/shader/translator.h"
 #include "hle/nvn/tex_disk_cache.h"
 #include "hle/nvn/state.h"
@@ -1627,6 +1630,11 @@ public:
     void Present(const TexRef& tex) override {
         std::lock_guard<std::mutex> lk(m_);
         if (Lost() || !EnsureDevice()) return;
+        hud_menu_seen_ = false;
+        marker_follow_ = 99;
+        frame_world_draws_ = 0;
+        hud_prev_group_ = -1;
+        hud_prev_vs_ = 0;
         FinishUploads();
         ReportDraws();
         ProfCollect();
@@ -1648,16 +1656,23 @@ public:
         Image* sharp = nullptr;
         if (src) {
             src->presented = true;
-            if (sharp_w_ && src->width == sharp_rw_ && src->height == sharp_rh_) sharp = SharpImage(*src);
+            if (!adaptive_low_ && sharp_w_ && src->width == sharp_rw_ && src->height == sharp_rh_) sharp = SharpImage(*src);
         }
         Image* const game_frame = src;
         if (sharp) src = sharp;  // its size decides the swapchain's
         // The swapchain is sized for the game's frame (see EnsureSwapchain): a frame of another size remakes it.
-        if (src && dsr::GetRuntime().config.compositor_scaling && (src->width != frame_w_ || src->height != frame_h_)) {
+        // With adaptive_output the swapchain only grows: the output image shrinking and growing again (the levels, see
+        // AdaptiveOutputUpdate) is scaled to it by the blit below, so no step remakes the swapchain (a hitch).
+        if (src && (dsr::GetRuntime().config.compositor_scaling || dsr::GetRuntime().config.adaptive_output) &&
+            (src->width != frame_w_ || src->height != frame_h_) &&
+            (!dsr::GetRuntime().config.adaptive_output || frame_w_ == 0 || src->width > frame_w_ ||
+             src->height > frame_h_)) {
             frame_w_ = src->width;
             frame_h_ = src->height;
             if (swapchain_) swapchain_dirty_ = true;
         }
+        if (swapchain_ && WantFifoHold() != fifo_switched_) swapchain_dirty_ = true;  // the 30 cap was set or lifted
+        if (swapchain_) UpdatePacingMode();
         if (!EnsureSwapchain()) return;
         // Acquire, copy and present run on the recorder after this frame's commands; the render thread goes on.
         BeginCommands();
@@ -1676,6 +1691,13 @@ public:
                 logged_first_image_ = true;
                 LOGI(kTag, "showing the game's frame: %dx%d (format %d)", pj.sw, pj.sh, src->nvn_format);
             }
+            if (game_frame && (game_frame->width != last_game_w_ || game_frame->height != last_game_h_)) {
+                if (last_game_w_)
+                    LOGI(kTag, "game frame size: %dx%d -> %dx%d", last_game_w_, last_game_h_, game_frame->width,
+                         game_frame->height);
+                last_game_w_ = game_frame->width;
+                last_game_h_ = game_frame->height;
+            }
         }
         barriers_ += 2;
         ProfPresentEnd();
@@ -1688,9 +1710,15 @@ public:
         sl.pending = true;
         sl.submits_queued++;
         sl.seq = ++submit_seq_;
+        pj.seq = sl.seq;
+        pj.frame_start = note_frame_start_;
+        pj.frame_slot = note_frame_slot_;
+        pj.game_present = note_game_present_;
+        pj.render_present = SteadyNs();
         Rec([this, i = slot_, pj](VkCommandBuffer) { PresentSlot(i, pj); });
         Publish();
         NextSlot();
+        AdaptiveOutputUpdate();
         if (++presented_ == 1) LOGI(kTag, "first frame on screen");
         SplitAutoCheck();
         dsr::platform::CountFrameShown();
@@ -1962,6 +1990,8 @@ private:
         shaders_ = {};
         samplers_ = {};
         etc_cache_ = {};
+        etc_order_ = {};
+        etc_cache_bytes_ = 0;
         {
             std::lock_guard<std::mutex> flk(frames_mutex_);
             pending_frames_ = {};
@@ -1989,7 +2019,19 @@ private:
     struct PresentJob {
         VkImage src = VK_NULL_HANDLE;  // the game's frame (in TRANSFER_SRC layout), or none: black
         int sw = 0, sh = 0;
+        uint64_t seq = 0;                                  // the slot's submission (its GPU time)
+        int64_t frame_start = 0, game_present = 0, render_present = 0;  // steady ns (late-frame diagnostics)
+        int64_t frame_slot = 0;  // the refresh the frame limiter paced the frame on (0: not on the grid)
     };
+    int64_t note_frame_start_ = 0, note_game_present_ = 0, note_frame_slot_ = 0;
+    void NoteGamePresent(int64_t frame_start_ns, int64_t present_ns, int64_t frame_slot_ns) override {
+        note_frame_start_ = frame_start_ns;
+        // Taken on the game thread with the frame (read here, the render thread being up to two frames behind,
+        // it was often the next frame's refresh: held frames were then meant for a refresh two away, a refresh
+        // early and late in turn whenever the render thread fell behind or caught up; Thor 15:12 log).
+        note_frame_slot_ = frame_slot_ns;
+        note_game_present_ = present_ns;
+    }
     // ---- presentation check: twice (presents 300 and 1200), the middle row of what went to the screen and of the
     // game's frame are read back and compared in the log (a black screen with a good frame: the copy to the screen).
     VkBuffer pcheck_buf_ = VK_NULL_HANDLE;
@@ -2099,7 +2141,7 @@ private:
     // Nothing is held here: holding frames on this thread stalled the game behind them (it then waited at its
     // presents, input already read: a refresh of added latency). Each frame's distance from that middle goes to the
     // frame limiter (ReportPresentSlack), which moves its phase.
-    bool mailbox_ = false;
+    std::atomic<bool> mailbox_{false};  // synced pacing is on (mailbox, or FIFO at a 30 cap): UpdatePacingMode
     int64_t mailbox_shown_ = 0;   // the refresh the previous frame was expected on (steady_clock ns)
     double gpu_est_ms_ = 0;       // GPU time of a frame's submission: rises at once, falls slowly
     std::atomic<uint64_t> pace_frames_{0}, pace_off_us_{0}, pace_dropped_{0}, pace_repeated_{0}, pace_held_{0},
@@ -2124,11 +2166,19 @@ private:
         const int64_t done = now + int64_t(gpu_est_ms_ * 1e6);
         const int64_t k = (done + margin - vs + (done + margin >= vs ? vp / 2 : -vp / 2)) / vp;  // nearest refresh
         const int64_t err = done - (vs + k * vp - margin);  // > 0: later than the aim; within half a refresh
-        dsr::ReportPresentSlack(-double(err) / 1e6);
+        // Display timing steers the phase (FeedDisplayMargin): no estimate-based slack and no holding here.
+        const bool fed = DisplayFed();
+        // Near half a refresh off, the nearest refresh flips from frame to frame: errors of +8 and -8 ms (the same
+        // moment, at the edge between two refreshes) averaged to nothing and the frame limiter's phase stayed there,
+        // dropping and repeating frames for seconds (Thor, after the intro movie: 13 frames in a row 6-8 ms "late",
+        // 7 dropped and 9 repeated in 10 s). There the error counts as late, whichever side it fell on: the phase
+        // then moves one way (earlier) until frames are back near their aim.
+        const int64_t edge = vp * 3 / 10;
+        if (!fed) dsr::ReportPresentSlack(-double(std::llabs(err) > edge ? std::llabs(err) : err) / 1e6);
         pace_off_us_ += uint64_t(std::llabs(err) / 1000);
         // Diagnostics: a frame finishing over 6 ms after its aim (8 ms more and it misses its refresh) logs what the
         // game's threads ran in the 40 ms before (profiler; at most 20 per 10 s).
-        if (err > 6'000'000) {
+        if (err > 6'000'000 && !fed) {
             static int64_t window = 0;
             static int logged = 0;
             if (now - window > 10'000'000'000) {
@@ -2148,13 +2198,467 @@ private:
         // Early: held back to its aim, at most 3 ms (frames can then aim 1.5 ms early on average, the frame limiter
         // keeping them there, and a late one has that much more room before it misses its refresh). Longer holds
         // stalled the game behind them before.
-        if (err < 0) {
+        if (err < 0 && !fed) {
             const int64_t hold = std::min(-err, kMaxHold);
             std::this_thread::sleep_for(std::chrono::nanoseconds(hold));
             pace_held_++;
             pace_hold_us_ += uint64_t(hold / 1000);
         }
     }
+    // ---- when frames reached the screen (VK_GOOGLE_display_timing) ----
+    bool display_timing_ = false;
+    PFN_vkGetPastPresentationTimingGOOGLE get_past_timing_ = nullptr;
+    uint32_t present_id_ = 0;
+    uint64_t last_shown_ns_ = 0;
+    std::vector<VkPastPresentationTimingGOOGLE> past_;
+    std::atomic<uint64_t> shown_n_{0}, shown_long_{0}, shown_max_us_{0}, shown_sum_us_{0};
+    void CollectDisplayTiming() {
+        if (!display_timing_ || !swapchain_) return;
+        uint32_t n = 0;
+        if (get_past_timing_(device_, swapchain_, &n, nullptr) != VK_SUCCESS || !n) return;
+        past_.resize(n);
+        if (get_past_timing_(device_, swapchain_, &n, past_.data()) < 0) return;
+        int64_t vs = 0, vp = 0;
+        g_vsync.Get(&vs, &vp);
+        const double refresh_ms = vp > 0 ? vp / 1e6 : 1000.0 / std::max(1, dsr::FrameRateNow());
+        for (uint32_t k = 0; k < n; k++) {
+            const uint64_t t = past_[k].actualPresentTime;
+            if (!t) continue;
+            // Frames presented but never reported shown: replaced by a newer one before the screen took them.
+            if (last_fed_id_ && past_[k].presentID > last_fed_id_ + 1)
+                shown_missing_ += past_[k].presentID - last_fed_id_ - 1;
+            if (past_[k].presentID > last_fed_id_) {
+                const uint32_t prev = last_fed_id_;
+                const int slot = SlotShift(past_[k], prev, last_fed_ns_, vp);
+                // Early only if the frame shown before it was on its own refresh: after one shown a refresh late,
+                // the next frame on time also has fewer refreshes behind it than frames (Thor 12:49 log: heavier
+                // GPU frames, the drop after them reported as "came a refresh early").
+                const bool early = slot < 0 && !last_fed_late_;
+                last_fed_late_ = slot > 0;
+                last_fed_id_ = past_[k].presentID;
+                last_fed_ns_ = t;
+                PinLearn(past_[k]);
+                FeedDisplayMargin(past_[k], vp, early);
+                ExplainFrame(past_[k], prev, vp, early);
+            }
+            if (last_shown_ns_ && t > last_shown_ns_) {
+                const double ms = double(t - last_shown_ns_) / 1e6;
+                if (ms < 500.0) {  // not a pause
+                    dsr::platform::FrameGraphAdd(1, float(ms));
+                    shown_n_++;
+                    shown_sum_us_ += uint64_t(ms * 1000);
+                    if (ms > 1.5 * refresh_ms * std::max(1.0, std::round(1000.0 / std::max(1, dsr::FrameRateNow()) / refresh_ms)))
+                        shown_long_++;
+                    if (uint64_t(ms * 1000) > shown_max_us_) shown_max_us_ = uint64_t(ms * 1000);
+                }
+            }
+            if (t > last_shown_ns_) last_shown_ns_ = t;
+        }
+    }
+    // Frame pacing synced, with display timing: the limiter's phase follows how early each frame was really ready
+    // for the compositor (presentMargin: from the GPU finishing it to the compositor taking it, within a refresh),
+    // aiming at half a refresh. Before, it followed an estimate of when the GPU would finish (the time of the frame's
+    // last submission), which split submissions made wrong: at a GPU-heavy spot on the Thor the estimate said
+    // 1-2 ms while each frame took 13 ms, frames reached the compositor right at its deadline, and a third of them
+    // were dropped (375 of 600 shown in 10 s, every game frame on time). The margin is what decides drops; it is
+    // measured, the same on every phone, and needs no estimate.
+    uint64_t last_fed_id_ = 0, last_fed_ns_ = 0;
+    int64_t display_fed_at_ = 0;
+    // A frame shown a refresh before the one it was paced for. In mailbox mode a frame is shown at the first refresh
+    // after it is ready, and a frame a few ms lighter than usual (GPU time 8.5 instead of 12 ms) could be ready
+    // before the refresh ahead of its own: the frame before it was replaced (never shown) and the next refresh
+    // repeated it. Seen in the display times: fewer refreshes went by since the previous frame shown than frames
+    // were presented (a late frame shows the opposite). Its margin is then small ("just made it": ready just before
+    // the earlier refresh) though it was early (Thor, 10:21 log: runs of 8-13 such frames, all parts at or below
+    // typical). Holding each frame to its refresh (desiredPresentTime) made it worse: a held frame waits in the
+    // mailbox, and the next one, presented ~17 ms later while the GPU is 25 ms deep, replaced it (10:46 log).
+    // Refreshes gone by since the previous frame shown, less the frames presented since (in frame periods): below
+    // 0 the frame came early, above 0 late (or one before it was), 0 on its refresh or not known.
+    bool last_fed_late_ = false;
+    int SlotShift(const VkPastPresentationTimingGOOGLE& p, uint32_t prev_id, uint64_t prev_ns, int64_t vp) const {
+        if (!prev_id || !prev_ns || vp <= 0 || p.actualPresentTime <= prev_ns || p.presentID <= prev_id) return 0;
+        const double period = 1e9 / std::max(1, dsr::FrameRateNow());
+        const int64_t spacing = std::llround(period / double(vp));
+        if (spacing < 1 || std::fabs(double(spacing * vp) - period) > 0.03 * period) return 0;  // off the grid
+        const double slots = double(p.actualPresentTime - prev_ns) / double(spacing * vp);
+        if (slots > 4.0) return 0;  // a pause or a hitch: nothing to tell
+        return int(std::llround(slots) - int64_t(p.presentID - prev_id));
+    }  // steady ns of the last fed margin (MailboxHold stands down while it is fresh)
+    std::atomic<uint64_t> margin_n_{0}, margin_sum_us_{0}, margin_edge_{0}, shown_missing_{0};
+    void FeedDisplayMargin(const VkPastPresentationTimingGOOGLE& p, int64_t vp, bool early) {
+        if (!mailbox_ || vp <= 0 || !p.earliestPresentTime) return;  // no compositor timestamps for it
+        const double rd = vp / 1e6;
+        const bool pinned = PinnedSlot(p.presentID);
+        const int span = pinned ? std::max(2, pinned_span_) : 1;  // refreshes a frame stays on screen
+        double margin = pinned ? TrueMargin(p) : double(p.presentMargin) / 1e6;
+        const bool usable = margin >= 0.0 && margin <= 4.0 * span * rd;
+        if (pinned) {
+            // Where it landed against its refresh needs only the time it was shown: judged even when the margin is
+            // not usable (Thor 15:50 log: from 15:51 on hardly any held frame gave a usable margin, and nothing was
+            // corrected for the rest of the session).
+            double gpu[5];
+            const bool heavy = FrameParts(p.presentID, gpu, 0) && gpu_typ_ > 0 && gpu[4] > gpu_typ_ + 0.2 * rd;
+            PinLanded(p, vp, usable, usable && margin >= 0.9 * rd, span, heavy);
+        }
+        if (!usable) return;
+        if (pinned) {
+            // Held to its refresh: it cannot be shown early, so the margin is whole (it waited, it was early).
+            const bool waited = margin >= 0.9 * rd;
+            if (waited) held_++;
+            margin = std::min(margin, (span - 0.01) * rd);
+        } else {
+            margin = std::fmod(margin, rd);
+        }
+        margin_n_++;
+        margin_sum_us_ += uint64_t(margin * 1000);
+        if (margin < 0.15 * rd) margin_edge_++;
+        // The aim: half a refresh of margin, more while the GPU time of frames varies. The drops left were frames
+        // 1.5-3.5 ms heavier than typical, coming in runs (a heavier scene: shadow map 1.4 -> 3.5 ms, 200 -> 480
+        // draws; Thor, 09:31 log): an aim that leaves room for the usual upward swings keeps them on their
+        // refresh, at the cost of showing frames that much later. At most a tenth of a refresh (1.7 ms at 60 Hz):
+        // with up to a quarter (aim 10-12 ms) a frame only 5 ms lighter than usual reached the refresh before its own
+        // (SlotShift); at half a refresh plus a tenth it takes 7.
+
+        double parts[5];
+        if (FrameParts(p.presentID, parts, 0) && parts[4] > 0 && parts[4] < 4.0 * rd) {
+            const double g = parts[4];
+            gpu_typ_ = gpu_typ_ > 0 ? gpu_typ_ + 0.05 * (g - gpu_typ_) : g;
+            const double up = std::max(0.0, g - gpu_typ_);  // heavier than typical
+            // Rises quickly (a heavier stretch), falls back over a few seconds.
+            gpu_swing_ = up > gpu_swing_ ? gpu_swing_ + 0.3 * (up - gpu_swing_) : gpu_swing_ + 0.01 * (up - gpu_swing_);
+        }
+        // Held frames (a frame on screen for `span` refreshes): the middle of the time they may be ready in.
+        const double aim = pinned ? 0.5 * span * rd : 0.5 * rd + std::min(0.1 * rd, 1.5 * gpu_swing_);
+        aim_sum_us_ += uint64_t(aim * 1000);
+        // Held frames do not steer the frame limiter. A held frame waits for its refresh on purpose, so its margin
+        // read "early" and the phase kept moving later (to 33 ms, then wrapping), each move shifting when frames
+        // were ready against the refreshes they were held to, and each wrap moving those refreshes a whole frame:
+        // 40-60 frames a 10 s a refresh early or late in gameplay (Thor 15:19 log). While frames are held the
+        // limiter keeps a fixed phase (SetPacingHold), so the frames' refreshes form a fixed schedule two refreshes
+        // apart; only a frame not ready for its refresh moves it (PinLanded: a refresh later after three).
+        // The report itself still goes out, neutral (kPacingSlackMs, no correction): the limiter paces on the refresh
+        // grid only while reports are fresh. Without them it left the grid every half second, 120 frames a 10 s
+        // unpaced and unheld, with 9 restarts (Thor 15:43 log).
+        if (pinned) {
+            dsr::ReportPresentSlack(1.5);
+            display_fed_at_ = SteadyNs();
+            return;
+        }
+        // Slack as the limiter takes it (positive: earlier than its aim; it settles at kPacingSlackMs = 1.5, which
+        // this cancels): margin over the aim = early, start later; under = late, start earlier.
+        dsr::ReportPresentSlack(1.5 + (margin - aim));
+        display_fed_at_ = SteadyNs();
+        // Within a fifth of a refresh of either edge: the phase moves 3 ms at once instead of easing over a dozen
+        // frames, then waits 3 shown frames (the feedback's delay) before reacting again. The drops left after
+        // display-timed pacing came in runs (a stretch of heavier GPU frames, 3-5 ms later each: Thor, 08:33 log,
+        // several near misses in a row before the phase had moved); in a simulation of that (GPU-time steps of
+        // 3-8 ms, 1.2 ms noise, 3 frames of feedback delay) a third fewer frames were dropped.
+        if (early && !pinned) {
+            // Shown a refresh early, and the frames after it will be too (as light, as soon ready) until the phase
+            // moves: at once all the way to the aim before that earlier refresh, instead of 3 ms per 4 frames while
+            // they nearly miss it, one after another. (Moving back later would repeat a frame now.)
+            dsr::NudgePacingPhase(-std::max(0.0, aim - margin));
+            margin_cooldown_ = 3;
+            early_n_++;
+        } else if (margin_cooldown_ > 0) {
+            margin_cooldown_--;
+        } else if (margin < 0.2 * rd) {
+            dsr::NudgePacingPhase(-3.0);
+            margin_cooldown_ = 3;
+            margin_nudges_++;
+        } else if (margin > (pinned ? (span - 0.2) * rd : std::min(0.95 * rd, aim + 0.3 * rd))) {
+            dsr::NudgePacingPhase(3.0);
+            margin_cooldown_ = 3;
+            margin_nudges_++;
+        }
+    }
+    // ---- frames held to their refresh, at frame rates of two or more refreshes a frame (synced pacing) ----
+    // At 30 fps on 60 Hz each frame is meant to stay two refreshes. In mailbox mode a frame is shown at the first
+    // refresh after it is ready, so one ready more than a refresh before its own was shown a refresh early (16.7 +
+    // 50 ms), and one a little late a refresh late. And with the GPU taking longer than a refresh (17.5 ms a frame:
+    // its clock drops at 30 fps), the margin taken modulo a refresh read "ready 1 ms before" for frames ~18 ms early:
+    // the corrections moved the phase for nothing (3 -> 14 -> 9 ms) until frames changed refresh (Thor 13:57 log:
+    // a stutter every few seconds). Now each present carries the refresh it is meant for (desiredPresentTime): the
+    // newest frame reported shown, `span` refreshes per frame further on, less half a refresh. Android does not show
+    // it before then, and the margin is whole (see FeedDisplayMargin). At 60 fps on 60 Hz this was worse: the next
+    // frame, presented 17 ms later while the GPU is 25 ms deep, replaced the held one in the mailbox; with two or
+    // more refreshes a frame the next one comes a whole frame period later than a frame can be held. (Not so: a frame
+    // is handed over ~25 ms before the GPU is done, and held frames were replaced at 30 fps too: held only in FIFO,
+    // see WantFifoHold.)
+    static constexpr int kPinned = 64;
+    uint32_t pinned_ids_[kPinned] = {};  // present IDs sent with a desired time
+    uint64_t pinned_at_[kPinned] = {};   // ... and the refresh each was meant for
+    int pinned_span_ = 0;                // refreshes per frame of the last held one
+    std::atomic<uint64_t> held_{0}, pinned_n_{0};
+    bool PinnedSlot(uint32_t id) const { return pinned_ids_[id % kPinned] == id; }
+    // From the frame being ready to the compositor latching it, in ms. Android reports it less whole refreshes
+    // (presentMargin, with earliestPresentTime moved back by as many): those are added back.
+    static double TrueMargin(const VkPastPresentationTimingGOOGLE& p) {
+        double m = double(p.presentMargin) / 1e6;
+        if (p.earliestPresentTime && p.actualPresentTime >= p.earliestPresentTime)
+            m += double(p.actualPresentTime - p.earliestPresentTime) / 1e6;
+        return m;
+    }
+    // The refresh a held frame is meant for: the refresh the frame limiter paced it on (its slot on the refresh
+    // grid, LastFrameSlotNs) plus a latency learned once. A chain of its own (each frame's refresh a frame period
+    // after the last one's) drifted from the frames: when the limiter's phase wrapped, every frame moved a refresh
+    // against it, and the frames landed a refresh early and late in turn while the request time swung 4 -> 25 ms
+    // (Thor 14:58 log). Tied to the slot, a frame's refresh moves with it.
+    // The latency: the median of (shown - slot) over 16 frames before holding starts, then followed by the frames
+    // landing on their refresh (a tenth of each one's offset); three in a row late because not ready add a refresh.
+    // What is asked (desiredPresentTime) is the refresh less pin_bias_: Android compares the request with its own
+    // expected time of each refresh. Ready yet shown a refresh late: a quarter refresh earlier; shown early: a
+    // quarter later.
+    static constexpr int kSlotRecs = 64;
+    struct SlotRec {
+        uint32_t id = 0;
+        int64_t slot = 0;
+    } slot_by_id_[kSlotRecs];
+    std::vector<int64_t> lat_samples_;
+    int64_t pin_lat_ = 0;     // shown - slot of a frame on its refresh (ns); 0 = being learned
+    int64_t pin_bias_ = 0;    // how much before its refresh a frame is asked for (ns)
+    int64_t pin_base_ = 0;    // pin_lat_ as learned (the schedule moves back no earlier than this)
+    int pin_late_run_ = 0, pin_calm_ = 0;
+    // Late frames that were not ready, by frame number (the last few): a refresh more once 3 fall within 2 s. Scattered
+    // misses of a scene whose GPU time sits near the deadline (Thor, ~16 ms of 33) never came 3 in a row.
+    uint64_t pin_frame_n_ = 0, pin_late_at_[3] = {};
+    uint64_t pin_earlier_at_ = 0;  // frame number of the last move back earlier
+    int pin_calm_mult_ = 1;
+    std::atomic<uint64_t> pin_not_ready_n_{0}, pin_unknown_n_{0};  // late held frames: not ready / not known        // calm time multiplier: doubled when a move back earlier soon proved too early
+    std::atomic<uint64_t> pin_moves_later_{0}, pin_moves_earlier_{0};
+    std::atomic<uint64_t> pin_on_target_{0}, pin_late_{0}, pin_early_{0}, pin_overheld_n_{0};
+    std::atomic<bool> pin_reset_req_{false};
+    void PinReset() {
+        pin_lat_ = pin_base_ = 0;
+        pin_bias_ = 0;  // set again on the next held frame (half a refresh)
+        lat_samples_.clear();
+        pin_late_run_ = pin_calm_ = 0;
+        pin_late_at_[0] = pin_late_at_[1] = pin_late_at_[2] = 0;
+        pin_earlier_at_ = 0;
+        pin_calm_mult_ = 1;
+    }
+    // Every frame shown: before holding starts, the latency is learned from it.
+    void PinLearn(const VkPastPresentationTimingGOOGLE& p) {
+        if (pin_lat_ || !fifo_hold_) return;
+        const SlotRec& r = slot_by_id_[p.presentID % kSlotRecs];
+        if (r.id != p.presentID || !r.slot) return;
+        const int64_t d = int64_t(p.actualPresentTime) - r.slot;
+        if (d <= 0 || d > 200'000'000) return;
+        lat_samples_.push_back(d);
+        if (lat_samples_.size() < 16) return;
+        std::sort(lat_samples_.begin(), lat_samples_.end());
+        pin_lat_ = pin_base_ = lat_samples_[lat_samples_.size() / 2];
+        lat_samples_.clear();
+        LOGI(kTag, "frames held to their refresh from now: shown %.1f ms after the refresh they were paced on",
+             pin_lat_ / 1e6);
+    }
+    // A held frame shown: on its refresh, a refresh (or more) late, or early.
+    // Late though ready: asked for too late, a quarter refresh earlier from now, at most three quarters. Asked a whole
+    // refresh or more early (up to 1.5 refreshes before), a frame is asked for the refresh before its own, and
+    // Android stopped reporting usable margins (Thor 15:50 log: 20.9 ms asked, from then on no held frame gave one).
+    // Late again with that much: the schedule moves a refresh later instead. Late and not ready, or late in a
+    // GPU-heavier stretch (a frame more than a fifth of a refresh above the typical GPU time): three in a row move the
+    // schedule a refresh later (Thor 15:50: GPU 16 -> 22-23 ms a frame, and three slipped a refresh while what was
+    // asked went 8.4 -> 20.9 ms).
+    // A frame whose margin is not usable says nothing of whether it was ready: it counts for neither. (Counted as not
+    // ready, the schedule ran away: the later it was, the earlier frames were ready, the more margins were too long to
+    // use, and every three late ones moved it later again: 32.6 -> 199.6 ms in a minute, Thor 16:16 log.) The
+    // schedule stays within one refresh of what was learned (32.6 ms at most 49 on a Thor), and comes back: 5 s without a frame late and not ready (or
+    // heavy) and it moves a refresh earlier, down to what was learned.
+    void PinLanded(const VkPastPresentationTimingGOOGLE& p, int64_t vp, bool usable, bool waited, int span,
+                   bool heavy) {
+        const int64_t meant = int64_t(pinned_at_[p.presentID % kPinned]);
+        const int64_t off = int64_t(p.actualPresentTime) - meant;
+        const int64_t refreshes = (off + (off >= 0 ? vp / 2 : -vp / 2)) / vp;
+        const double rd = vp / 1e6;
+        const int calm_frames = int(5000.0 / (span * rd)) * pin_calm_mult_;
+        const uint64_t fn = ++pin_frame_n_;
+        const auto move_later = [&] {
+            if (pin_lat_ + vp > pin_base_ + vp + vp / 4) return false;
+            pin_lat_ += vp;
+            pin_moves_later_++;
+            pin_late_at_[0] = pin_late_at_[1] = pin_late_at_[2] = 0;
+            // Back earlier and soon late again: stay later for longer next time (up to 8 x 5 s).
+            if (pin_earlier_at_ && fn - pin_earlier_at_ < uint64_t(2 * calm_frames))
+                pin_calm_mult_ = std::min(pin_calm_mult_ * 2, 8);
+            return true;
+        };
+        if (refreshes == 0) {
+            pin_on_target_++;
+            pin_late_run_ = 0;
+            pin_lat_ += off / 10;  // follow the screen's refresh times
+        } else if (refreshes > 0) {
+            pin_late_++;
+            // No usable margin: the earliest time it could have been shown still tells whether it was ready for its
+            // refresh (Thor 21:19 log: up to 139 of 300 held frames late, nearly all without a usable margin, and
+            // the schedule never moved).
+            bool unknown = !usable;
+            if (unknown && p.earliestPresentTime && p.earliestPresentTime <= p.actualPresentTime &&
+                int64_t(p.earliestPresentTime) > meant + vp / 4) {
+                unknown = false;  // could not have been shown on its refresh: not ready
+                waited = false;
+            }
+            if (!unknown && !(waited && !heavy)) pin_not_ready_n_++;
+            if (unknown) {
+                pin_unknown_n_++;  // not known whether it was ready: neither way
+            } else if (waited && !heavy) {  // it was ready: asked for too late
+                pin_overheld_n_++;
+                if (pin_bias_ < 3 * vp / 4) {
+                    pin_bias_ = std::min(pin_bias_ + vp / 4, 3 * vp / 4);
+                } else if (move_later()) {
+                    pin_bias_ = vp / 2;
+                    pin_late_run_ = 0;
+                    pin_calm_ = 0;
+                }
+            } else {
+                pin_calm_ = 0;
+                // Not ready in time: 3 in a row, or 3 within 2 s (frames take longer now): a refresh more.
+                pin_late_at_[0] = pin_late_at_[1];
+                pin_late_at_[1] = pin_late_at_[2];
+                pin_late_at_[2] = fn;
+                const uint64_t window = uint64_t(std::max(3.0, 2000.0 / (span * rd)));
+                if (++pin_late_run_ >= 3 || (pin_late_at_[0] && fn - pin_late_at_[0] < window)) {
+                    pin_late_run_ = 0;
+                    move_later();
+                }
+            }
+        } else {
+            pin_early_++;
+            pin_late_run_ = 0;
+            pin_bias_ = std::max<int64_t>(0, pin_bias_ - vp / 4);
+        }
+        if (++pin_calm_ >= calm_frames) {
+            pin_calm_ = 0;
+            if (pin_lat_ - vp >= pin_base_ - vp / 4) {
+                pin_lat_ -= vp;
+                pin_moves_earlier_++;
+                pin_earlier_at_ = fn;
+            }
+        }
+    }
+    uint64_t PinnedPresentTime(uint32_t id, int64_t slot) {
+        if (pin_reset_req_.exchange(false)) PinReset();
+        pinned_ids_[id % kPinned] = 0;
+        slot_by_id_[id % kSlotRecs] = {id, slot};
+        if (!display_timing_ || !fifo_hold_ || !dsr::GetRuntime().config.mailbox_pacing || !slot ||
+            !pin_lat_)
+            return 0;
+        int64_t vs, vp;
+        if (!g_vsync.Get(&vs, &vp) || vp <= 0) return 0;
+        const double period = 1e9 / std::max(1, dsr::FrameRateNow());
+        const int64_t span = std::llround(period / double(vp));
+        if (span < 2 || std::fabs(double(span * vp) - period) > 0.03 * period) return 0;  // 60 fps at 60 Hz
+        if (!pin_bias_) pin_bias_ = vp / 2;
+        const int64_t meant = slot + pin_lat_;
+        const int64_t now = SteadyNs();
+        if (meant > now + 8 * span * vp) return 0;  // implausible: as soon as ready
+        pinned_ids_[id % kPinned] = id;
+        pinned_at_[id % kPinned] = uint64_t(meant);
+        pinned_span_ = int(span);
+        pinned_n_++;
+        return uint64_t(std::max<int64_t>(1, meant - pin_bias_));
+    }
+    int margin_cooldown_ = 0;
+    double gpu_typ_ = 0, gpu_swing_ = 0;  // typical GPU time of a frame, and how far above it frames go (ms)
+    std::atomic<uint64_t> margin_nudges_{0}, aim_sum_us_{0}, early_n_{0};
+    // ---- late-frame diagnostics: where the time went for frames that nearly missed the compositor or were never
+    // shown. Per frame: the game's own work (its frame start to its present), the render thread (translating it, to
+    // its Present), the recorder (to the present's submission), and from there to ready for the compositor (the GPU
+    // finishing its queue; display timing: when it was shown less its margin, so plus a constant), with the GPU
+    // time of the frame. Each part against its typical value (slow average): the part that grew is the cause.
+    struct FrameRec {
+        uint32_t id = 0;
+        uint64_t seq = 0;
+        int64_t frame_start = 0, game_present = 0, render_present = 0, submit = 0;
+    };
+    static constexpr int kFrameRecs = 128;
+    FrameRec frame_recs_[kFrameRecs];
+    struct GpuRec {
+        uint64_t seq = 0;
+        float ms = 0;
+    } gpu_by_seq_[kFrameRecs];
+    double typ_[5] = {0, 0, 0, 0, 0};  // game, render, recorder, to ready, GPU (ms)
+    int explained_ = 0;
+    int64_t explain_window_ = 0;
+    std::atomic<uint64_t> cause_n_[5] = {};
+    static constexpr const char* kPartNames[5] = {"game", "render thread", "recorder", "GPU queue", "GPU time"};
+    bool FrameParts(uint32_t id, double* parts, int64_t shown_ready) {
+        const FrameRec& fr = frame_recs_[id % kFrameRecs];
+        if (fr.id != id || !fr.game_present || !fr.frame_start) return false;
+        parts[0] = (fr.game_present - fr.frame_start) / 1e6;
+        parts[1] = (fr.render_present - fr.game_present) / 1e6;
+        parts[2] = (fr.submit - fr.render_present) / 1e6;
+        parts[3] = shown_ready ? (shown_ready - fr.submit) / 1e6 : -1.0;
+        // The frame's GPU time: every submission since the previous frame's present (the game's command lists, then
+        // the present itself).
+        const FrameRec& prev = frame_recs_[(id - 1) % kFrameRecs];
+        parts[4] = -1.0;
+        if (prev.id == id - 1 && prev.seq < fr.seq && fr.seq - prev.seq < kFrameRecs) {
+            double sum = 0;
+            bool all = true;
+            for (uint64_t s = prev.seq + 1; s <= fr.seq; s++) {
+                const GpuRec& g = gpu_by_seq_[s % kFrameRecs];
+                if (g.seq == s) sum += g.ms;
+                else all = false;
+            }
+            if (all) parts[4] = sum;
+        }
+        return true;
+    }
+    void ExplainFrame(const VkPastPresentationTimingGOOGLE& p, uint32_t prev_id, int64_t vp, bool early) {
+        if (!mailbox_ || vp <= 0 || !p.earliestPresentTime) return;
+        const double rd = vp / 1e6;
+        const double margin = PinnedSlot(p.presentID) ? TrueMargin(p) : std::fmod(double(p.presentMargin) / 1e6, rd);
+        double parts[5];
+        if (!FrameParts(p.presentID, parts, int64_t(p.actualPresentTime) - int64_t(p.presentMargin))) return;
+        const bool near_miss = margin < 0.15 * rd;
+        const bool after_gap = prev_id && p.presentID > prev_id + 1;
+        if (!near_miss && !after_gap) {  // a normal frame: the typical values
+            for (int i = 0; i < 5; i++)
+                if (parts[i] >= 0) typ_[i] = typ_[i] ? typ_[i] + 0.02 * (parts[i] - typ_[i]) : parts[i];
+            return;
+        }
+        if (!typ_[0]) return;
+        auto describe = [&](uint32_t id, const double* v, const char* what, bool by_early = false) {
+            int worst = -1;
+            double grew = 0;
+            std::string s;
+            for (int i = 0; i < 5; i++) {
+                if (v[i] < 0) continue;
+                const double d = v[i] - typ_[i];
+                if (i != 4 && d > grew) {  // GPU time is inside the GPU queue part
+                    grew = d;
+                    worst = i;
+                }
+                char b[64];
+                snprintf(b, sizeof b, "%s%s %.1f (%+.1f)", s.empty() ? "" : ", ", kPartNames[i], v[i], d);
+                s += b;
+            }
+            if (worst == 3 && v[4] >= 0 && v[4] - typ_[4] > 0.5 * grew) worst = 4;  // the frame's own GPU time grew
+            if (by_early) worst = -1;
+            if (worst >= 0) cause_n_[worst]++;
+            const int64_t now = SteadyNs();
+            if (now - explain_window_ > 10'000'000'000) {
+                explain_window_ = now;
+                explained_ = 0;
+            }
+            if (explained_++ < 12)
+                LOGI(kTag, "frame %u %s: ms (vs typical): %s -> %s", id, what, s.c_str(),
+                     by_early ? "replaced by the next frame, which came a refresh early"
+                              : worst >= 0 ? kPartNames[worst] : "nothing grew (the compositor?)");
+        };
+        if (after_gap)
+            for (uint32_t id = prev_id + 1; id < p.presentID; id++) {
+                double v[5];
+                if (FrameParts(id, v, 0)) describe(id, v, "never shown", early);
+            }
+        if (near_miss) {
+            char what[64];
+            snprintf(what, sizeof what, "nearly missed (ready %.1f ms before the compositor)", margin);
+            describe(p.presentID, parts, what);
+        }
+    }
+    bool DisplayFed() const { return display_fed_at_ && SteadyNs() - display_fed_at_ < 300'000'000; }
     void PresentSlot(int i, const PresentJob& pj) {
         uint32_t idx = 0;
         const auto ta = std::chrono::steady_clock::now();
@@ -2218,6 +2722,15 @@ private:
         if (!TouchDraw(idx, sc, sc_layout)) CmdImageBarrier(cmd_, sc, sc_layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         MailboxHold();
         SubmitSlot(i, acquire_sem_, render_sem_);
+        {
+            FrameRec& fr = frame_recs_[(present_id_ + 1) % kFrameRecs];  // the ID this present gets below
+            fr.id = present_id_ + 1;
+            fr.seq = pj.seq;
+            fr.frame_start = pj.frame_start;
+            fr.game_present = pj.game_present;
+            fr.render_present = pj.render_present;
+            fr.submit = SteadyNs();
+        }
         if (check) PresentCheckRead();
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pi.waitSemaphoreCount = 1;
@@ -2225,9 +2738,18 @@ private:
         pi.swapchainCount = 1;
         pi.pSwapchains = &swapchain_;
         pi.pImageIndices = &idx;
+        ++present_id_;
+        VkPresentTimeGOOGLE ptime{present_id_, PinnedPresentTime(present_id_, pj.frame_slot)};
+        VkPresentTimesInfoGOOGLE ptimes{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};
+        if (display_timing_) {
+            ptimes.swapchainCount = 1;
+            ptimes.pTimes = &ptime;
+            pi.pNext = &ptimes;
+        }
         const auto tp = std::chrono::steady_clock::now();
         r = vkQueuePresentKHR(queue_, &pi);
         t_present_.Add(tp);
+        CollectDisplayTiming();
         NoteLost(r, "vkQueuePresentKHR");
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) {
             swapchain_dirty_ = true;
@@ -2255,6 +2777,16 @@ private:
         g_system_driver_only = true;
         g_vk_lib_state = 0;
         init_failed_ = false;
+        // The failed driver stays loaded for this run (a library cannot be safely unloaded once its code ran):
+        // from the next start on, the system driver alone (two Mali drivers in one process: a crash in a driver
+        // thread, vivo / Mali-G925 with malisx2).
+        if (dsr::platform::SaveSetting("gpu_driver", "system")) {
+            LOGW(kTag, "gpu_driver set back to system in settings.txt for the next start");
+            char notice[160];
+            snprintf(notice, sizeof(notice), "GPU driver %s does not work on this GPU: switched to System",
+                     GetRuntime().config.gpu_driver.c_str());
+            dsr::platform::ShowNotice(notice);
+        }
         return EnsureDeviceOnce();
     }
     bool EnsureDeviceOnce() {
@@ -2370,8 +2902,21 @@ private:
         qci.queueFamilyIndex = family_;
         qci.queueCount = 1;
         qci.pQueuePriorities = &prio;
-        const char* dev_ext[2] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, nullptr};
+        const char* dev_ext[3] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, nullptr, nullptr};
         uint32_t ndev_ext = 1;
+        // VK_GOOGLE_display_timing (Android's swapchain has it): when each frame really reached the screen, for the
+        // frame-time graph and the "on screen" stats (drops and repeats the compositor makes, seen nowhere else).
+        {
+            uint32_t n = 0;
+            vkEnumerateDeviceExtensionProperties(phys_, nullptr, &n, nullptr);
+            std::vector<VkExtensionProperties> exts(n);
+            vkEnumerateDeviceExtensionProperties(phys_, nullptr, &n, exts.data());
+            for (const VkExtensionProperties& e : exts)
+                if (!strcmp(e.extensionName, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) {
+                    dev_ext[ndev_ext++] = VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME;
+                    display_timing_ = true;
+                }
+        }
         // Image format lists (core in 1.2): with them, sRGB/linear-viewable images keep their compression.
         format_list_ = VK_API_VERSION_MINOR(props_.apiVersion) >= 2;
         if (false) {  // VK_KHR_image_format_list on Vulkan 1.1 (Adreno 630): glitches (purple streaks); not used
@@ -2399,6 +2944,12 @@ private:
             return false;
         }
         LoadDeviceFunctions(device_);
+        if (display_timing_) {
+            get_past_timing_ = reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(
+                vkGetDeviceProcAddr(device_, "vkGetPastPresentationTimingGOOGLE"));
+            display_timing_ = get_past_timing_ != nullptr;
+        }
+        LOGI(kTag, "display timing (VK_GOOGLE_display_timing): %s", display_timing_ ? "on" : "not offered");
         ProbePatchedBc();
         // A driver may take BC formats one by one without the global feature (malisx2 0.6 on Mali-G57 does for
         // BC1 / BC3): that GPU has BC too (performance mode then does not force texture_mip_skip on).
@@ -2441,6 +2992,8 @@ private:
                 sharp_rh_ = rh;
                 sharp_h_ = target_h;
                 sharp_w_ = std::min(4096, int(std::lround(double(target_h) * rw / rh)) & ~1);
+                sharp_full_h_ = sharp_h_;  // adaptive_output steps down from here
+                sharp_full_w_ = sharp_w_;
                 LOGI(kTag, "sharp_hud: the game renders at %dx%d, its HUD, menus and text are drawn at %dx%d%s%s",
                      rw, rh, sharp_w_, sharp_h_, rc.fxaa ? (rc.fxaa >= 2 ? ", FXAA quality" : ", FXAA fast") : "",
                      rc.fsr ? ", FSR 1" : "");
@@ -2529,7 +3082,12 @@ private:
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         vkCreateSemaphore(device_, &sci, nullptr, &acquire_sem_);
         vkCreateSemaphore(device_, &sci, nullptr, &render_sem_);
-        LoadPipelineCache();
+        dsr::spv::g_safe_spirv = dsr::GetRuntime().config.pvr_safe;
+        if (dsr::GetRuntime().config.pvr_safe)
+            LOGI(kTag, "pvr_safe: plainer shaders (no debug names, no invariant position, no variable "
+                       "initializers), no pipeline cache");
+        else
+            LoadPipelineCache();
         init_failed_ = false;
         LOGI(kTag, "device ready (queue family %u)", family_);
         return true;
@@ -2753,6 +3311,8 @@ private:
     // ======================================================================================================
     void DestroySwapchain(bool and_surface) {
         if (device_) vkDeviceWaitIdle(device_);
+        last_shown_ns_ = 0;
+        last_fed_id_ = 0;
         TouchReleaseSwapchain();
         if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
         swapchain_ = VK_NULL_HANDLE;
@@ -2788,11 +3348,45 @@ private:
         LOGI(kTag, "window frame rate set to %.0f fps (fixed source): %s", fps, r == 0 ? "ok" : "refused");
     }
     // `present_mode` setting. FIFO is the only mode every device must offer, so it is the fallback.
+    // 30 fps with mailbox and synced pacing: the swapchain is FIFO instead, and each frame is held to its refresh
+    // (PinnedPresentTime). In mailbox a held frame waits in the queue from its present (handed over ~25 ms before
+    // the GPU is done) until its refresh, longer than a frame period once frames aim a refresh early, and the next
+    // present replaced it: up to 121 frames a 10 s never shown, 30 fps on the counter and ~20 on screen (Thor 14:39
+    // log). FIFO never replaces a frame; the frame limiter keeps one frame in it at a time, so it adds no backlog.
+    // Frames held to their refresh: a fixed cap of 30 (or less), synced pacing. In FIFO only.
+    static bool HoldWanted() {
+        const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+        return c.mailbox_pacing && !c.dynamic_fps && !c.unlocked_fps && dsr::FixedFps(c) <= 30;
+    }
+    // present_mode mailbox: the swapchain is made FIFO for that, once the screen's refresh times are known (without
+    // them nothing is held and mailbox is better).
+    bool WantFifoHold() const {
+        int64_t vs, vp;
+        return dsr::GetRuntime().config.present_mode == "mailbox" && HoldWanted() && g_vsync.Get(&vs, &vp);
+    }
+    bool sc_fifo_ = false, sc_mailbox_ = false;  // the swapchain's present mode
+    bool fifo_switched_ = false;                 // made FIFO instead of mailbox (WantFifoHold when it was made)
+    std::atomic<bool> fifo_hold_{false};         // frames are held (FIFO and HoldWanted), see UpdatePacingMode
+    // Once per frame (render thread): what the swapchain and the frame rate cap make of the pacing.
+    void UpdatePacingMode() {
+        const bool hold = sc_fifo_ && HoldWanted();
+        const bool synced = (sc_mailbox_ || hold) && dsr::GetRuntime().config.mailbox_pacing;
+        if (synced) g_vsync.Start();
+        mailbox_ = synced;
+        if (hold != fifo_hold_) {
+            fifo_hold_ = hold;
+            pin_reset_req_ = true;  // done on the recorder (PinnedPresentTime), which uses that state
+            LOGI(kTag, hold ? "frame pacing: fifo at a cap of 30, each frame held to its refresh"
+                            : "frame pacing: frames no longer held to their refresh");
+        }
+        dsr::SetPacingHold(hold && synced);
+    }
     VkPresentModeKHR ChoosePresentMode() {
         const std::string& want = dsr::GetRuntime().config.present_mode;
         VkPresentModeKHR m = VK_PRESENT_MODE_FIFO_KHR;
-        if (want == "mailbox") m = VK_PRESENT_MODE_MAILBOX_KHR;
-        else if (want == "immediate") m = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        if (want == "mailbox") {
+            if (!WantFifoHold()) m = VK_PRESENT_MODE_MAILBOX_KHR;
+        } else if (want == "immediate") m = VK_PRESENT_MODE_IMMEDIATE_KHR;
         else if (want == "fifo_relaxed") m = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
         else if (want != "fifo") LOGW(kTag, "present_mode '%s' not recognised: using fifo", want.c_str());
         uint32_t n = 0;
@@ -2868,8 +3462,13 @@ private:
         // display hardware, as a rule) instead of the GPU clearing and filling a screen-sized image every frame
         // (2340x1080 from 1560x720 on the OnePlus 6T: twice the pixels of the game's own frame).
         const VkExtent2D window_extent = extent;
-        if (dsr::GetRuntime().config.compositor_scaling && frame_w_ > 0 && frame_h_ > 0 && extent.width && extent.height) {
-            const double k = std::max(double(frame_w_) / extent.width, double(frame_h_) / extent.height);
+        // adaptive_output: the presentation scale (adaptive_max with headroom, adaptive_min under GPU pressure) shrinks
+        // the swapchain further, relative to the size it would have; the compositor enlarges it to the screen.
+        adaptive_factor_ = AdaptiveFactor();
+        if ((dsr::GetRuntime().config.compositor_scaling || adaptive_factor_ < 0.999) && frame_w_ > 0 && frame_h_ > 0 &&
+            extent.width && extent.height) {
+            const double k = std::min(1.0, std::max(double(frame_w_) / extent.width, double(frame_h_) / extent.height)) *
+                             adaptive_factor_;
             if (k < 0.999) {
                 extent.width = std::clamp(uint32_t(std::lround(extent.width * k)), std::max(1u, caps.minImageExtent.width),
                                           caps.maxImageExtent.width);
@@ -2922,8 +3521,18 @@ private:
         }
         swapchain_ = sc;
         swapchain_dirty_ = false;
-        mailbox_ = ci.presentMode == VK_PRESENT_MODE_MAILBOX_KHR && dsr::GetRuntime().config.mailbox_pacing;
-        if (mailbox_) g_vsync.Start();
+        sc_fifo_ = ci.presentMode == VK_PRESENT_MODE_FIFO_KHR;
+        sc_mailbox_ = ci.presentMode == VK_PRESENT_MODE_MAILBOX_KHR;
+        const bool switched = sc_fifo_ && WantFifoHold();
+        if (switched != fifo_switched_) {
+            fifo_switched_ = switched;
+            if (switched) LOGI(kTag, "present mode: fifo while the frame rate is capped at 30 (mailbox otherwise)");
+            else LOGI(kTag, "present mode: %s", dsr::GetRuntime().config.present_mode.c_str());
+        }
+        // Synced pacing (display timing, the limiter on the refresh grid) for mailbox, and for FIFO at a 30 cap
+        // (UpdatePacingMode): at 30.00 fps on its own clock against a 59.8 Hz screen (33.44 ms for two refreshes)
+        // frames drifted a refresh every 5 s and landed on the wrong one for a few frames each time (Thor 14:53).
+        UpdatePacingMode();
         sc_extent_ = extent;
         sc_format_ = fmt.format;
         uint32_t ni = 0;
@@ -3564,7 +4173,9 @@ private:
     std::vector<BcTask> bc_tasks_;
     uint64_t bc_decoded_bytes_ = 0;
     std::unordered_map<uint64_t, std::vector<uint8_t>> etc_cache_;
+    std::deque<uint64_t> etc_order_;  // keys, oldest first (eviction)
     size_t etc_cache_bytes_ = 0;
+    uint64_t etc_evicted_ = 0;
     static constexpr size_t kEtcCacheLimit = 96u << 20;
     double bc_convert_ms_ = 0;     // conversion time, for the stats line
     uint64_t bc_cache_hits_ = 0, bc_converted_levels_ = 0;
@@ -3626,11 +4237,24 @@ private:
     void CacheEtc(uint64_t key, const uint8_t* data, size_t bytes, uint64_t tag = 0) {
         if (!key) return;
         if (tag) TexDiskCache::Get().Store(key, tag, data, bytes);  // copied, written on its own thread
-        if (etc_cache_bytes_ + bytes > kEtcCacheLimit) {
-            etc_cache_.clear();
-            etc_cache_bytes_ = 0;
+        // Full: the oldest entries go until this one fits. It used to be emptied at once, and every texture seen
+        // again after that was encoded anew (a burst of conversions right after the cache filled).
+        while (etc_cache_bytes_ + bytes > kEtcCacheLimit && !etc_order_.empty()) {
+            auto old = etc_cache_.find(etc_order_.front());
+            etc_order_.pop_front();
+            if (old == etc_cache_.end()) continue;
+            if (old->first == key) {  // being replaced: it stays, as the newest
+                etc_order_.push_back(key);
+                if (etc_order_.size() == 1) break;
+                continue;
+            }
+            etc_cache_bytes_ -= old->second.size();
+            etc_cache_.erase(old);
+            etc_evicted_++;
         }
-        auto& e = etc_cache_[key];
+        auto [it, fresh] = etc_cache_.try_emplace(key);
+        if (fresh) etc_order_.push_back(key);
+        auto& e = it->second;
         etc_cache_bytes_ += bytes - e.size();
         e.assign(data, data + bytes);
     }
@@ -3671,7 +4295,10 @@ private:
         std::vector<BcJob> jobs;                 // blocks / out point into the vectors above
         std::vector<VkBufferImageCopy> regions;  // bufferOffset: into `out`
         double ms = 0;
+        std::atomic<bool> stale{false};  // the texture was uploaded again meanwhile: the work is thrown away
     };
+    BgConversion* bg_current_ = nullptr;  // the one being converted (bg_mutex_)
+    uint64_t bg_superseded_ = 0;          // conversions skipped or stopped: their texture had new data
     std::mutex bg_mutex_;
     std::condition_variable bg_cv_;
     std::deque<std::unique_ptr<BgConversion>> bg_queue_, bg_done_;
@@ -3681,7 +4308,8 @@ private:
 
     void BgMain() {
         pthread_setname_np(pthread_self(), "dsr-texconv");
-        dsr::platform::UseAllCores();
+        // Light helper threads (cpu_scaling): on the efficiency cores, like the work pool's.
+        if (!dsr::platform::LightHelpers() || !dsr::platform::UseSlowCores()) dsr::platform::UseAllCores();
         std::vector<BcTask> tasks;
         for (;;) {
             std::unique_ptr<BgConversion> c;
@@ -3691,6 +4319,7 @@ private:
                 if (bg_queue_.empty()) return;  // Abandon
                 c = std::move(bg_queue_.front());
                 bg_queue_.pop_front();
+                bg_current_ = c.get();
             }
             const auto t0 = std::chrono::steady_clock::now();
             MakeTasks(c->jobs, &tasks);
@@ -3698,6 +4327,7 @@ private:
             // conversions get their turn between batches.
             const size_t batch = size_t(WorkPool::Get().Workers()) + 1;
             for (size_t first = 0; first < tasks.size(); first += batch) {
+                if (c->stale.load(std::memory_order_relaxed)) break;  // new data for the texture: not worth finishing
                 const size_t n = std::min(batch, tasks.size() - first);
                 WorkPool::Get().Run(n, [&](size_t i) {
                     const BcTask& k = tasks[first + i];
@@ -3706,6 +4336,8 @@ private:
             }
             c->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             std::lock_guard<std::mutex> lk(bg_mutex_);
+            bg_current_ = nullptr;
+            if (c->stale.load(std::memory_order_relaxed)) continue;  // counted when it was marked
             bg_done_.push_back(std::move(c));
         }
     }
@@ -3750,6 +4382,17 @@ private:
             bg_started_ = true;
             std::thread([this] { BgMain(); }).detach();
         }
+        // The same texture uploaded again before its earlier conversion ran (streaming during area loads): the earlier
+        // one is dropped from the queue, or stopped if it is running. It used to be converted in full and then
+        // thrown away when applied (bg_dropped_).
+        for (auto it = bg_queue_.begin(); it != bg_queue_.end();)
+            if ((*it)->addr == c->addr) {
+                it = bg_queue_.erase(it);
+                bg_superseded_++;
+            } else {
+                ++it;
+            }
+        if (bg_current_ && bg_current_->addr == c->addr && !bg_current_->stale.exchange(true)) bg_superseded_++;
         bg_queue_.push_back(std::move(c));
         bg_cv_.notify_one();
     }
@@ -4077,6 +4720,7 @@ private:
 
     // Formats the GPU cannot filter linearly (32-bit float on Adreno, unlike the Switch): sampling them with a
     // linear sampler is undefined in Vulkan and reads zeros here. Such textures get a nearest sampler.
+    std::unordered_set<uint64_t> manual_filter_logged_;
     bool Filterable(const Image& img) {
         const bool ok = img.features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
         if (!ok && unfilterable_logged_.insert(img.nvn_format).second)
@@ -4578,14 +5222,17 @@ private:
             gpu_busy_ms_ += ms;
             split_gpu_ms_ += ms;
             // A list split into several submissions (split_submit): its parts' time goes with its last part, so a
-            // list still counts whole (fps = auto); mailbox pacing estimates from the last part alone (the earlier
-            // ones are done or nearly by the time the frame is presented).
+            // list still counts whole (fps = auto, and the pacing estimate).
             if (sl.partial) {
                 gpu_partial_ms_ += ms;
+                gpu_by_seq_[sl.seq % kFrameRecs] = {sl.seq, 0.0f};  // counted with the list's last part
                 return;
             }
-            gpu_est_ms_ += (ms > gpu_est_ms_ ? 0.5 : 0.05) * (ms - gpu_est_ms_);
+            // The estimate (pacing without display timing) takes the whole list: with the GPU busy, the earlier
+            // parts are not done when the last one is submitted (13 ms frames read as 1-2 ms from the last part).
             const double whole = ms + gpu_partial_ms_;
+            gpu_by_seq_[sl.seq % kFrameRecs] = {sl.seq, float(whole)};
+            gpu_est_ms_ += (whole > gpu_est_ms_ ? 0.5 : 0.05) * (whole - gpu_est_ms_);
             gpu_partial_ms_ = 0;
             dsr::ReportGpuFrameTime(whole);  // fps = auto weighs it against the frame period
         }
@@ -5151,11 +5798,13 @@ private:
         }
         dst.written = dst.written || src.written;
         dst.cpu_source = false;
-        if (copies_logged_ < 16) {
-            copies_logged_++;
-            LOGI(kTag, "copy %dx%d (format %d) -> %dx%d (format %d), flags 0x%x", sw, sh, src.nvn_format, dw, dh,
-                 dst.nvn_format, flags);
-        }
+        // Each kind of copy once (sizes and formats), up to 64 kinds (only the first 16 copies were logged: all
+        // start-up screen copies, never the per-frame ones).
+        const uint64_t kind = uint64_t(sw) << 48 ^ uint64_t(sh) << 32 ^ uint64_t(dw) << 16 ^ uint64_t(dh) ^
+                              uint64_t(src.nvn_format) << 24 ^ uint64_t(dst.nvn_format) << 40;
+        if (copy_kinds_.size() < 64 && copy_kinds_.insert(kind).second)
+            LOGI(kTag, "copy %dx%d (format %d) -> %dx%d (format %d) @%llx -> @%llx, flags 0x%x", sw, sh, src.nvn_format,
+                 dw, dh, dst.nvn_format, (unsigned long long)src.addr, (unsigned long long)dst.addr, flags);
     }
 
     // Linear buffer data (row stride from SetCopyRowStride, 0 = tight) into a texture region.
@@ -5209,6 +5858,7 @@ private:
     // game computes its auto exposure that way (it stayed at its default without it: too dark).
     static constexpr size_t kWritebackTexels = 64 * 64;
     std::unordered_set<Image*> small_rts_;
+    std::unordered_set<uint64_t> copy_kinds_;  // copies logged (CopyImage)
     uint64_t image_uids_ = 0, stale_writebacks_ = 0;
     void WriteBackSmallTargets() {
         if (small_rts_.empty()) return;
@@ -5661,14 +6311,15 @@ private:
     // shaders, layouts, pipelines
     // ======================================================================================================
     Shader* GetShader(const ShaderCode& code, const shader::TranslateOptions& opt) {
-        const uint32_t parts[6] = {uint32_t(code.hash), uint32_t(code.hash >> 32), opt.int_attrib_mask,
+        const uint32_t parts[7] = {uint32_t(code.hash), uint32_t(code.hash >> 32), opt.int_attrib_mask,
                                    opt.signed_attrib_mask, uint32_t(opt.gl_depth_range),
                                    uint32_t(opt.alpha_func) | (opt.debug_outputs ? 0x100u : 0u) |
-                                       (uint32_t(opt.depth_test_func) << 12)};  // the depth test variant is its own shader
+                                       (uint32_t(opt.depth_test_func) << 12),  // the depth test variant is its own shader
+                                   opt.manual_filter_mask};
         Key64 fk;
         fk.Add(parts, sizeof(parts));
         if (Shader* const* fast = shaders_fast_.Find(fk.h)) return *fast;
-        std::vector<uint32_t> key(parts, parts + 6);
+        std::vector<uint32_t> key(parts, parts + 7);
         auto it = shaders_.find(key);
         if (it != shaders_.end()) {
             shaders_fast_.Insert(fk.h, &it->second);
@@ -6217,6 +6868,14 @@ private:
                 }
             }
         }
+        if (depth && depth->width >= 256 && (st_.depth.depth_test || st_.depth.depth_write)) frame_world_draws_++;
+        // The player's HUD layout: a 2D draw whose triangles belong to different zones is drawn in pieces (HudSplit).
+        // The game's frame buffers are 1920x1080 (the docked limit) with the game drawing into the render size's
+        // corner: at 100% the frame is larger than the render size (only the sharp image, below 100%, is that size).
+        if (dsr::hud::Active() && HudInWorld() && !hud_splitting_ && !colors.empty() && colors[0] &&
+            int(colors[0]->height) >= dsr::GetRuntime().config.render_height &&
+            int(colors[0]->width) >= dsr::GetRuntime().config.render_width && HudSplit(p, vin))
+            return;
         // ---- skip_hidden (experimental; from PR #47): world draws that covered no pixel lately are left out ----------
         uint64_t occ_key = 0;
         bool occ_query = false;
@@ -6247,8 +6906,8 @@ private:
         // (DynamicState below). A draw that needs the image's depth / stencil buffer (render size) cannot: the image
         // then goes on at its own size this frame (its sharp image is dropped).
         Image* sharp_src = nullptr;
-        if (sharp_w_ && !colors.empty() && colors[0] && colors[0]->width == sharp_rw_ && colors[0]->height == sharp_rh_ &&
-            colors[0]->type == VK_IMAGE_TYPE_2D) {
+        if (!adaptive_low_ && sharp_w_ && !colors.empty() && colors[0] && colors[0]->width == sharp_rw_ &&
+            colors[0]->height == sharp_rh_ && colors[0]->type == VK_IMAGE_TYPE_2D) {
             bool only = true;
             for (size_t i = 1; i < colors.size(); i++) only = only && !colors[i];
             const bool active = SharpActive(*colors[0]) != nullptr;
@@ -6296,6 +6955,7 @@ private:
         // ---- textures (uploads and layout changes happen outside rendering) ---------------------------------
         std::vector<TexWrite>& tex_writes = scratch_tex_writes_;  // members: no allocation per draw
         tex_writes.clear();
+        uint32_t manual_filter = 0;  // fragment texture slots the shader filters itself (TranslateOptions)
         for (int stage = 0; stage < 2; stage++) {
             const shader::ShaderInfo& info = stage == 0 ? vs->info : fs->info;
             for (uint32_t slot = 0; slot < 32; slot++) {
@@ -6412,14 +7072,35 @@ private:
                     if (!view) return Skip("texture view does not match the shader");
                     view_standins_++;
                 }
-                if (plain)
+                if (plain) {
+                    const bool filterable = Filterable(*img);
+                    // Linear filtering asked for on a texture that cannot have it (issue #115: the sky's 32-bit float
+                    // depth copy on Adreno, blocky with point sampling): the fragment shader blends the texels.
+                    if (!filterable && stage == 1 && info.texture_dim[slot] == shader::TexDim::D2 && img->levels == 1 &&
+                        (bt.sampler.mag_filter != 0 || !(bt.sampler.min_filter == 0 || bt.sampler.min_filter == 2 ||
+                                                         bt.sampler.min_filter == 4)))
+                        manual_filter |= 1u << slot;
                     tex_writes.push_back({uint32_t(stage), 32 + slot,
-                                          {Sampler(bt.sampler, false, Filterable(*img)), view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+                                          {Sampler(bt.sampler, false, filterable), view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+                }
                 if (shadow)
                     tex_writes.push_back({uint32_t(stage), 64 + slot,  // point-sampled: the shader filters (2x2 PCF)
                                           {Sampler(bt.sampler, true, info.texture_dim[slot] != shader::TexDim::D2 &&
                                                                          Filterable(*img)),
                                            view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+            }
+        }
+        if (manual_filter && st_.program[1]) {
+            // The variant of the pixel shader that filters those slots itself: same resources, same layout.
+            shader::TranslateOptions mopt = fopt;
+            mopt.manual_filter_mask = manual_filter;
+            Shader* mfs = GetShader(*st_.program[1], mopt);
+            if (mfs->ok) {
+                fs = mfs;
+                if (manual_filter_logged_.insert(st_.program[1]->hash).second && manual_filter_logged_.size() <= 8)
+                    LOGI(kTag, "pixel shader %016llx: texture slots %#x filtered in the shader (the GPU cannot filter "
+                               "their format linearly)",
+                         (unsigned long long)st_.program[1]->hash, manual_filter);
             }
         }
 
@@ -6793,8 +7474,10 @@ private:
         // shaders: quads, text, bars) goes into a centred 16:9 box instead: 1280x720 in the middle of wider frames,
         // the full width and 9/16 of it high on narrower ones, so the HUD keeps its shape and layout. Full-screen
         // quads (fades, dimming behind menus) still cover the whole frame.
+        bool hud_boxed_now = false;
         if (hud_box_w_ && int(dyn_extent.height) == dsr::GetRuntime().config.render_height &&
             int(dyn_extent.width) == dsr::GetRuntime().config.render_width && HudBoxed(p, vin)) {
+            hud_boxed_now = true;
             const int fh = int(dyn_extent.height);
             const float sx = float(hud_box_w_) / float(dyn_extent.width), sy = float(hud_box_h_) / float(fh);
             const float x0 = float((int(dyn_extent.width) - hud_box_w_) / 2), y0 = float((fh - hud_box_h_) / 2);
@@ -6826,6 +7509,14 @@ private:
             sc.extent = {uint32_t(std::max(0, ir - il)), uint32_t(std::max(0, ib - it))};
             hud_draws_boxed_++;
         }
+        // The player's HUD layout (settings hud_pos_*, "Edit HUD" in the settings menu): the zone a HUD draw is in
+        // moves and grows by its viewport and scissor, in the frame's own size (the sharp image scaling follows).
+        if (dsr::hud::Active() && HudInWorld() && int(dyn_extent.height) >= dsr::GetRuntime().config.render_height &&
+            int(dyn_extent.width) >= dsr::GetRuntime().config.render_width && (!hud_box_w_ || hud_boxed_now))
+            HudLayoutApply(p, vin,
+                           VkExtent2D{uint32_t(dsr::GetRuntime().config.render_width),
+                                      uint32_t(dsr::GetRuntime().config.render_height)},
+                           hud_boxed_now, &d.dyn);
         if (sharp_src) {
             const float kx = float(extent.width) / float(sharp_rw_), ky = float(extent.height) / float(sharp_rh_);
             d.dyn.vp.x *= kx;
@@ -6888,6 +7579,23 @@ private:
                          vb_.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE ? " (instanced)" : "", (unsigned long long)r.address,
                          (unsigned long long)r.size);
                 desc += b;
+            }
+            // HUD draws (the 1280x720 2D projection): where in the layout, which texture and which part of it (world
+            // markers such as the lock-on icon and enemy health bars are told apart from the fixed HUD by these).
+            {
+                float sx, sy, x0, x1, y0, y1;
+                if (Projection2D(&sx, &sy) && std::fabs(sx - 2.0f / 1280.0f) < 1e-6f &&
+                    std::fabs(sy + 2.0f / 720.0f) < 1e-6f && DrawBounds(p, vin, &x0, &x1, &y0, &y1)) {
+                    float u0 = 0, u1 = 0, v0 = 0, v1 = 0;
+                    const bool uv = DrawBounds(p, vin, &u0, &u1, &v0, &v1, nullptr, 0, -1, 2);
+                    BoundTexture bt = st_.textures[1][0];
+                    if (!bt.valid) bt = HandleFromUniforms(1, 0);
+                    LOGI(kTag, "capture hud q%d: %.0f..%.0f x %.0f..%.0f, uv %s%.3f..%.3f x %.3f..%.3f, texture %s @%llx "
+                               "%dx%d fmt %d, colour blend %d",
+                         d.query == UINT32_MAX ? -1 : int(d.query), x0, x1, y0, y1, uv ? "" : "(none) ", u0, u1, v0,
+                         v1, bt.valid ? "" : "(none)", (unsigned long long)bt.texture.addr, bt.texture.tex.width,
+                         bt.texture.tex.height, bt.texture.tex.format, int(st_.color.blend_enable & 1));
+                }
             }
             desc += " | attribs:";
             for (const VkVertexInputAttributeDescription& a : vin.attributes) {
@@ -7623,6 +8331,14 @@ private:
         if (rp_fallback_) j.render_pass = CompatRenderPass(j.color_formats, j.depth_format, j.stencil_format);
         j.layout = layout;
         new_pipelines_++;
+        // pvr_safe: the first pipelines named before the driver builds them (a driver crash names the last one).
+        if (dsr::GetRuntime().config.pvr_safe && ++pvr_logged_ <= 16)
+            LOGI(kTag, "pvr_safe: building pipeline %d: vs %016llx fs %016llx, %zu bindings, %zu attributes, "
+                 "%zu targets (first format %d), depth format %d, topology %d, %s",
+                 pvr_logged_, (unsigned long long)(st_.program[0] ? st_.program[0]->hash : 0),
+                 (unsigned long long)(st_.program[1] ? st_.program[1]->hash : 0), j.bindings.size(), j.attributes.size(),
+                 j.color_formats.size(), j.color_formats.empty() ? 0 : int(j.color_formats[0]), int(j.depth_format),
+                 int(j.topology), j.render_pass ? "render pass object" : "dynamic rendering");
 
         VkPipeline pipeline = VK_NULL_HANDLE;
         if (dsr::GetRuntime().config.async_pipelines) {
@@ -8270,6 +8986,37 @@ private:
                      (unsigned long long)pr);
                 LOGI(kTag, "%s", dsr::TakeLimiterReport().c_str());
             }
+            if (display_timing_) {
+                const uint64_t sn = shown_n_.exchange(0), sl = shown_long_.exchange(0), sm = shown_max_us_.exchange(0),
+                               ss = shown_sum_us_.exchange(0);
+                const uint64_t mn = margin_n_.exchange(0), ms_ = margin_sum_us_.exchange(0), me = margin_edge_.exchange(0),
+                               mm = shown_missing_.exchange(0), mj = margin_nudges_.exchange(0);
+                LOGI(kTag, "on screen (display timing, last 10 s): %llu frames shown, %.2f ms apart on average; %llu "
+                     "came a refresh or more late (a frame repeated or one dropped); %llu never shown (replaced); longest "
+                     "gap %.1f ms; ready %.1f ms before the compositor took them on average (%llu within 15%% of a "
+                     "refresh of missing it, %llu quick corrections; aim %.1f ms; %llu came a refresh early; %llu held to their "
+                     "refresh, %llu of them waited: %llu on it, %llu late (%llu though ready, %llu not ready, %llu not known), %llu early, asked %.1f ms "
+                     "before it, shown %.1f ms after the refresh paced on, moved a refresh later %llu times and earlier "
+                     "%llu); frame pacing %s%s",
+                     (unsigned long long)sn, sn ? ss / 1e3 / double(sn) : 0.0, (unsigned long long)sl,
+                     (unsigned long long)mm, sm / 1e3, mn ? ms_ / 1e3 / double(mn) : 0.0, (unsigned long long)me,
+                     (unsigned long long)mj, mn ? aim_sum_us_.exchange(0) / 1e3 / double(mn) : 0.0,
+                     (unsigned long long)early_n_.exchange(0), (unsigned long long)pinned_n_.exchange(0),
+                     (unsigned long long)held_.exchange(0), (unsigned long long)pin_on_target_.exchange(0),
+                     (unsigned long long)pin_late_.exchange(0), (unsigned long long)pin_overheld_n_.exchange(0),
+                     (unsigned long long)pin_not_ready_n_.exchange(0), (unsigned long long)pin_unknown_n_.exchange(0),
+                     (unsigned long long)pin_early_.exchange(0), pin_bias_ / 1e6, pin_lat_ / 1e6,
+                     (unsigned long long)pin_moves_later_.exchange(0), (unsigned long long)pin_moves_earlier_.exchange(0),
+                     dsr::GetRuntime().config.mailbox_pacing ? "synced" : "classic",
+                     DisplayFed() ? " (steered by display timing)" : "");
+                std::string causes;
+                for (int c = 0; c < 5; c++)
+                    if (const uint64_t v = cause_n_[c].exchange(0)) causes += (causes.empty() ? "" : ", ") + std::to_string(v) + " " + kPartNames[c];
+                if (!causes.empty())
+                    LOGI(kTag, "late or dropped frames by cause (last 10 s): %s; typical ms: game %.1f, render thread %.1f, "
+                         "recorder %.1f, GPU queue %.1f, GPU time %.1f", causes.c_str(), typ_[0], typ_[1], typ_[2], typ_[3],
+                         typ_[4]);
+            }
             drain_ms_ = 0;
             rec_batches_ = 0;
             rec_wakes_ = 0;
@@ -8289,6 +9036,12 @@ private:
                  "every memory pool, %llu replaced another pool's entry (%zu pools: %llu created, %llu destroyed)",
                  (unsigned long long)slow, (unsigned long long)outside, (unsigned long long)evicted, pools,
                  (unsigned long long)added, (unsigned long long)removed);
+            uint64_t kept = 0, dropped = 0;
+            TakeGuestRangeKeepStats(&kept, &dropped);
+            if (kept || dropped)
+                LOGI(kTag, "game memory checks: after pools were destroyed, %llu cached entries kept, %llu dropped "
+                           "(they overlapped a destroyed pool)",
+                     (unsigned long long)kept, (unsigned long long)dropped);
         }
         if (bc_converted_levels_ || bc_cache_hits_ || bc_disk_hits_) {
             LOGI(kTag, "BC textures converted on the CPU: %llu levels in %.0f ms, %llu from the memory cache (%.0f MB)",
@@ -8393,6 +9146,22 @@ private:
                  "copy, %llu frames shown without (a later draw needed the frame's depth buffer)",
                  (unsigned long long)sharp_draws_, (unsigned long long)sharp_restarts_, (unsigned long long)sharp_dropped_);
         sharp_draws_ = sharp_restarts_ = sharp_dropped_ = 0;
+        if (dsr::hud::Active()) {
+            LOGI(kTag, "hud layout: last 10 s: %llu draws moved (zones tl %llu, tr %llu, bl %llu, br %llu, bc %llu seen); "
+                 "%llu markers on the 3D world (lock-on, enemy bars) left in place",
+                 (unsigned long long)hud_layout_draws_, (unsigned long long)hud_zone_draws_[0],
+                 (unsigned long long)hud_zone_draws_[1], (unsigned long long)hud_zone_draws_[2],
+                 (unsigned long long)hud_zone_draws_[3], (unsigned long long)hud_zone_draws_[4],
+                 (unsigned long long)std::exchange(world_markers_, 0));
+            LOGI(kTag, "hud layout: last 10 s: left where the game puts them: %llu unreadable, %llu in no zone, %llu after a "
+                 "full-screen draw; joined a zone by its box %llu, by the draw before it %llu; %llu draws split by zone",
+                 (unsigned long long)hud_left_[0], (unsigned long long)hud_left_[1], (unsigned long long)hud_left_[2],
+                 (unsigned long long)hud_edge_joined_, (unsigned long long)hud_blind_joined_, (unsigned long long)hud_splits_);
+            hud_left_[0] = hud_left_[1] = hud_left_[2] = 0;
+            hud_edge_joined_ = hud_blind_joined_ = hud_splits_ = 0;
+            hud_layout_draws_ = 0;
+            for (uint64_t& n : hud_zone_draws_) n = 0;
+        }
         if (dsr::GetRuntime().config.shadow_quality == 0)
             LOGI(kTag, "shadow_quality 0: %llu shadow map draws left out (last 10 s)", (unsigned long long)shadow_draws_skipped_);
         shadow_draws_skipped_ = 0;
@@ -8486,9 +9255,16 @@ private:
                  (unsigned long long)loads_skipped_);
             loads_skipped_ = 0;
         }
-        if (bg_levels_ || bg_dropped_) {
-            LOGI(kTag, "background texture conversion: %llu levels in %.0f ms, %llu dropped (texture replaced)",
-                 (unsigned long long)bg_levels_, bg_ms_, (unsigned long long)bg_dropped_);
+        uint64_t superseded = 0;
+        {
+            std::lock_guard<std::mutex> lk(bg_mutex_);
+            superseded = bg_superseded_;
+            bg_superseded_ = 0;
+        }
+        if (bg_levels_ || bg_dropped_ || superseded) {
+            LOGI(kTag, "background texture conversion: %llu levels in %.0f ms, %llu dropped (texture replaced), %llu "
+                 "skipped or stopped early (new data came first)",
+                 (unsigned long long)bg_levels_, bg_ms_, (unsigned long long)bg_dropped_, (unsigned long long)superseded);
             bg_levels_ = bg_dropped_ = 0;
             bg_ms_ = 0;
         }
@@ -8780,48 +9556,156 @@ private:
         *sy = m[5];
         return true;
     }
-    // The 2D extent of a draw's vertices (position attribute at location 0), read from guest memory; false if it
-    // cannot be read.
-    bool DrawBounds(const DrawParams& p, const VertexInput& vin, float* x0, float* x1, float* y0, float* y1) {
+    // Reads the 2D position (attribute location 0) of a draw's vertices from guest memory, one by one.
+    struct PosReader {
+        const uint8_t* idx = nullptr;
+        int isz = 0, fmt = 0, need = 8;
+        uint32_t stride = 0, offset = 0;
+        uint64_t vb_addr = 0, vb_size = 0;
+        int64_t first = 0, base = 0;
+    };
+    static float HalfToFloat(uint16_t h) {
+        const uint32_t sign = uint32_t(h >> 15) << 31;
+        uint32_t e = (h >> 10) & 31, m = h & 1023, bits;
+        if (e == 0) {
+            if (!m) {
+                bits = sign;
+            } else {  // subnormal
+                e = 127 - 14;
+                while (!(m & 1024)) {
+                    m <<= 1;
+                    e--;
+                }
+                m &= 1023;
+                bits = sign | (e << 23) | (m << 13);
+            }
+        } else if (e == 31) {
+            bits = sign | 0x7F800000u | (m << 13);
+        } else {
+            bits = sign | ((e + 112) << 23) | (m << 13);
+        }
+        float f;
+        memcpy(&f, &bits, 4);
+        return f;
+    }
+    // Position formats the HUD's vertices come in: 1/8-pixel 16-bit integers (21 signed, 20 unsigned, 44 / 45 with
+    // 4 components), 16-bit floats (17, 41) and 32-bit floats (22, 34, 46).
+    static bool PosFormatOk(int fmt) {
+        return fmt == 21 || fmt == 20 || fmt == 44 || fmt == 45 || fmt == 17 || fmt == 41 || fmt == 22 || fmt == 34 ||
+               fmt == 46;
+    }
+    bool PosInit(const DrawParams& p, const VertexInput& vin, PosReader* r, const char** why, uint32_t loc = 0) {
+        const char* dummy;
+        if (!why) why = &dummy;
         const VkVertexInputAttributeDescription* pos = nullptr;
         for (const VkVertexInputAttributeDescription& a : vin.attributes)
-            if (a.location == 0) pos = &a;
-        if (!pos || p.count <= 0 || p.count > 4096 || p.instances != 1) return false;
+            if (a.location == loc) pos = &a;
+        if (!pos) {
+            *why = "no position attribute";
+            return false;
+        }
+        if (p.count <= 0 || p.count > 65536) {
+            *why = "too many vertices";
+            return false;
+        }
+        if (p.instances != 1) {
+            *why = "instanced draw";
+            return false;
+        }
         uint32_t stride = 0;
         for (const VkVertexInputBindingDescription& b : vin.bindings)
             if (b.binding == pos->binding) stride = b.stride;
-        const int fmt = st_.attribs[0].format;
-        if (fmt != 21 && fmt != 22 && fmt != 34 && fmt != 46) return false;
+        const int fmt = st_.attribs[loc].format;
+        if (!PosFormatOk(fmt)) {
+            *why = "position format";
+            return false;
+        }
         const BufferRange& vb = st_.vertex_buffers[pos->binding];
         const int isz = p.index_type == 0 ? 1 : p.index_type == 1 ? 2 : p.index_type == 2 ? 4 : 0;
-        if (isz && (!p.index_address || !GuestRangeValid(p.index_address, size_t(p.count) * isz))) return false;
-        *x0 = *y0 = 1e30f;
-        *x1 = *y1 = -1e30f;
-        for (int k = 0; k < p.count; k++) {
-            int64_t v;
-            if (isz) {
-                const uint8_t* ip = reinterpret_cast<const uint8_t*>(p.index_address);
-                v = isz == 1 ? ip[k] : isz == 2 ? reinterpret_cast<const uint16_t*>(ip)[k]
-                                                : int64_t(reinterpret_cast<const uint32_t*>(ip)[k]);
-                v += p.base_vertex;
-            } else {
-                v = int64_t(p.first) + k;
-            }
-            if (v < 0) return false;
-            const uint64_t at = uint64_t(v) * stride + pos->offset;
-            if (!vb.address || at + 8 > vb.size || !GuestRangeValid(vb.address + at, 8)) return false;
-            const uint8_t* src = reinterpret_cast<const uint8_t*>(vb.address + at);
-            float x, y;
-            if (fmt == 21) {
+        if (isz && (!p.index_address || !GuestRangeValid(p.index_address, size_t(p.count) * isz))) {
+            *why = "index data";
+            return false;
+        }
+        r->idx = isz ? reinterpret_cast<const uint8_t*>(p.index_address) : nullptr;
+        r->isz = isz;
+        r->fmt = fmt;
+        r->need = (fmt == 21 || fmt == 20 || fmt == 17) ? 4 : 8;
+        r->stride = stride;
+        r->offset = pos->offset;
+        r->vb_addr = vb.address;
+        r->vb_size = vb.size;
+        r->first = p.first;
+        r->base = p.base_vertex;
+        return true;
+    }
+    bool PosAt(const PosReader& r, int k, float* x, float* y) {
+        int64_t v;
+        if (r.isz) {
+            v = r.isz == 1 ? r.idx[k] : r.isz == 2 ? reinterpret_cast<const uint16_t*>(r.idx)[k]
+                                                   : int64_t(reinterpret_cast<const uint32_t*>(r.idx)[k]);
+            v += r.base;
+        } else {
+            v = r.first + k;
+        }
+        if (v < 0) return false;
+        const uint64_t at = uint64_t(v) * r.stride + r.offset;
+        if (!r.vb_addr || at + uint64_t(r.need) > r.vb_size || !GuestRangeValid(r.vb_addr + at, size_t(r.need)))
+            return false;
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(r.vb_addr + at);
+        switch (r.fmt) {
+            case 21:
+            case 45: {
                 int16_t xy[2];  // 1/8-pixel units (0..10240 x 0..5760 for the whole screen)
                 memcpy(xy, src, 4);
-                x = xy[0] / 8.0f;
-                y = xy[1] / 8.0f;
-            } else {
+                *x = xy[0] / 8.0f;
+                *y = xy[1] / 8.0f;
+                break;
+            }
+            case 20:
+            case 44: {
+                uint16_t xy[2];
+                memcpy(xy, src, 4);
+                *x = xy[0] / 8.0f;
+                *y = xy[1] / 8.0f;
+                break;
+            }
+            case 17:
+            case 41: {
+                uint16_t xy[2];
+                memcpy(xy, src, 4);
+                *x = HalfToFloat(xy[0]);
+                *y = HalfToFloat(xy[1]);
+                break;
+            }
+            default: {
                 float xy[2];
                 memcpy(xy, src, 8);
-                x = xy[0];
-                y = xy[1];
+                *x = xy[0];
+                *y = xy[1];
+                break;
+            }
+        }
+        return std::isfinite(*x) && std::isfinite(*y);
+    }
+    // The 2D extent of a draw's vertices (position attribute at location 0), read from guest memory; false if it
+    // cannot be read (`why` then says what stopped it). `from` / `n`: only that range of the draw's vertices or
+    // indices (n < 0: all of them).
+    bool DrawBounds(const DrawParams& p, const VertexInput& vin, float* x0, float* x1, float* y0, float* y1,
+                    const char** why = nullptr, int from = 0, int n = -1, uint32_t loc = 0) {
+        PosReader r;
+        if (!PosInit(p, vin, &r, why, loc)) return false;
+        if (n < 0) n = p.count - from;
+        if (from < 0 || n <= 0 || from + n > p.count) {
+            if (why) *why = "vertex range";
+            return false;
+        }
+        *x0 = *y0 = 1e30f;
+        *x1 = *y1 = -1e30f;
+        for (int k = from; k < from + n; k++) {
+            float x, y;
+            if (!PosAt(r, k, &x, &y)) {
+                if (why) *why = "vertex data";
+                return false;
             }
             *x0 = std::min(*x0, x);
             *x1 = std::max(*x1, x);
@@ -8833,6 +9717,48 @@ private:
     // Whether a draw on the final frame is one of the game's 2D HUD / menu draws to keep in a 16:9 box: its vertex
     // shader's c3 is the 2D projection for a 1280x720 layout (x * 2/1280 - 1, y * -2/720 + 1), it blends, and its
     // vertices do not cover the whole 1280x720 screen (full-screen fades and dimming are left to fill the frame).
+    // The game's markers on things in the 3D world, drawn with the HUD: the lock-on icon and enemy health bars (and
+    // text right next to an enemy's bar). The game places them where the thing is on screen, across the whole
+    // (wider) frame: kept out of the 16:9 box and out of the player's HUD layout, they stay on what they mark.
+    // Told by the part of the HUD texture they show (2048x1024 HUD atlas, texel coordinates; OnePlus 6T capture,
+    // 21:36 log): lock-on icon u 148..185.5 v 65..140; enemy health bar (back, damage, current: the current one
+    // narrows) u 263.5..317.5, v 279..297.
+    float marker_x0_ = 0, marker_x1_ = 0, marker_y0_ = 0, marker_y1_ = 0;
+    int marker_follow_ = 99;  // draws since the last enemy bar this frame (text right after it may belong to it)
+    uint64_t world_markers_ = 0;
+    bool WorldMarker(const DrawParams& p, const VertexInput& vin, float x0, float x1, float y0, float y1) {
+        if (marker_follow_ < 99) marker_follow_++;
+        BoundTexture bt = st_.textures[1][0];
+        if (!bt.valid) bt = HandleFromUniforms(1, 0);
+        float u0, u1, v0, v1;
+        if (bt.valid && bt.texture.tex.width == 2048 && bt.texture.tex.height == 1024 &&
+            DrawBounds(p, vin, &u0, &u1, &v0, &v1, nullptr, 0, -1, 2)) {
+            const bool lock_on = u0 >= 147.0f && u1 <= 187.0f && v0 >= 64.0f && v1 <= 141.0f;
+            const bool enemy_bar = u0 >= 262.0f && u1 <= 319.0f && v0 >= 278.0f && v1 <= 298.0f;
+            if (enemy_bar) {
+                marker_x0_ = x0;
+                marker_x1_ = x1;
+                marker_y0_ = y0;
+                marker_y1_ = y1;
+                marker_follow_ = 0;
+            }
+            if (lock_on || enemy_bar) {
+                world_markers_++;
+                return true;
+            }
+        }
+        // Text next to an enemy's bar (just drawn): its name or the damage dealt.
+        if (marker_follow_ <= 3) {
+            const float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
+            if (cx >= marker_x0_ - 80.0f && cx <= marker_x1_ + 80.0f && cy >= marker_y0_ - 60.0f &&
+                cy <= marker_y1_ + 20.0f) {
+                marker_follow_ = 0;
+                world_markers_++;
+                return true;
+            }
+        }
+        return false;
+    }
     bool HudBoxed(const DrawParams& p, const VertexInput& vin) {
         float sx, sy;
         if (!Projection2D(&sx, &sy) || std::fabs(sx - 2.0f / 1280.0f) > 1e-6f || std::fabs(sy + 2.0f / 720.0f) > 1e-6f)
@@ -8841,13 +9767,237 @@ private:
         if (!(st_.color.blend_enable & 1)) return false;
         float x0, x1, y0, y1;
         if (!DrawBounds(p, vin, &x0, &x1, &y0, &y1)) return true;
-        const bool full = x0 <= 2.0f && x1 >= 1278.0f && y0 <= 2.0f && y1 >= 718.0f;
+        if (WorldMarker(p, vin, x0, x1, y0, y1)) {
+            if (hud_box_logged_.insert(st_.program[0]->hash * 4 + 3).second)
+                LOGI(kTag, "aspect ratio: HUD vertex shader %016llx: a marker on the 3D world (lock-on, enemy health "
+                           "bar) left where the game puts it: %.0f..%.0f x %.0f..%.0f",
+                     (unsigned long long)st_.program[0]->hash, x0, x1, y0, y1);
+            return false;
+        }
+        const bool full_w = x0 <= 2.0f && x1 >= 1278.0f, full_h = y0 <= 2.0f && y1 >= 718.0f;
+        const bool full = full_w && full_h;
+        // A band across the layout's whole width (the darkening behind dialogue, letterbox bars) on a wider frame,
+        // or its whole height on a narrower one, spans the frame that way as the game made it: in the box it ended
+        // at the box's edges, a hard line across the picture. (Along the other axis the box is the whole frame.)
+        const RuntimeConfig& cfg = dsr::GetRuntime().config;
+        const bool band = !full && ((full_w && hud_box_w_ < cfg.render_width && hud_box_h_ >= cfg.render_height) ||
+                                    (full_h && hud_box_h_ < cfg.render_height && hud_box_w_ >= cfg.render_width));
         const uint64_t hash = st_.program[0]->hash;
-        if (hud_box_logged_.insert(hash * 2 + (full ? 1 : 0)).second)
+        const int kind = full ? 1 : band ? 2 : 0;
+        if (hud_box_logged_.insert(hash * 4 + uint64_t(kind)).second)
             LOGI(kTag, "aspect ratio: HUD vertex shader %016llx (%s): %.0f..%.0f x %.0f..%.0f", (unsigned long long)hash,
-                 full ? "full screen, not boxed" : "in the 16:9 box", x0, x1, y0, y1);
-        if (full) hud_full_screen_++;
-        return !full;
+                 full   ? "full screen, not boxed"
+                 : band ? (full_w ? "full-width band, stretched across the frame" : "full-height band, stretched down the frame")
+                        : "in the 16:9 box",
+                 x0, x1, y0, y1);
+        if (full) {
+            hud_full_screen_++;
+            hud_menu_seen_ = true;  // see HudGroupOf: the player's HUD layout leaves what is drawn after it alone
+        }
+        return !full && !band;
+    }
+    // The zone (dsr::hud) of the game's 2D HUD draw being made, or -1 when it is not one the player can move: not a
+    // HUD draw (not the 1280x720 projection, no blending), a full-screen quad (fade, dimming: it also marks the rest
+    // of the frame as a menu, whose draws stay where the game puts them), or outside every zone.
+    // The zone comes from the draw's whole box, not only its centre (dsr::hud::ZoneMap): a text line or a glyph just
+    // outside a zone's rectangle goes with the zone it sits against, so no letters are left behind when the player
+    // moves a zone. A draw whose vertices cannot be read (an unusual vertex format, an instanced draw) joins the zone
+    // of the draw just before it when that one used the same vertex shader. Everything that stays where the game puts
+    // it is counted and the first of each kind logged (hud layout: ... left in place).
+    int HudGroupOf(const DrawParams& p, const VertexInput& vin) {
+        float sx, sy;
+        if (!Projection2D(&sx, &sy) || std::fabs(sx - 2.0f / 1280.0f) > 1e-6f || std::fabs(sy + 2.0f / 720.0f) > 1e-6f)
+            return -1;
+        if (!(st_.color.blend_enable & 1)) return -1;
+        const uint64_t vs_hash = st_.program[0] ? st_.program[0]->hash : 0;
+        float x0, x1, y0, y1;
+        const char* why = nullptr;
+        if (!DrawBounds(p, vin, &x0, &x1, &y0, &y1, &why)) {
+            if (!hud_menu_seen_ && hud_prev_group_ >= 0 && hud_prev_vs_ == vs_hash) {
+                hud_zone_draws_[hud_prev_group_]++;
+                hud_blind_joined_++;
+                return hud_prev_group_;
+            }
+            HudLeftInPlace(0, why ? why : "unreadable", vs_hash, p.count, 0.0f, 0.0f, 0.0f, 0.0f);
+            return -1;
+        }
+        // Lock-on icon, enemy health bars: on the 3D world, not part of the player's layout (with a box they
+        // never get here: HudBoxed left them unboxed).
+        if (!hud_box_w_ && WorldMarker(p, vin, x0, x1, y0, y1)) return -1;
+        if (HudMenuPanel(x0, x1, y0, y1, p.count)) {
+            hud_menu_seen_ = true;
+            return -1;
+        }
+        if (hud_menu_seen_) {
+            HudLeftInPlace(2, "after a full-screen draw", vs_hash, p.count, x0, x1, y0, y1);
+            return -1;
+        }
+        int how = -1;
+        const int g = hud_zones_.Classify(x0, x1, y0, y1, &how);
+        if (how == 0) hud_zones_.Learn(g, x0, x1, y0, y1);
+        hud_prev_group_ = g;
+        hud_prev_vs_ = vs_hash;
+        if (g >= 0) {
+            hud_zone_draws_[g]++;
+            if (how > 0) hud_edge_joined_++;
+            if (!hud_zone_logged_[g]) {
+                hud_zone_logged_[g] = true;
+                LOGI(kTag, "hud layout: first draw of zone %s: %.0f..%.0f x %.0f..%.0f (vertex shader %016llx)",
+                     dsr::hud::kDefs[g].key, x0, x1, y0, y1, (unsigned long long)vs_hash);
+            }
+        } else {
+            HudLeftInPlace(1, "in no zone", vs_hash, p.count, x0, x1, y0, y1);
+        }
+        return g;
+    }
+    // A menu is open: a 2D draw covering a large part of the screen but not all of it (the inventory's parchment,
+    // ~1180x660) comes before its contents. Only a full-screen quad counted before, so the inventory's pieces in the
+    // corner zones were moved and its text batches split between zones (the jumbled menu). The HUD's own parts are
+    // small (bars, icons, a boss bar 1000 wide but thin).
+    // A quad covering the whole screen is not one: at 100% the game's frame is put on screen by a full-screen 2D
+    // quad whose projection is then 1280x720 like the HUD's (below 100% it is the render size and was never looked
+    // at), and every HUD draw after it was left in place (Thor 14:16 log: 6,369 a 10 s, 210 moved). Each new kind
+    // that marks a menu is logged.
+    bool HudMenuPanel(float x0, float x1, float y0, float y1, int count) {
+        if (x0 <= 2.0f && x1 >= 1278.0f && y0 <= 2.0f && y1 >= 718.0f) return false;  // the whole screen
+        const float cx0 = std::max(x0, 0.0f), cx1 = std::min(x1, 1280.0f), cy0 = std::max(y0, 0.0f),
+                    cy1 = std::min(y1, 720.0f);
+        if (cx1 <= cx0 || cy1 <= cy0 || (cx1 - cx0) * (cy1 - cy0) < 0.4f * 1280.0f * 720.0f) return false;
+        const uint64_t vs = st_.program[0] ? st_.program[0]->hash : 0;
+        const uint64_t key = vs ^ (uint64_t(int(x0) & 0xFFFF) << 16) ^ (uint64_t(int(y0) & 0xFFFF) << 32) ^ uint64_t(count);
+        if (hud_menu_logged_.size() < 12 && hud_menu_logged_.insert(key).second)
+            LOGI(kTag, "hud layout: a menu (or full-screen) draw: %.0f..%.0f x %.0f..%.0f, %d vertices (vertex shader "
+                       "%016llx, pixel shader %016llx): what follows this frame stays where the game puts it",
+                 x0, x1, y0, y1, count, (unsigned long long)vs,
+                 (unsigned long long)(st_.program[1] ? st_.program[1]->hash : 0));
+        return true;
+    }
+    std::unordered_set<uint64_t> hud_menu_logged_;
+    // The player's HUD layout is for play only: loading screens and the title screen draw no 3D world (no
+    // depth-tested draws into a full-size depth buffer) and their text and effects, some in the corner zones, were
+    // moved and bunched up. The HUD comes after the world in a frame, so the count is known by then.
+    uint64_t frame_world_draws_ = 0;
+    bool HudInWorld() const { return frame_world_draws_ >= 64; }
+    // Counts a 2D HUD draw that stays where the game puts it (kind 0: its vertices cannot be read, 1: in no zone, 2:
+    // drawn after a full-screen draw) and logs the first few different ones: what they are decides whether
+    // letters are being left behind.
+    void HudLeftInPlace(int kind, const char* why, uint64_t vs_hash, int count, float x0, float x1, float y0, float y1) {
+        hud_left_[kind]++;
+        const uint64_t key = (vs_hash * 0x9E3779B97F4A7C15ull) ^ (uint64_t(kind) << 60) ^
+                             (uint64_t(int64_t(std::floor(x0 / 80.0f)) & 0xFF) << 8) ^
+                             (uint64_t(int64_t(std::floor(y0 / 80.0f)) & 0xFF) << 16) ^ uint64_t(count & 0xFF);
+        if (hud_left_logged_.size() < 40 && hud_left_logged_.insert(key).second)
+            LOGI(kTag, "hud layout: draw left where the game puts it (%s): %.0f..%.0f x %.0f..%.0f, %d vertices (vertex shader %016llx)",
+                 why, x0, x1, y0, y1, count, (unsigned long long)vs_hash);
+    }
+    // A 2D HUD draw whose triangles belong to different zones (one batch holding the text of several corners, a
+    // line running across a zone's edge) is drawn in pieces, each piece in its own zone, so every glyph goes with
+    // its own part of the HUD. Quads (6 indices) stay whole. Returns true when it drew the pieces; false leaves the
+    // draw to the normal path (one zone for the whole draw).
+    bool HudSplit(const DrawParams& p, const VertexInput& vin) {
+        if (hud_splitting_ || hud_menu_seen_ || p.mode != 4 || p.instances != 1 || p.count < 6 || p.count % 3 != 0) return false;
+        float sx, sy;
+        if (!Projection2D(&sx, &sy) || std::fabs(sx - 2.0f / 1280.0f) > 1e-6f || std::fabs(sy + 2.0f / 720.0f) > 1e-6f)
+            return false;
+        if (!(st_.color.blend_enable & 1)) return false;
+        PosReader r;
+        if (!PosInit(p, vin, &r, nullptr)) return false;
+        const int unit = p.count % 6 == 0 ? 6 : 3;
+        const int units = p.count / unit;
+        std::vector<int>& gs = hud_split_groups_;
+        gs.assign(size_t(units), -1);
+        float ax0 = 1e30f, ax1 = -1e30f, ay0 = 1e30f, ay1 = -1e30f;
+        int first_zone = -1;
+        bool many = false, blind = false;
+        for (int u = 0; u < units; u++) {
+            float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f;
+            for (int k = u * unit; k < (u + 1) * unit; k++) {
+                float x, y;
+                if (!PosAt(r, k, &x, &y)) return false;
+                x0 = std::min(x0, x);
+                x1 = std::max(x1, x);
+                y0 = std::min(y0, y);
+                y1 = std::max(y1, y);
+            }
+            ax0 = std::min(ax0, x0);
+            ax1 = std::max(ax1, x1);
+            ay0 = std::min(ay0, y0);
+            ay1 = std::max(ay1, y1);
+            const int g = hud_zones_.Classify(x0, x1, y0, y1);
+            gs[size_t(u)] = g;
+            if (g >= 0) {
+                if (first_zone < 0) first_zone = g;
+                else if (g != first_zone) many = true;
+            } else {
+                blind = true;
+            }
+        }
+        if (HudMenuPanel(ax0, ax1, ay0, ay1, p.count)) {  // a menu's backing (or a full-screen quad): what follows stays put
+            hud_menu_seen_ = true;
+            return false;
+        }
+        const bool large = ax1 - ax0 >= dsr::hud::ZoneMap::kNearMaxW || ay1 - ay0 >= dsr::hud::ZoneMap::kNearMaxH;
+        if (!(many || (first_zone >= 0 && blind && large))) return false;
+        // Runs of units with the same zone.
+        struct Run {
+            int from, n;
+        };
+        std::vector<Run> runs;
+        for (int u = 0; u < units; u++) {
+            if (!runs.empty() && gs[size_t(u)] == gs[size_t(u - 1)]) runs.back().n++;
+            else runs.push_back({u, 1});
+        }
+        if (runs.size() <= 1 || runs.size() > 64) return false;
+        hud_splits_++;
+        const int isz = p.index_type == 0 ? 1 : p.index_type == 1 ? 2 : p.index_type == 2 ? 4 : 0;
+        hud_splitting_ = true;
+        for (const Run& run : runs) {
+            DrawParams sp = p;
+            if (isz) sp.index_address = p.index_address + uint64_t(run.from) * unit * isz;
+            else sp.first = p.first + run.from * unit;
+            sp.count = run.n * unit;
+            Draw(sp);
+        }
+        hud_splitting_ = false;
+        return true;
+    }
+    // Moves and resizes the viewport and scissor of a HUD draw in a zone the player changed. `fe` is the game's
+    // frame size; the 1280x720 layout is the whole frame, or the centred 16:9 box when `boxed` (aspect_ratio).
+    void HudLayoutApply(const DrawParams& p, const VertexInput& vin, VkExtent2D fe, bool boxed, DynState* dyn) {
+        const int g = HudGroupOf(p, vin);
+        if (g < 0) return;
+        const dsr::hud::Xf t = dsr::hud::Get(g);
+        const float fw = float(fe.width), fh = float(fe.height);
+        const float bw = boxed ? float(hud_box_w_) : fw, bh = boxed ? float(hud_box_h_) : fh;
+        const float bx = boxed ? float((int(fe.width) - hud_box_w_) / 2) : 0.0f;
+        const float by = boxed ? float((int(fe.height) - hud_box_h_) / 2) : 0.0f;
+        const float kx = bw / 1280.0f, ky = bh / 720.0f;
+        const float px = bx + dsr::hud::kDefs[g].px * kx, py = by + dsr::hud::kDefs[g].py * ky;
+        const float ox = t.dx * kx, oy = t.dy * ky;
+        const auto mx = [&](float v) { return px + (v - px) * t.size + ox; };
+        const auto my = [&](float v) { return py + (v - py) * t.size + oy; };
+        // The scissor the game set (menu text windows) moves with the draw; with none (or the whole frame) the
+        // draw may go anywhere in the frame.
+        const bool custom = st_.scissor_set && st_.scissor[2] > 0 && st_.scissor[3] > 0 &&
+                            !(st_.scissor[0] <= 0 && st_.scissor[1] <= 0 && st_.scissor[2] >= int(fe.width) &&
+                              st_.scissor[3] >= int(fe.height));
+        VkRect2D& sc = dyn->sc;
+        if (custom) {
+            const float l = std::max(0.0f, mx(float(sc.offset.x))), t0 = std::max(0.0f, my(float(sc.offset.y)));
+            const float r = std::min(fw, mx(float(sc.offset.x) + float(sc.extent.width)));
+            const float b = std::min(fh, my(float(sc.offset.y) + float(sc.extent.height)));
+            const int il = int(std::floor(l)), it = int(std::floor(t0)), ir = int(std::ceil(r)), ib = int(std::ceil(b));
+            sc.offset = {il, it};
+            sc.extent = {uint32_t(std::max(0, ir - il)), uint32_t(std::max(0, ib - it))};
+        } else {
+            sc.offset = {0, 0};
+            sc.extent = fe;
+        }
+        dyn->vp.x = mx(dyn->vp.x);
+        dyn->vp.y = my(dyn->vp.y);
+        dyn->vp.width *= t.size;
+        dyn->vp.height *= t.size;  // may be negative (the game's Y flip): the same transform keeps it right
+        hud_layout_draws_++;
     }
     bool bc_patched_ = false, bc_forced_ = false;
     bool is_mali_ = false;       // a Mali GPU (vendor 0x13B5 or "Mali" in its name)
@@ -8860,7 +10010,8 @@ private:
     // screen). Here they go into a "sharp" image the size of the screen (up to 1080 lines) instead: the game's frame
     // (3D and post-processing, still at the render size) is enlarged into it when its first HUD draw comes (see
     // Draw), and the sharp image is what is shown. One per frame image of the game (it shows 2-3 in turn).
-    int sharp_w_ = 0, sharp_h_ = 0;    // the sharp image's size; 0 = off
+    int sharp_w_ = 0, sharp_h_ = 0;    // the sharp image's size; 0 = off (adaptive_output changes it while playing)
+    int sharp_full_w_ = 0, sharp_full_h_ = 0;  // ... as it was made at the start (100%)
     int sharp_rw_ = 0, sharp_rh_ = 0;  // the game's frame size
     struct SharpEntry {
         Image img;
@@ -8878,7 +10029,8 @@ private:
     }
     Image* SharpImage(const Image& src) {
         auto it = sharp_imgs_.find(src.serial);
-        if (it != sharp_imgs_.end() && it->second.img.image && it->second.img.vk_format == src.vk_format)
+        if (it != sharp_imgs_.end() && it->second.img.image && it->second.img.vk_format == src.vk_format &&
+            it->second.img.width == sharp_w_ && it->second.img.height == sharp_h_)
             return &it->second.img;
         if (it != sharp_imgs_.end()) {
             DestroyImage(it->second.img);
@@ -9864,6 +11016,19 @@ private:
     std::unordered_set<uint64_t> hud_box_logged_;
     uint64_t hud_full_screen_ = 0;
     uint64_t hud_draws_boxed_ = 0;
+    // The player's HUD layout (hud_layout.h): a full-screen quad this frame marks the rest of it as a menu.
+    bool hud_menu_seen_ = false;
+    uint64_t hud_layout_draws_ = 0;
+    uint64_t hud_zone_draws_[dsr::hud::kGroups] = {};
+    bool hud_zone_logged_[dsr::hud::kGroups] = {};
+    dsr::hud::ZoneMap hud_zones_;             // learned extents of the zones (render thread only)
+    int hud_prev_group_ = -1;                 // zone of the last measured HUD draw of this frame
+    uint64_t hud_prev_vs_ = 0;                // its vertex shader
+    bool hud_splitting_ = false;              // HudSplit is drawing its pieces
+    std::vector<int> hud_split_groups_;
+    uint64_t hud_left_[3] = {};               // HUD draws left in place (cannot be read / no zone / after a menu draw)
+    uint64_t hud_blind_joined_ = 0, hud_edge_joined_ = 0, hud_splits_ = 0;
+    std::set<uint64_t> hud_left_logged_;
     int viewports_logged_ = 0;
     int image_binds_logged_ = 0;
     std::set<uint64_t> mismatch_logged_;
@@ -9907,6 +11072,7 @@ private:
     FlatMap<IndexMemo> index_memo_;
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
     int new_pipelines_ = 0;
+    int pvr_logged_ = 0;  // pvr_safe: pipelines logged before they were built
     double compile_ms_ = 0;
     std::unordered_set<uint64_t> viewport_keys_;
     std::set<std::string> view_mismatch_logged_;
@@ -9920,6 +11086,111 @@ private:
     void* window_ = nullptr;
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
+    // adaptive_output (settings adaptive_output / adaptive_min / adaptive_max): the output resolution follows the GPU's
+    // load while playing. "Output" is the sharp image (the HUD, menus and text, and what FXAA / FSR enlarge the 3D
+    // picture into): its size goes down in steps of 0.85x (adaptive_max at the top, never under adaptive_min nor the
+    // game's own render size) after 60 frames of GPU time over 95% of the frame period, and one step back up after
+    // 360 frames under 65% (more if it keeps bouncing). Below the last step the sharp image is bypassed altogether
+    // (adaptive_low_: no FXAA / FSR / sharp HUD, the game's frame is enlarged by the final blit). The swapchain keeps
+    // its size (the blit scales to it), so no step remakes it. The game's own render resolution is fixed when it
+    // starts (render_scale) and cannot change while it runs.
+    bool adaptive_low_ = false;
+    int adaptive_level_ = 0;  // 0 = top; AdaptiveSteps() = bypassed
+    int adaptive_down_streak_ = 0, adaptive_up_streak_ = 0;
+    int adaptive_up_need_ = 360;          // frames of headroom before going back up (grows when it bounces)
+    uint64_t adaptive_up_at_ = 0;         // presented_ when it last went back up (0 = never)
+    double adaptive_factor_ = 1.0;        // the swapchain's presentation scale: always 1 (see above)
+    double AdaptiveFactor() const { return 1.0; }
+    // The levels that keep a sharp image: 0 .. n-1. Level n is the bypass.
+    int AdaptiveSteps() const {
+        const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+        const double lo = std::clamp(double(c.adaptive_min), 0.25, 1.0);
+        const double hi = std::clamp(double(c.adaptive_max), lo, 1.0);
+        int n = 1;
+        while (n < 8) {
+            const double sc = hi * std::pow(0.85, n);
+            if (sc < lo - 1e-6 || double(sharp_full_h_) * sc < double(sharp_rh_) * 1.1) break;
+            n++;
+        }
+        return n;
+    }
+    int last_game_w_ = 0, last_game_h_ = 0;  // the game's frame size last presented (logged when it changes)
+    // The sharp images of another size go (they are made again, at the size now wanted, when next used).
+    void SharpDropAll() {
+        for (auto it = sharp_imgs_.begin(); it != sharp_imgs_.end();) {
+            if (it->second.active) {
+                ++it;
+                continue;
+            }
+            DestroyImage(it->second.img);
+            it = sharp_imgs_.erase(it);
+        }
+    }
+    // Sets the output size for adaptive_level_ (or the full size when adaptive_output is off).
+    void AdaptiveApplyLevel() {
+        if (sharp_w_ <= 0 || sharp_full_h_ <= 0 || sharp_rw_ <= 0 || sharp_rh_ <= 0) return;
+        const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+        const bool on = c.adaptive_output;
+        const int steps = on ? AdaptiveSteps() : 0;
+        adaptive_level_ = on ? std::clamp(adaptive_level_, 0, steps) : 0;
+        const bool low = on && adaptive_level_ >= steps;
+        double scale = 1.0;
+        if (on) {
+            const double lo = std::clamp(double(c.adaptive_min), 0.25, 1.0);
+            const double hi = std::clamp(double(c.adaptive_max), lo, 1.0);
+            scale = hi * std::pow(0.85, std::min(adaptive_level_, steps - 1));  // bypassed: the last step's size
+        }
+        const int h = std::clamp(int(std::lround(double(sharp_full_h_) * scale)) & ~1, sharp_rh_, sharp_full_h_);
+        const int w = std::min(4096, int(std::lround(double(h) * sharp_rw_ / sharp_rh_)) & ~1);
+        const bool resized = h != sharp_h_ || w != sharp_w_;
+        if (resized) {
+            sharp_h_ = h;
+            sharp_w_ = w;
+            SharpDropAll();
+        }
+        if (resized || low != adaptive_low_) {
+            adaptive_low_ = low;
+            LOGI(kTag, "adaptive output: level %d of %d%s, output image %dx%d (GPU %.1f ms of %.1f ms)", adaptive_level_,
+                 steps, low ? " (sharp HUD / FXAA / FSR bypassed)" : "", low ? sharp_rw_ : sharp_w_,
+                 low ? sharp_rh_ : sharp_h_, dsr::GpuFrameMs(), 1000.0 / std::max(1, dsr::FrameRateNow()));
+        }
+    }
+    // Once per presented frame (render thread).
+    void AdaptiveOutputUpdate() {
+        const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+        const bool can = c.adaptive_output && sharp_w_ > 0 && sharp_full_h_ > 0 && sharp_rh_ > 0;
+        if (c.adaptive_output && !can && presented_ > 60)
+            LogOnce("adaptive_nosharp",
+                    "adaptive output: nothing to adapt (it works on the sharp HUD / FXAA / FSR image: turn one of them on)");
+        if (can) {
+            if (!dsr::platform::IsPaused()) {
+                const int steps = AdaptiveSteps();
+                const double gpu = dsr::GpuFrameMs(), budget = 1000.0 / std::max(1, dsr::FrameRateNow());
+                const bool want_down = gpu > 0 && gpu > budget * 0.95 && adaptive_level_ < steps;
+                const bool want_up = gpu > 0 && gpu < budget * 0.65 && adaptive_level_ > 0;
+                adaptive_down_streak_ = want_down ? adaptive_down_streak_ + 1 : 0;
+                adaptive_up_streak_ = want_up ? adaptive_up_streak_ + 1 : 0;
+                if (adaptive_down_streak_ >= 60) {
+                    adaptive_down_streak_ = 0;
+                    // Back under pressure soon after going up (within ~30 s): wait twice as long next time, so a
+                    // scene on the edge does not change the size every few seconds.
+                    adaptive_up_need_ = adaptive_up_at_ && presented_ - adaptive_up_at_ < 1800
+                                            ? std::min(adaptive_up_need_ * 2, 2880) : 360;
+                    adaptive_level_++;
+                } else if (adaptive_up_streak_ >= adaptive_up_need_) {
+                    adaptive_up_streak_ = 0;
+                    adaptive_up_at_ = presented_;
+                    adaptive_level_--;
+                }
+            }
+            AdaptiveApplyLevel();  // also when min / max were edited in the menu while playing
+        } else if (adaptive_level_ != 0 || adaptive_low_ || (sharp_w_ > 0 && sharp_h_ != sharp_full_h_)) {
+            adaptive_level_ = 0;  // turned off: back to the full size
+            adaptive_down_streak_ = adaptive_up_streak_ = 0;
+            AdaptiveApplyLevel();
+        }
+        if (swapchain_ && std::fabs(AdaptiveFactor() - adaptive_factor_) > 0.001) swapchain_dirty_ = true;
+    }
     std::atomic<bool> swapchain_dirty_{false};  // set by the recorder (acquire/present), read by the render thread
     VkExtent2D sc_extent_{};
     int window_fps_ = 0;  // the rate last given to ANativeWindow_setFrameRate
@@ -10011,7 +11282,7 @@ private:
     uint64_t last_video_present_ = 0, video_cadence_[5] = {};
     uint64_t presented_ = 0, drawn_ = 0, list_counter_ = 0, reuploads_ = 0;
     uint64_t image_serial_ = 0;
-    int swapchains_created_ = 0, images_created_ = 0, clear_colors_logged_ = 0, copies_logged_ = 0,
+    int swapchains_created_ = 0, images_created_ = 0, clear_colors_logged_ = 0,
         target_sets_logged_ = 0, shaders_translated_ = 0, shader_failures_logged_ = 0, uploads_ = 0, flushes_ = 0,
         b2t_logged_ = 0, constants_logged_ = 0, handles_logged_ = 0;
     bool logged_first_image_ = false;
@@ -10032,6 +11303,9 @@ public:
     const char* Name() const override { return "vulkan"; }
     void Execute(const CmdList& cmds) override { Current()->Execute(cmds); }
     void Present(const TexRef& texture) override { Current()->Present(texture); }
+    void NoteGamePresent(int64_t fs, int64_t gp, int64_t slot) override {
+        static_cast<Backend*>(Current())->NoteGamePresent(fs, gp, slot);
+    }
     void RequestCapture(int delay_s) override { cur_.load(std::memory_order_acquire)->RequestCapture(delay_s); }
     void MarkTextureDirty(uint64_t addr) override { cur_.load(std::memory_order_acquire)->MarkTextureDirty(addr); }
     void SetTextureFrame(uint64_t addr, std::shared_ptr<const std::vector<uint8_t>> rgba, int w, int h) override {

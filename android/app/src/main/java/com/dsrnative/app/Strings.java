@@ -65,25 +65,25 @@ final class Strings {
                 "드라이버", "驱动", "驅動");
         put("tab_settings", "Settings", "Paramètres", "Einstellungen", "Impostazioni", "Ajustes", "Configurações",
                 "Настройки", "設定", "설정", "设置", "設定");
-        put("tab_touch", "Touch", "Tactile", "Touch", "Touch", "Táctil", "Toque", "Сенсор", "タッチ", "터치", "触控",
-                "觸控");
+        put("tab_touch", "Controls", "Commandes", "Steuerung", "Controlli", "Controles", "Controles", "Управление",
+                "操作", "조작", "控制", "控制");
         put("tab_language", "Language", "Langue", "Sprache", "Lingua", "Idioma", "Idioma", "Язык", "言語", "언어",
                 "语言", "語言");
         put("close", "Close", "Fermer", "Schließen", "Chiudi", "Cerrar", "Fechar", "Закрыть", "閉じる", "닫기", "关闭",
                 "關閉");
         put("ok", "OK", "OK", "OK", "OK", "Aceptar", "OK", "ОК", "OK", "확인", "确定", "確定");
         put("hint",
-                "Hold − and + for a second to open this menu. Controller: D-pad to move, A to choose, B to close, L / R to switch tabs.",
-                "Maintenez − et + une seconde pour ouvrir ce menu. Manette : croix pour se déplacer, A pour choisir, B pour fermer, L / R pour changer d'onglet.",
-                "Halte − und + eine Sekunde lang gedrückt, um dieses Menü zu öffnen. Controller: Steuerkreuz zum Bewegen, A zum Auswählen, B zum Schließen, L / R für die Tabs.",
-                "Tieni premuti − e + per un secondo per aprire questo menu. Controller: croce direzionale per spostarti, A per scegliere, B per chiudere, L / R per cambiare scheda.",
-                "Mantén − y + un segundo para abrir este menú. Mando: cruceta para moverte, A para elegir, B para cerrar, L / R para cambiar de pestaña.",
-                "Segure − e + por um segundo para abrir este menu. Controle: direcional para mover, A para escolher, B para fechar, L / R para trocar de aba.",
-                "Удерживайте − и + одну секунду, чтобы открыть это меню. Геймпад: крестовина — перемещение, A — выбор, B — закрыть, L / R — вкладки.",
-                "− と + を1秒間長押しするとこのメニューが開きます。コントローラー：十字キーで移動、A で決定、B で閉じる、L / R でタブ切り替え。",
-                "− 와 + 를 1초 동안 누르면 이 메뉴가 열립니다. 컨트롤러: 방향 버튼으로 이동, A로 선택, B로 닫기, L / R로 탭 전환.",
-                "同时按住 − 和 + 一秒即可打开此菜单。手柄：方向键移动，A 选择，B 关闭，L / R 切换标签页。",
-                "同時按住 − 和 + 一秒即可開啟此選單。手把：方向鍵移動，A 選擇，B 關閉，L / R 切換分頁。");
+                "Controller: D-pad to move, A to choose, B to close, L / R to switch tabs.",
+                "Manette : croix pour se déplacer, A pour choisir, B pour fermer, L / R pour changer d'onglet.",
+                "Controller: Steuerkreuz zum Bewegen, A zum Auswählen, B zum Schließen, L / R für die Tabs.",
+                "Controller: croce direzionale per spostarti, A per scegliere, B per chiudere, L / R per cambiare scheda.",
+                "Mando: cruceta para moverte, A para elegir, B para cerrar, L / R para cambiar de pestaña.",
+                "Controle: direcional para mover, A para escolher, B para fechar, L / R para trocar de aba.",
+                "Геймпад: крестовина — перемещение, A — выбор, B — закрыть, L / R — вкладки.",
+                "コントローラー：十字キーで移動、A で決定、B で閉じる、L / R でタブ切り替え。",
+                "컨트롤러: 방향 버튼으로 이동, A로 선택, B로 닫기, L / R로 탭 전환.",
+                "手柄：方向键移动，A 选择，B 关闭，L / R 切换标签页。",
+                "手把：方向鍵移動，A 選擇，B 關閉，L / R 切換分頁。");
         put("applied", "%s: applied", "%s : appliqué", "%s: übernommen", "%s: applicato", "%s: aplicado",
                 "%s: aplicado", "%s: применено", "%s：適用しました", "%s: 적용됨", "%s：已应用", "%s：已套用");
         put("next_start", "%s will change the next time you start the game.",
@@ -212,7 +212,7 @@ final class Strings {
                 "Límite de fotogramas", "Limite de quadros", "Ограничение частоты кадров", "フレームレート上限",
                 "프레임 속도 제한", "帧率上限", "影格率上限");
         put("fps_auto", "Auto", "Auto", "Auto", "Auto", "Auto", "Auto", "Авто", "自動", "자동", "自动", "自動");
-        put("fps_auto_n", "Auto picks 60, 30 or 20 fps by what your device can hold, and keeps the game at normal speed.",
+        put("fps_auto_n", "Auto picks 60, 30 or 20 fps by what your device can hold, and keeps the game at normal speed. When Android reports the phone is getting hot it stays at 30 (20 when very hot) until it cools down.",
                 "Auto choisit 60, 30 ou 20 IPS selon ce que l'appareil peut tenir, et garde le jeu à vitesse normale.",
                 "Auto wählt 60, 30 oder 20 FPS, je nachdem, was das Gerät schafft, und hält das Spiel auf normaler Geschwindigkeit.",
                 "Auto sceglie 60, 30 o 20 FPS in base a ciò che il dispositivo regge e mantiene il gioco a velocità normale.",
@@ -243,6 +243,13 @@ final class Strings {
                 "가벼운 효과, 낮은 해상도의 그림자, 75% 렌더링 배율을 사용합니다 (위 슬라이더는 계속 조절할 수 있습니다).",
                 "更轻的特效、更低分辨率的阴影和 75% 的渲染比例（上方滑块仍可调节）。",
                 "更輕的特效、更低解析度的陰影和 75% 的繪製比例（上方滑桿仍可調整）。");
+        put("fps_simple", "Simple");
+        put("fps_detailed", "Detailed");
+        put("fpsgraph_n", "Detailed adds a graph of the last seconds' frame times: the game's frames (white) and, where the driver reports it, when they reached the screen (gold). The lines mark one and two refreshes; a spike is a stutter.");
+        put("pacing_t", "Frame pacing");
+        put("pacing_n", "Synced: frames are timed to the screen's refreshes (the pacing work since v0.5.0). Classic: the simple 60 FPS limiter of v0.5.0. Compare them with the detailed FPS counter.");
+        put("pacing_synced", "Synced to the display");
+        put("pacing_classic", "Classic");
         put("touchgpu_t", "Draw with the game's GPU driver");
         put("touchgpu_n", "The touch controls are drawn onto each frame by the game's renderer instead of by Android on the CPU (lighter on the CPU). Turn off if they look wrong or go missing.");
         put("split_t", "Split frames for the GPU");
@@ -444,11 +451,9 @@ final class Strings {
                 "16:9 為遊戲原始比例。「填滿螢幕」會依螢幕形狀加寬（或縮窄）視野。下次啟動時生效。");
         put("aspect_fill", "Fill screen", "Plein écran", "Bildschirm füllen", "Riempi schermo", "Llenar pantalla",
                 "Preencher tela", "Во весь экран", "全画面", "전체 화면", "填满屏幕", "填滿螢幕");
-        put("scale_t", "Render scale (experimental)", "Échelle de rendu (expérimental)",
-                "Renderskalierung (experimentell)", "Scala di rendering (sperimentale)",
-                "Escala de renderizado (experimental)", "Escala de renderização (experimental)",
-                "Масштаб рендеринга (экспериментально)", "レンダリングスケール（試験的）", "렌더링 배율(실험적)", "渲染比例（实验性）",
-                "渲染比例（實驗性）");
+        put("scale_t", "Render scale", "Échelle de rendu", "Renderskalierung", "Scala di rendering",
+                "Escala de renderizado", "Escala de renderização", "Масштаб рендеринга", "レンダリングスケール", "렌더링 배율",
+                "渲染比例", "渲染比例");
         put("scale_n",
                 "Draws the game at a lower resolution for more speed; the picture is enlarged to fit the screen. Changes at the next start.",
                 "Dessine le jeu à une résolution plus basse pour gagner en vitesse ; l'image est agrandie pour remplir l'écran. S'applique au prochain lancement.",
@@ -537,10 +542,27 @@ final class Strings {
                 "画面上部にフレームレートを表示します。Android がゲームの上に描くため、フレームを消費しません。",
                 "화면 위쪽에 프레임 속도를 표시합니다. Android가 게임 위에 그리므로 프레임을 소모하지 않습니다.",
                 "在屏幕顶部显示帧率。由 Android 绘制在游戏之上，不会占用帧数。", "在螢幕頂端顯示影格率。由 Android 繪製於遊戲上層，不會占用影格。");
+        put("sec_rumble", "Vibration", "Vibration", "Vibration", "Vibrazione", "Vibración", "Vibração", "Вибрация",
+                "振動", "진동", "振动", "震動");
+        put("rumble_t", "Controller vibration", "Vibration de la manette", "Controller-Vibration",
+                "Vibrazione del controller", "Vibración del mando", "Vibração do controle", "Вибрация геймпада",
+                "コントローラーの振動", "컨트롤러 진동", "手柄振动", "控制器震動");
+        put("rumble_n", "The game's rumble on your controller's motors, or on the phone's when the controller has none.",
+                "Les vibrations du jeu sur les moteurs de la manette, ou sur ceux du téléphone si elle n'en a pas.",
+                "Die Vibration des Spiels über die Motoren des Controllers oder, falls er keine hat, des Telefons.",
+                "La vibrazione del gioco sui motori del controller, o su quello del telefono se il controller non ne ha.",
+                "La vibración del juego en los motores del mando, o en el del teléfono si el mando no tiene.",
+                "A vibração do jogo nos motores do controle, ou no do telefone se o controle não tiver.",
+                "Вибрация игры на моторах геймпада или на моторе телефона, если у геймпада их нет.",
+                "ゲームの振動をコントローラーのモーターで再生します（モーターがない場合はスマホで）。",
+                "게임의 진동을 컨트롤러 모터로 재생합니다(모터가 없으면 휴대폰으로).",
+                "在手柄的马达上播放游戏振动（手柄没有马达时使用手机马达）。",
+                "在控制器的馬達上播放遊戲震動（控制器沒有馬達時使用手機馬達）。");
+        put("rumble_s", "Vibration strength", "Intensité des vibrations", "Vibrationsstärke", "Intensità vibrazione",
+                "Intensidad de vibración", "Intensidade da vibração", "Сила вибрации", "振動の強さ", "진동 세기", "振动强度",
+                "震動強度");
         put("bright_t", "Brightness", "Luminosité", "Helligkeit", "Luminosità", "Brillo", "Brilho", "Яркость", "明るさ",
                 "밝기", "亮度", "亮度");
-        put("bright_orig", "Original", "Originale", "Original", "Originale", "Original", "Original", "Исходная",
-                "オリジナル", "원본", "原始", "原始");
         put("bright_def", "Default", "Par défaut", "Standard", "Predefinita", "Predeterminado", "Padrão",
                 "По умолчанию", "既定", "기본값", "默认", "預設");
         put("bright_more", "Brighter", "Plus clair", "Heller", "Più luminosa", "Más brillo", "Mais claro", "Ярче",
@@ -722,6 +744,55 @@ final class Strings {
                 "켜기: 엄지를 멈춰도 카메라 스틱이 그 자리에 있어 카메라가 계속 회전합니다. 끄기: 멈춘 엄지 아래에서 중앙으로 돌아가 카메라가 부드럽게 멈춥니다.",
                 "开：拇指停住时视角摇杆保持原位，视角持续转动。关：拇指停住时摇杆回到中心，视角平滑停止。",
                 "開：拇指停住時視角搖桿保持原位，視角持續轉動。關：拇指停住時搖桿回到中心，視角平順停止。");
+        put("haptic_t", "Vibrate on touch", "Vibration au toucher", "Vibration bei Berührung", "Vibrazione al tocco",
+                "Vibración al tocar", "Vibração ao tocar", "Вибрация при нажатии", "タッチ時に振動", "터치 시 진동", "触摸时振动",
+                "觸控時震動");
+        put("haptic_n", "A short vibration each time a button is pressed.",
+                "Courte vibration à chaque appui sur un bouton.", "Kurze Vibration bei jedem Tastendruck.",
+                "Breve vibrazione a ogni pressione di un pulsante.", "Vibración corta cada vez que se pulsa un botón.",
+                "Vibração curta sempre que um botão é pressionado.", "Короткая вибрация при каждом нажатии кнопки.",
+                "ボタンを押すたびに短く振動します。", "버튼을 누를 때마다 짧게 진동합니다.", "每次按下按键时短暂振动。",
+                "每次按下按鍵時短暫震動。");
+        put("haptic_s", "Vibration strength", "Intensité de la vibration", "Vibrationsstärke", "Intensità vibrazione",
+                "Intensidad de vibración", "Intensidade da vibração", "Сила вибрации", "振動の強さ", "진동 세기", "振动强度",
+                "震動強度");
+        put("haptic_light", "Light", "Légère", "Leicht", "Leggera", "Suave", "Suave", "Слабая", "弱", "약하게", "轻", "輕");
+        put("haptic_mid", "Medium", "Moyenne", "Mittel", "Media", "Media", "Média", "Средняя", "中", "보통", "中", "中");
+        put("haptic_strong", "Strong", "Forte", "Stark", "Forte", "Fuerte", "Forte", "Сильная", "強", "강하게", "强", "強");
+        put("dyn_t", "Dynamic stick", "Stick dynamique", "Dynamischer Stick", "Stick dinamico", "Stick dinámico",
+                "Stick dinâmico", "Динамический стик", "ダイナミックスティック", "다이내믹 스틱", "动态摇杆", "動態搖桿");
+        put("dyn_n", "The left stick appears under your finger wherever you touch the left half of the screen, and fades out after 4 seconds untouched.",
+                "Le stick gauche apparaît sous votre doigt là où vous touchez la moitié gauche de l'écran.",
+                "Der linke Stick erscheint unter dem Finger, wo Sie die linke Bildschirmhälfte berühren.",
+                "Lo stick sinistro compare sotto il dito dove tocchi la metà sinistra dello schermo.",
+                "El stick izquierdo aparece bajo tu dedo donde toques la mitad izquierda de la pantalla.",
+                "O stick esquerdo aparece sob o dedo onde você tocar na metade esquerda da tela.",
+                "Левый стик появляется под пальцем в любом месте левой половины экрана.",
+                "画面の左半分をタッチした場所に左スティックが現れます。",
+                "화면 왼쪽 절반을 터치한 곳에 왼쪽 스틱이 나타납니다.",
+                "触摸屏幕左半边的任意位置，左摇杆会出现在手指下。",
+                "觸碰螢幕左半邊的任意位置，左搖桿會出現在手指下。");
+        put("haptic_m", "Vibration method", "Méthode de vibration", "Vibrationsmethode", "Metodo di vibrazione",
+                "Método de vibración", "Método de vibração", "Способ вибрации", "振動の方式", "진동 방식", "振动方式",
+                "震動方式");
+        put("haptic_both", "Both", "Les deux", "Beide", "Entrambi", "Ambos", "Ambos", "Оба", "両方", "둘 다", "两者",
+                "兩者");
+        put("haptic_motor", "Motor", "Moteur", "Motor", "Motore", "Motor", "Motor", "Мотор", "モーター", "모터", "马达",
+                "馬達");
+        put("haptic_sys", "System", "Système", "System", "Sistema", "Sistema", "Sistema", "Система", "システム", "시스템",
+                "系统", "系統");
+        put("dpad_split", "Split D-pad", "Séparer la croix", "Steuerkreuz trennen", "Separa la croce", "Separar cruceta",
+                "Separar direcional", "Разделить крестовину", "十字キーを分離", "방향키 분리", "分开方向键", "分開方向鍵");
+        put("dpad_join", "Join D-pad", "Unir la croix", "Steuerkreuz verbinden", "Unisci la croce", "Unir cruceta",
+                "Unir direcional", "Объединить крестовину", "十字キーを結合", "방향키 결합", "合并方向键", "合併方向鍵");
+        put("dup", "Duplicate", "Dupliquer", "Duplizieren", "Duplica", "Duplicar", "Duplicar", "Дублировать", "複製",
+                "복제", "复制", "複製");
+        put("dup_del", "Delete copy", "Supprimer la copie", "Kopie löschen", "Elimina copia", "Eliminar copia",
+                "Excluir cópia", "Удалить копию", "コピーを削除", "복사본 삭제", "删除副本", "刪除副本");
+        put("face_split", "Split A B X Y", "Séparer A B X Y", "A B X Y trennen", "Separa A B X Y", "Separar A B X Y",
+                "Separar A B X Y", "Разделить A B X Y", "A B X Y を分離", "A B X Y 분리", "分开 A B X Y", "分開 A B X Y");
+        put("face_join", "Join A B X Y", "Unir A B X Y", "A B X Y verbinden", "Unisci A B X Y", "Unir A B X Y",
+                "Unir A B X Y", "Объединить A B X Y", "A B X Y を結合", "A B X Y 결합", "合并 A B X Y", "合併 A B X Y");
         put("sec_layout", "Layout", "Disposition", "Anordnung", "Disposizione", "Disposición", "Layout",
                 "Расположение", "配置", "배치", "布局", "配置");
         put("layout_n", "Move the buttons and sticks where you like them. The layout is saved.",
@@ -741,6 +812,52 @@ final class Strings {
         put("layout_reset_done", "Layout reset", "Disposition réinitialisée", "Anordnung zurückgesetzt",
                 "Disposizione ripristinata", "Disposición restablecida", "Layout redefinido", "Расположение сброшено",
                 "配置をリセットしました", "배치를 초기화했습니다", "布局已重置", "配置已重設");
+        put("sec_hud", "HUD", "HUD", "HUD", "HUD", "HUD", "HUD", "HUD", "HUD", "HUD", "HUD", "HUD");
+        put("hud_n",
+                "Move and resize the game's HUD: life bars, equipped items, souls. The game is held while you edit; it takes effect when you save.",
+                "Déplacez et redimensionnez le HUD du jeu : barres de vie, objets équipés, âmes. Le jeu est en pause pendant la modification ; c'est appliqué à l'enregistrement.",
+                "Verschiebe und skaliere das HUD des Spiels: Lebensbalken, ausgerüstete Gegenstände, Seelen. Das Spiel ist währenddessen angehalten; es gilt nach dem Speichern.",
+                "Sposta e ridimensiona l'HUD del gioco: barre della vita, oggetti equipaggiati, anime. Il gioco resta in pausa durante la modifica; ha effetto dopo il salvataggio.",
+                "Mueve y cambia el tamaño del HUD del juego: barras de vida, objetos equipados, almas. El juego queda en pausa mientras editas; se aplica al guardar.",
+                "Mova e redimensione o HUD do jogo: barras de vida, itens equipados, almas. O jogo fica em pausa durante a edição; vale ao salvar.",
+                "Перемещайте и меняйте размер HUD игры: полосы здоровья, снаряжённые предметы, души. Во время правки игра на паузе; изменения применяются после сохранения.",
+                "ゲームの HUD (体力バー、装備アイテム、ソウル) の位置とサイズを変更できます。編集中はゲームが停止し、保存すると反映されます。",
+                "게임 HUD(체력 바, 장착 아이템, 소울)의 위치와 크기를 바꿉니다. 편집 중에는 게임이 멈추며, 저장하면 적용됩니다.",
+                "移动并调整游戏 HUD（生命条、装备物品、魂）的大小。编辑时游戏会暂停，保存后生效。",
+                "移動並調整遊戲 HUD（生命條、裝備物品、魂）的大小。編輯時遊戲會暫停，儲存後生效。");
+        put("edit_hud", "Edit HUD", "Modifier le HUD", "HUD bearbeiten", "Modifica HUD", "Editar HUD", "Editar HUD",
+                "Изменить HUD", "HUD を編集", "HUD 편집", "编辑 HUD", "編輯 HUD");
+        put("reset_hud", "Reset HUD", "Réinitialiser le HUD", "HUD zurücksetzen", "Ripristina HUD", "Restablecer HUD",
+                "Redefinir HUD", "Сбросить HUD", "HUD をリセット", "HUD 초기화", "重置 HUD", "重設 HUD");
+        put("hud_reset_done", "HUD reset", "HUD réinitialisé", "HUD zurückgesetzt", "HUD ripristinato",
+                "HUD restablecido", "HUD redefinido", "HUD сброшен", "HUD をリセットしました", "HUD를 초기화했습니다",
+                "HUD 已重置", "HUD 已重設");
+        put("hud_help", "Drag a zone to move it \u00b7 pinch or \u2212 / + to resize",
+                "Glissez une zone pour la déplacer \u00b7 pincez ou \u2212 / + pour redimensionner",
+                "Zone ziehen zum Verschieben \u00b7 Zwei Finger oder \u2212 / + für die Größe",
+                "Trascina una zona per spostarla \u00b7 pizzica o \u2212 / + per ridimensionare",
+                "Arrastra una zona para moverla \u00b7 pellizca o \u2212 / + para cambiar el tamaño",
+                "Arraste uma zona para movê-la \u00b7 pinça ou \u2212 / + para redimensionar",
+                "Перетащите зону, чтобы переместить \u00b7 щипок или \u2212 / + для размера",
+                "ゾーンをドラッグで移動 \u00b7 ピンチか \u2212 / + でサイズ変更",
+                "영역을 끌어서 이동 \u00b7 핀치 또는 \u2212 / + 로 크기 조절",
+                "拖动区域以移动 \u00b7 双指缩放或 \u2212 / + 调整大小",
+                "拖曳區域以移動 \u00b7 雙指縮放或 \u2212 / + 調整大小");
+        put("hud_size_pick", "Tap a zone to resize it", "Touchez une zone pour la redimensionner",
+                "Tippe eine Zone an, um ihre Größe zu ändern", "Tocca una zona per ridimensionarla",
+                "Toca una zona para cambiar su tamaño", "Toque uma zona para redimensioná-la",
+                "Коснитесь зоны, чтобы изменить размер", "サイズを変えるゾーンをタップ", "크기를 바꿀 영역을 누르세요",
+                "点击区域以调整大小", "點選區域以調整大小");
+        put("hud_zone_tl", "Top left", "Haut gauche", "Oben links", "In alto a sinistra", "Arriba izquierda",
+                "Superior esquerdo", "Сверху слева", "左上", "왼쪽 위", "左上", "左上");
+        put("hud_zone_tr", "Top right", "Haut droite", "Oben rechts", "In alto a destra", "Arriba derecha",
+                "Superior direito", "Сверху справа", "右上", "오른쪽 위", "右上", "右上");
+        put("hud_zone_bl", "Bottom left", "Bas gauche", "Unten links", "In basso a sinistra", "Abajo izquierda",
+                "Inferior esquerdo", "Снизу слева", "左下", "왼쪽 아래", "左下", "左下");
+        put("hud_zone_br", "Bottom right", "Bas droite", "Unten rechts", "In basso a destra", "Abajo derecha",
+                "Inferior direito", "Снизу справа", "右下", "오른쪽 아래", "右下", "右下");
+        put("hud_zone_bc", "Bottom centre", "Bas centre", "Unten Mitte", "In basso al centro", "Abajo centro",
+                "Inferior centro", "Снизу по центру", "下中央", "아래 가운데", "下中", "下中");
         put("edit_help", "Drag to move \u00b7 pinch or \u2212 / + to resize", "Glissez pour déplacer \u00b7 pincez ou \u2212 / + pour redimensionner",
                 "Ziehen zum Verschieben \u00b7 Zwei Finger oder \u2212 / + für die Größe", "Trascina per spostare \u00b7 pizzica o \u2212 / + per ridimensionare",
                 "Arrastra para mover \u00b7 pellizca o \u2212 / + para cambiar el tamaño", "Arraste para mover \u00b7 pinça ou \u2212 / + para redimensionar",
@@ -1519,26 +1636,9 @@ final class Strings {
         put("skin_souls",
                 "Souls icons (drawn)", null, null, null,
                 "Iconos Souls (dibujados)");
-        put("menu_pad_hint",
-                "Swipe: move  \u00b7  tap: accept  \u00b7  2 fingers: back", null, null, null,
-                "Desliza: mover  \u00b7  toca: aceptar  \u00b7  2 dedos: atrás");
         put("menu_ok", "A \u00b7 Accept", null, null, null, "A \u00b7 Aceptar");
         put("menu_back", "B \u00b7 Back", null, null, null, "B \u00b7 Atrás");
         put("menu_x", "X", "X", "X", "X", "X");
         put("menu_y", "Y", "Y", "Y", "Y", "Y");
-        // ---- First launch
-        put("tip_t", "Settings menu", "Menu des paramètres", "Einstellungsmenü", "Menu impostazioni", "Menú de ajustes",
-                "Menu de configurações", "Меню настроек", "設定メニュー", "설정 메뉴", "设置菜单", "設定選單");
-        put("tip",
-                "Hold − and + together for one second to open the settings menu, on a controller or the touch controls.",
-                "Maintenez − et + ensemble une seconde pour ouvrir le menu des paramètres, sur une manette ou les commandes tactiles.",
-                "Halte − und + zusammen eine Sekunde lang gedrückt, um das Einstellungsmenü zu öffnen – am Controller oder an der Touch-Steuerung.",
-                "Tieni premuti − e + insieme per un secondo per aprire il menu impostazioni, sul controller o sui controlli touch.",
-                "Mantén − y + a la vez durante un segundo para abrir el menú de ajustes, en un mando o en los controles táctiles.",
-                "Segure − e + juntos por um segundo para abrir o menu de configurações, no controle ou nos controles de toque.",
-                "Удерживайте − и + одновременно одну секунду, чтобы открыть меню настроек — на геймпаде или сенсорном управлении.",
-                "コントローラーまたはタッチ操作で − と + を同時に1秒間長押しすると、設定メニューが開きます。",
-                "컨트롤러나 터치 조작에서 − 와 + 를 동시에 1초 동안 누르면 설정 메뉴가 열립니다.",
-                "在手柄或触控操作上同时按住 − 和 + 一秒，即可打开设置菜单。", "在手把或觸控操作上同時按住 − 和 + 一秒，即可開啟設定選單。");
     }
 }

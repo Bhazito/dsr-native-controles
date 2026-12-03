@@ -21,6 +21,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <dlfcn.h>
 #include <jni.h>
 #include <zlib.h>
 
@@ -42,7 +43,9 @@
 #include "common/platform.h"
 #include "common/profiler.h"
 #include "hle/input.h"
+#include "hle/os/os.h"
 #include "hle/nvn/backend.h"
+#include "hle/nvn/hud_layout.h"
 #include "hle/video.h"
 #include "runtime/runtime.h"
 #include "runtime/cheats.h"
@@ -422,6 +425,9 @@ struct TouchSettings {
     float camera_speed = 1.0f;
     bool camera_invert = false;
 } g_touch;
+// Controller vibration (`rumble`, `rumble_strength`): read by the dsr-rumble thread (StartRumble).
+std::atomic<bool> g_rumble_on{true};
+std::atomic<int> g_rumble_strength{100};  // percent
 std::atomic<bool> g_touch_visible{false};  // the on-screen controls show (set by TouchControls.java)
 // Settings menu (com.dsrnative.app.SettingsMenu), opened by holding - and + for a second.
 std::atomic<uint64_t> g_pad_buttons{0};    // the controller's buttons (copy of g_pad.buttons, for other threads)
@@ -439,6 +445,10 @@ std::string g_custom_game_dir;  // settings.txt `game_dir`: a game folder the pl
     "# (1 = normal, 2 = twice as fast). touch_camera_invert: 1 = up looks down.\n"
 #define TOUCH_DEFAULTS "touch_controls = 1\ntouch_opacity = 0.7\ntouch_camera_speed = 1.0\ntouch_camera_invert = 0\n"
 
+#define PVR_SAFE_HELP                                                                                     \
+    "# pvr_safe (experimental, for PowerVR GPUs that crash at the first frame): 1 = plainer shaders (no debug\n" \
+    "# names, no invariant position, variables zeroed by plain writes), no pipeline cache, and the first\n"     \
+    "# pipelines logged as they are built. 0 = off\n"
 #define ASPECT_HELP                                                                                          \
     "# aspect_ratio (experimental): 16:9 = the game's own; auto = fill the screen; or width:height (e.g.\n"  \
     "# 19.5:9, 21:9). Other ratios widen the image the game renders instead of stretching it.\n"
@@ -454,6 +464,8 @@ std::string g_custom_game_dir;  // settings.txt `game_dir`: a game folder the pl
 #define FACE_BUTTONS_HELP                                                                                    \
     "# face_buttons: label = each button does what its label says on Switch (A is A); position = by\n"      \
     "# position, as on a Switch pad (for Xbox-style controllers whose A sits where the Switch's B is)\n"
+
+std::string g_settings_file;  // settings.txt, once known (platform::SaveSetting)
 
 // Sets `key = value` in settings.txt: every line for the key is replaced (the last one read wins), or the line is
 // appended. Comments and the other lines are kept.
@@ -515,8 +527,8 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                     "# gamma: extra display gamma on top of the in-game brightness (1.0 = as the game draws it;\n"
                     "# 1.2 - 1.6 lifts dark areas)\n"
                     "gamma = %.2f\n"
-                    "# exposure: scales the scene's exposure before tone mapping (default 1.37; 1.0 = exactly as the\n"
-                    "# game draws it; higher is brighter)\n"
+                    "# exposure: scales the scene's exposure before tone mapping (default 1.0 = exactly as the game\n"
+                    "# draws it, with its own light adaptation; higher is brighter)\n"
                     "exposure = %.2f\n"
                     "# pin_render_thread: 1 = keep the render thread on the fastest CPU core (was slower on an\n"
                     "# 8 Gen 2: the GPU then waited; 0 = let Android choose)\n"
@@ -525,11 +537,14 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                     "record_thread = 1\n"
                     "# fast_cores: 1 = keep the game's main, recording and submit threads on the performance cores\n"
                     "fast_cores = 1\n"
+                    "# rumble: 1 = the game's controller vibration on the controller's motors (or the phone's when no\n"
+                    "# controller has any); rumble_strength: 0 - 100 (percent)\n"
+                    "rumble = 1\nrumble_strength = 100\n"
                     "# audio_smooth: 1 = release audio buffers to the game at a smoothed pace (experimental)\n"
                     "audio_smooth = 0\n"
                     PRESENT_MODE_HELP
                     "present_mode = fifo\n"
-                    "settings_version = 2\n"
+                    "settings_version = 3\n"
                     FACE_BUTTONS_HELP
                     "face_buttons = label\n"
                     "# lrz_workaround: 1 = refresh depth buffers written by shaders before reuse (experiment, off)\n"
@@ -540,6 +555,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                     "gpu_driver = system\n"
                     BC_ENABLER_HELP
                     "bc_enabler = 1\n"
+                    PVR_SAFE_HELP "pvr_safe = 0\n"
                     TOUCH_HELP TOUCH_DEFAULTS
                     ASPECT_HELP "aspect_ratio = 16:9\n",
                     cfg->target_fps, cfg->async_pipelines ? 1 : 0, cfg->auto_capture ? 1 : 0, cfg->profile ? 1 : 0,
@@ -551,7 +567,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
         }
     } else {
         bool have_present_mode = false, have_face_buttons = false, have_gpu_driver = false, have_bc_enabler = false;
-        bool have_touch = false, have_aspect = false;
+        bool have_touch = false, have_aspect = false, have_pvr_safe = false;
         int settings_version = 1;
         char line[256];
         while (fgets(line, sizeof(line), f)) {
@@ -580,6 +596,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "hole_test")) cfg->hole_test = v;
             else if (!strcmp(key, "test_gpu_lost")) cfg->test_gpu_lost = v;
             else if (!strcmp(key, "hud_box")) cfg->hud_box = v != 0;
+            else if (!strncmp(key, "hud_pos_", 8)) dsr::hud::SetFromSetting(key, value);  // the HUD layout (Edit HUD)
             else if (!strcmp(key, "compositor_scaling")) cfg->compositor_scaling = v != 0;
             else if (!strcmp(key, "max_anisotropy")) cfg->max_anisotropy = v;
             else if (!strcmp(key, "geo_cache_mb")) cfg->geo_cache_mb = std::clamp(v, 32, 512);
@@ -589,7 +606,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "game_hooks")) cfg->game_hooks = v != 0;
             else if (!strcmp(key, "skip_intro")) cfg->skip_intro = v != 0;
             else if (!strcmp(key, "render_pass_objects")) cfg->render_pass_objects = v != 0;
-            else if (!strcmp(key, "render_scale")) cfg->render_scale = std::clamp(float(atof(value)), 0.5f, 1.0f);
+            else if (!strcmp(key, "render_scale")) cfg->render_scale = std::clamp(float(atof(value)), 0.4f, 1.0f);
             else if (!strcmp(key, "language")) {
                 // The game's languages (nn::settings codes it recognises); the settings menu lists the same.
                 static const char* const kLanguages[] = {"en-US", "fr", "de", "it", "es", "pt", "ru", "ja", "ko",
@@ -611,9 +628,13 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             } else if (!strcmp(key, "touch_controls")) {
                 g_touch.enabled = v != 0;
                 have_touch = true;
+            } else if (!strcmp(key, "rumble")) {
+                g_rumble_on = v != 0;
+            } else if (!strcmp(key, "rumble_strength")) {
+                g_rumble_strength = std::clamp(v, 0, 100);
             } else if (!strcmp(key, "touch_opacity")) {
                 const float o = float(atof(value));
-                g_touch.opacity = o >= 0.1f && o <= 1.0f ? o : 0.7f;
+                g_touch.opacity = o >= 0.05f && o <= 1.0f ? o : 0.7f;
             } else if (!strcmp(key, "touch_camera_speed")) {
                 const float sp = float(atof(value));
                 g_touch.camera_speed = sp >= 0.1f && sp <= 10.0f ? sp : 1.0f;
@@ -652,6 +673,10 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 have_present_mode = true;
             } else if (!strcmp(key, "settings_version")) settings_version = v;
             else if (!strcmp(key, "mali_barriers")) cfg->mali_barriers = v != 0;
+            else if (!strcmp(key, "pvr_safe")) {
+                cfg->pvr_safe = v != 0;
+                have_pvr_safe = true;
+            }
             else if (!strcmp(key, "mali_tile_turbo")) cfg->mali_tile_turbo = v != 0;
             else if (!strcmp(key, "late_depth")) cfg->late_depth = v != 0;
             else if (!strcmp(key, "sharp_hud")) cfg->sharp_hud = v != 0;
@@ -700,6 +725,15 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 }
             }
         }
+        // Version 3: the exposure default went from 1.37 back to 1.0. 1.37 made up for the game's light adaptation,
+        // which never worked (its read-back command list was dropped before the game called it); now that it
+        // works, 1.37 on top of it is too bright. Every file's exposure goes back to 1.0, once.
+        if (settings_version < 3) {
+            cfg->exposure = 1.0f;
+            SaveSetting(path, "exposure", "1.00");
+            SaveSetting(path, "settings_version", "3");
+            LOGI(kTag, "settings: exposure reset to 1.00 (the new default) in %s", path.c_str());
+        }
         // Settings added since the file was written are appended with their defaults, so they can be found.
         if (!have_present_mode)
             if (FILE* w = fopen(path.c_str(), "a")) {
@@ -730,6 +764,12 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 fputs("\n" GPU_DRIVER_HELP "gpu_driver = system\n", w);
                 fclose(w);
                 LOGI(kTag, "settings: added gpu_driver to %s", path.c_str());
+            }
+        if (!have_pvr_safe)
+            if (FILE* w = fopen(path.c_str(), "a")) {
+                fputs("\n" PVR_SAFE_HELP "pvr_safe = 0\n", w);
+                fclose(w);
+                LOGI(kTag, "settings: added pvr_safe to %s", path.c_str());
             }
         if (!have_bc_enabler)
             if (FILE* w = fopen(path.c_str(), "a")) {
@@ -1081,6 +1121,8 @@ void CheckCaptureCombo(const char* source) {
     if (!held) {
         g_capture_combo = false;
     } else if (!g_capture_combo.exchange(true)) {
+        // What every game thread is waiting in (a few log lines): for a loading screen that does not end.
+        dsr::hle::os::DumpGuestThreads("L3 + R3");
         // Only with detailed diagnostic files on: with the touch controls (L3 and LOCK) players pressed it by accident
         // and found frame captures they had not asked for.
         if (!dsr::GetRuntime().config.detailed_logs) return;
@@ -1190,6 +1232,67 @@ void StartTouchControls(android_app* app) {
     }
 }
 
+// ---- controller vibration (com.dsrnative.app.Rumble) ---------------------------------------------------------
+// The game's rumble (platform::SetRumble, from nn::hid::SendVibrationValue) is passed to Rumble.set(left, right) on
+// a thread of its own: on each change, and every 100 ms while it lasts (Rumble plays pulses of 200 ms, so a
+// steady rumble does not stop between updates). The `rumble` and `rumble_strength` settings apply here.
+void StartRumble(android_app* app) {
+    static bool started = false;
+    if (started) return;
+    JNIEnv* env = GlueEnv(app);
+    if (!env) return;
+    jobject activity = app->activity->clazz;
+    jclass act_cls = env->GetObjectClass(activity);
+    jmethodID get_loader = env->GetMethodID(act_cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+    jobject loader = env->CallObjectMethod(activity, get_loader);
+    jclass loader_cls = env->FindClass("java/lang/ClassLoader");
+    jmethodID load = env->GetMethodID(loader_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+    jstring name = env->NewStringUTF("com.dsrnative.app.Rumble");
+    auto cls = static_cast<jclass>(env->CallObjectMethod(loader, load, name));
+    env->DeleteLocalRef(name);
+    jmethodID attach = cls ? env->GetStaticMethodID(cls, "attach", "(Landroid/app/Activity;)V") : nullptr;
+    jmethodID set = cls ? env->GetStaticMethodID(cls, "set", "(FF)V") : nullptr;
+    if (env->ExceptionCheck() || !cls || !attach || !set) {
+        env->ExceptionClear();
+        LOGW(kTag, "vibration: class not found");
+        return;
+    }
+    env->CallStaticVoidMethod(cls, attach, activity);
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        return;
+    }
+    started = true;
+    auto gcls = static_cast<jclass>(env->NewGlobalRef(cls));
+    JavaVM* vm = app->activity->vm;
+    std::thread([vm, gcls, set] {
+        pthread_setname_np(pthread_self(), "dsr-rumble");
+        JNIEnv* e = nullptr;
+        if (vm->AttachCurrentThread(&e, nullptr) != JNI_OK || !e) return;
+        float sent_l = 0, sent_r = 0;
+        auto sent_at = std::chrono::steady_clock::now();
+        for (;;) {
+            float l, r;
+            dsr::platform::WaitRumble(50, &l, &r);
+            const float k = g_rumble_on.load() ? float(g_rumble_strength.load()) / 100.0f : 0.0f;
+            l *= k;
+            r *= k;
+            const auto now = std::chrono::steady_clock::now();
+            const bool changed = std::fabs(l - sent_l) >= 1.0f / 64 || std::fabs(r - sent_r) >= 1.0f / 64 ||
+                                 (l > 0) != (sent_l > 0) || (r > 0) != (sent_r > 0);
+            const bool refresh = (l > 0 || r > 0) && now - sent_at >= std::chrono::milliseconds(100);
+            if (!changed && !refresh) continue;
+            e->CallStaticVoidMethod(gcls, set, jfloat(l), jfloat(r));
+            if (e->ExceptionCheck()) e->ExceptionClear();
+            sent_l = l;
+            sent_r = r;
+            sent_at = now;
+        }
+    }).detach();
+    LOGI(kTag, "vibration: %s, strength %d%%", g_rumble_on.load() ? "on" : "off", g_rumble_strength.load());
+}
+
 // ---- settings menu (com.dsrnative.app.SettingsMenu) ---------------------------------------------------------
 std::string JString(JNIEnv* env, jstring js) {
     if (!js) return "";
@@ -1218,15 +1321,23 @@ jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
     } else if (key == "touch_camera_invert") {
         g_touch.camera_invert = atoi(value.c_str()) != 0;
         now = true;
+    } else if (key == "rumble") {
+        g_rumble_on = atoi(value.c_str()) != 0;
+        now = true;
+    } else if (key == "rumble_strength") {
+        g_rumble_strength = std::clamp(atoi(value.c_str()), 0, 100);
+        now = true;
     } else if (key == "touch_controls") {  // the overlay itself is changed by the menu (Java)
         g_touch.enabled = atoi(value.c_str()) != 0;
         now = true;
     } else if (key == "touch_opacity") {
-        g_touch.opacity = std::clamp(float(atof(value.c_str())), 0.1f, 1.0f);
+        g_touch.opacity = std::clamp(float(atof(value.c_str())), 0.05f, 1.0f);
         now = true;
     } else if (key == "touch_camera_speed") {
         g_touch.camera_speed = std::clamp(float(atof(value.c_str())), 0.1f, 10.0f);
         now = true;
+    } else if (key.compare(0, 8, "hud_pos_") == 0) {  // the HUD layout editor: moved and resized zones, at once
+        now = dsr::hud::SetFromSetting(key.c_str(), value.c_str());
     } else if (key == "exposure") {
         const float e = float(atof(value.c_str()));
         if (e >= 0.25f && e <= 4.0f) {
@@ -1255,8 +1366,24 @@ void JNICALL MenuOpen(JNIEnv*, jclass, jboolean open) {
 
 // Frames shown so far, for the FPS counter (SettingsMenu polls it twice a second).
 jlong JNICALL MenuFrames(JNIEnv*, jclass) { return jlong(dsr::platform::FramesShown()); }
+// FPS counter, detailed: the newest frame times of a series (0: the game's frames, 1: on screen) into `out`.
+jint JNICALL MenuFrameGraph(JNIEnv* env, jclass, jint series, jfloatArray out) {
+    if (!out) return 0;
+    float buf[512];
+    const int max = std::min<int>(512, env->GetArrayLength(out));
+    const int n = dsr::platform::FrameGraphCopy(series, buf, max);
+    if (n > 0) env->SetFloatArrayRegion(out, 0, n, buf);
+    return n;
+}
 // 1: the GPU samples BC textures itself, 0: it does not (converted on the CPU), -1: not known yet.
 jint JNICALL MenuGpuHasBc(JNIEnv*, jclass) { return jint(dsr::GpuHasBc()); }
+jstring JNICALL MenuBuildId(JNIEnv* env, jclass) { return env->NewStringUTF(DSR_BUILD_ID); }
+// The game frame's width / height (aspect_ratio and render scale applied at start), 0 before the game runs.
+jfloat JNICALL MenuFrameAspect(JNIEnv*, jclass) {
+    const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+    if (!g_game_started || c.render_width <= 0 || c.render_height <= 0) return 0.0f;
+    return float(c.render_width) / float(c.render_height);
+}
 
 // Cheats tab (runtime/cheats.h). Text crosses as UTF-8 bytes (names in cheat files need not be valid modified UTF-8).
 jbyteArray Bytes(JNIEnv* env, const std::string& s) {
@@ -1363,7 +1490,10 @@ void StartSettingsMenu(android_app* app, const std::string& base, const dsr::Run
          reinterpret_cast<void*>(&MenuApply)},
         {const_cast<char*>("nativeMenuOpen"), const_cast<char*>("(Z)V"), reinterpret_cast<void*>(&MenuOpen)},
         {const_cast<char*>("nativeFrames"), const_cast<char*>("()J"), reinterpret_cast<void*>(&MenuFrames)},
+        {const_cast<char*>("nativeFrameGraph"), const_cast<char*>("(I[F)I"), reinterpret_cast<void*>(&MenuFrameGraph)},
         {const_cast<char*>("nativeGpuHasBc"), const_cast<char*>("()I"), reinterpret_cast<void*>(&MenuGpuHasBc)},
+        {const_cast<char*>("nativeBuildId"), const_cast<char*>("()Ljava/lang/String;"), reinterpret_cast<void*>(&MenuBuildId)},
+        {const_cast<char*>("nativeFrameAspect"), const_cast<char*>("()F"), reinterpret_cast<void*>(&MenuFrameAspect)},
         {const_cast<char*>("nativeCheats"), const_cast<char*>("()[B"), reinterpret_cast<void*>(&CheatList)},
         {const_cast<char*>("nativeCheatSet"), const_cast<char*>("(IZ)Z"), reinterpret_cast<void*>(&CheatSet)},
         {const_cast<char*>("nativeCheatAdd"), const_cast<char*>("([B)[B"), reinterpret_cast<void*>(&CheatAdd)},
@@ -1481,6 +1611,28 @@ struct StartState {
 StartState g_start;
 bool g_start_retry = false;  // StartGame wants another try on the next poll timeout (folder not writable yet)
 
+// Android's thermal status (AThermal, API 30+), every 2 s, for fps = auto's heat cap (dsr::SetThermalStatus).
+// Looked up at run time: the app's minimum API level is lower.
+void StartThermalWatch() {
+    std::thread([] {
+        pthread_setname_np(pthread_self(), "dsr-thermal");
+        void* lib = dlopen("libandroid.so", RTLD_NOW);
+        using Acquire = void* (*)();
+        using Status = int (*)(void*);
+        auto acquire = lib ? reinterpret_cast<Acquire>(dlsym(lib, "AThermal_acquireManager")) : nullptr;
+        auto status = lib ? reinterpret_cast<Status>(dlsym(lib, "AThermal_getCurrentThermalStatus")) : nullptr;
+        void* mgr = acquire && status ? acquire() : nullptr;
+        if (!mgr) {
+            LOGI(kTag, "thermal status: not available on this Android version (fps auto has no heat cap)");
+            return;
+        }
+        for (;;) {
+            dsr::SetThermalStatus(status(mgr));
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+        }
+    }).detach();
+}
+
 void StartGame(android_app* app) {
     if (g_game_started) return;
     // Wait for the answer to the storage access request (the settings screen is up on a first launch).
@@ -1535,6 +1687,10 @@ void StartGame(android_app* app) {
         mkdir(cfg.cheats_dir.c_str(), 0775);
         cfg.display_hz = CallActivityStaticInt(app, "displayMaxHz", 60);
         LoadSettings(st.base + "/settings.txt", &cfg);
+        g_settings_file = st.base + "/settings.txt";
+        dsr::platform::SetSaveSetting([](const char* key, const char* value) {
+            return !g_settings_file.empty() && SaveSetting(g_settings_file, key, value);
+        });
         ApplyLogMode(app, cfg, st.base);
         if (app->window) {
             const int ww = ANativeWindow_getWidth(app->window), wh = ANativeWindow_getHeight(app->window);
@@ -1620,8 +1776,10 @@ void StartGame(android_app* app) {
     cfg.game_dir = game;
     LOGI(kTag, "game dir: %s", cfg.game_dir.c_str());
     StartTouchControls(app);
+    StartRumble(app);
     StartSettingsMenu(app, base, cfg);
     const dsr::RuntimeConfig run_cfg = cfg;
+    StartThermalWatch();
     std::thread([run_cfg] {
         std::string err;
         if (!dsr::LoadGame(run_cfg, &err)) {

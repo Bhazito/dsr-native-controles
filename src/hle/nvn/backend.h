@@ -165,6 +165,11 @@ public:
     virtual void Execute(const CmdList& cmds) = 0;
     // Show the window texture (null ref: nothing rendered yet).
     virtual void Present(const TexRef& texture) = 0;
+    // Before Present, on the render thread: when the game's frame started and when it presented (steady ns), for
+    // the late-frame diagnostics.
+    // frame_slot_ns: the display refresh the frame limiter paced the frame on (0: not on the grid), read on the game
+    // thread with the frame start (the render thread runs up to two frames behind).
+    virtual void NoteGamePresent(int64_t /*frame_start_ns*/, int64_t /*present_ns*/, int64_t /*frame_slot_ns*/) {}
     virtual const char* Name() const = 0;
     // Diagnostics: capture a frame `delay_s` seconds from now (e.g. during a video). Thread-safe.
     virtual void RequestCapture(int /*delay_s*/) {}
@@ -205,6 +210,8 @@ bool GuestRangeValidSlow(uint64_t addr, size_t size, GuestRangeCache* cache);
 // pools created / destroyed, cache entries replaced by another pool's.
 void TakeGuestRangeStats(uint64_t* slow, uint64_t* outside, size_t* pools, size_t* blocks, uint64_t* added,
                          uint64_t* removed, uint64_t* evicted);
+// Cached entries carried over / dropped when pools were destroyed (only those overlapping them are dropped).
+void TakeGuestRangeKeepStats(uint64_t* kept, uint64_t* dropped);
 GuestRangeCache* NewGuestRangeCache();
 inline bool GuestRangeValid(uint64_t addr, size_t size) {
     static thread_local GuestRangeCache* cache = nullptr;
