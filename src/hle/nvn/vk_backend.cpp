@@ -75,6 +75,12 @@ namespace dsr::hle::nvn {
 namespace {
 constexpr const char* kTag = "vulkan";
 
+// A GPU-recovery notice waiting for the new renderer's first frame (RecoveringBackend::Replace).
+std::atomic<const char*>& PendingNotice() {
+    static std::atomic<const char*> n{nullptr};
+    return n;
+}
+
 // Opens the Vulkan driver: a custom one (settings.txt `gpu_driver`, prepared by the Android front end into the
 // app's private folder) through libadrenotools, or the system's libvulkan. Loads the global entry points.
 int g_vk_lib_state = 0;        // 0 = not tried, 1 = loaded, 2 = failed
@@ -1791,7 +1797,11 @@ public:
         Publish();
         NextSlot();
         AdaptiveOutputUpdate();
-        if (++presented_ == 1) LOGI(kTag, "first frame on screen");
+        if (++presented_ == 1) {
+            LOGI(kTag, "first frame on screen");
+            if (const char* notice = PendingNotice().exchange(nullptr, std::memory_order_acq_rel))
+                dsr::platform::ShowNotice(notice);
+        }
         SplitAutoCheck();
         dsr::platform::CountFrameShown();
         // settings test_gpu_lost: act as if the GPU had been lost, every that many seconds (tests the recovery).
@@ -1986,6 +1996,11 @@ private:
                 if (fb) vkDestroyFramebuffer(d, fb, nullptr);
             fb_cache_.clear();
         }
+        if (progress_buf_) vkDestroyBuffer(d, progress_buf_, nullptr);
+        if (progress_mem_) vkFreeMemory(d, progress_mem_, nullptr);
+        progress_buf_ = VK_NULL_HANDLE;
+        progress_mem_ = VK_NULL_HANDLE;
+        progress_ptr_ = nullptr;
         for (Slot& sl : slots_) {
             for (VkFramebuffer fb : sl.framebuffers)
                 if (fb) vkDestroyFramebuffer(d, fb, nullptr);
@@ -3140,6 +3155,7 @@ private:
         pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         pci.queueFamilyIndex = family_;
         vkCreateCommandPool(device_, &pci, nullptr, &pool_);
+        CreateProgressBuffer();
         // Two sets of per-submission resources: the GPU executes one while the next is recorded.
         for (Slot& sl : slots_) {
             VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -5288,35 +5304,83 @@ private:
     // Silent GPU fault: some drivers (MediaTek's Mali driver, "MTK_SUPPRESS_DEVICE_LOST") never report a lost device.
     // After a GPU fault (logcat: "GROUP_ERROR_FATAL") they rebuild the queue themselves; fences still signal and frames
     // still "present", but the GPU no longer runs what is submitted: the picture freezes while the game goes on
-    // (Infinix X6871 log: GPU busy 15.5 s per 10 s, then 4 ms). Seen here: submissions with many draws that take no
-    // GPU time (their timestamps are missing or a few microseconds apart). Once the GPU has given real timings for
-    // this renderer, 60 such submissions in a row over at least 2 s are handled as a lost GPU (the renderer restarts).
+    // (Infinix X6871 log: GPU busy 15.5 s per 10 s, then 4 ms).
+    // The evidence: every submission ends by having the GPU write a marker (vkCmdFillBuffer into progress_buf_,
+    // host-visible). A submission whose fence signalled but whose marker was never written did not run. Timestamps
+    // alone are not evidence: the Mali-G610 driver 54.1 (Infinix X6871, 12-02 08:32 log) read 0 for 654 submissions
+    // while 59 frames a second reached the screen, and a renderer was restarted for that (08:17 log). Without the
+    // marker buffer (it could not be made), zero timestamps are the fallback evidence, as before. Once this renderer
+    // has shown the GPU running work, 60 not-run submissions in a row over at least 2 s are handled as a lost GPU.
+    VkBuffer progress_buf_ = VK_NULL_HANDLE;
+    VkDeviceMemory progress_mem_ = VK_NULL_HANDLE;
+    volatile uint32_t* progress_ptr_ = nullptr;
+    uint32_t progress_seq_ = 0;  // recorder thread
+    void CreateProgressBuffer() {
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = 4 * 16;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (vkCreateBuffer(device_, &bci, nullptr, &progress_buf_) != VK_SUCCESS) {
+            progress_buf_ = VK_NULL_HANDLE;
+            return;
+        }
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(device_, progress_buf_, &req);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex =
+            FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        void* p = nullptr;
+        const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if ((mem_props_.memoryTypes[ai.memoryTypeIndex].propertyFlags & host) != host || vkAllocateMemory(device_, &ai, nullptr, &progress_mem_) != VK_SUCCESS ||
+            vkBindBufferMemory(device_, progress_buf_, progress_mem_, 0) != VK_SUCCESS ||
+            vkMapMemory(device_, progress_mem_, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS || !p) {
+            if (progress_mem_) vkFreeMemory(device_, progress_mem_, nullptr);
+            vkDestroyBuffer(device_, progress_buf_, nullptr);
+            progress_buf_ = VK_NULL_HANDLE;
+            progress_mem_ = VK_NULL_HANDLE;
+            LOGW(kTag, "GPU progress markers unavailable: silent GPU faults judged by timestamps alone");
+            return;
+        }
+        memset(p, 0, size_t(bci.size));
+        progress_ptr_ = static_cast<volatile uint32_t*>(p);
+    }
     uint64_t gpu_good_timings_ = 0, slot_draw_mark_ = 0;
     int gpu_empty_run_ = 0;
     std::chrono::steady_clock::time_point gpu_empty_since_{};
-    uint64_t gpu_empty_total_ = 0;
+    uint64_t gpu_empty_total_ = 0, gpu_zero_but_ran_ = 0;
     void CheckSilentFault(const Slot& sl, double ms) {
         if (sl.draws < 50) return;  // too little work to tell
-        if (ms >= 0.02) {
+        // -1: no marker to check; 1: the GPU wrote this submission's marker; 0: it did not.
+        int marker = -1;
+        if (progress_ptr_ && sl.marker) {
+            const size_t i = size_t(&sl - slots_);
+            marker = i < size_t(kSlots) && progress_ptr_[i] == sl.marker ? 1 : 0;
+        }
+        const bool ran = marker == 1 || (marker < 0 && ms >= 0.02);
+        if (ran) {
+            if (ms < 0.02 && gpu_zero_but_ran_++ < 3)
+                LOGI(kTag, "a submission of %llu draws read %.3f ms of GPU time but the GPU ran it (its progress "
+                           "marker was written): this driver's timestamps are unreliable, not a fault",
+                     (unsigned long long)sl.draws, ms);
             gpu_good_timings_++;
             gpu_empty_run_ = 0;
             return;
         }
         gpu_empty_total_++;
-        if (gpu_good_timings_ < 100) return;  // timestamps never worked on this renderer: no judgement
+        if (gpu_good_timings_ < 100) return;  // this renderer never showed the GPU running work: no judgement
         const auto now = std::chrono::steady_clock::now();
         if (gpu_empty_run_++ == 0) {
             gpu_empty_since_ = now;
-            LOGW(kTag, "a submission of %llu draws took no GPU time (%.3f ms): watching for a silent GPU fault",
-                 (unsigned long long)sl.draws, ms);
+            LOGW(kTag, "a submission of %llu draws %s: watching for a silent GPU fault", (unsigned long long)sl.draws,
+                 marker == 0 ? "finished without the GPU writing its progress marker" : "took no GPU time");
         }
         if (gpu_empty_run_ >= 60 && now - gpu_empty_since_ >= std::chrono::seconds(2)) {
             int expected = 0;
             if (lost_.compare_exchange_strong(expected, kLostSilent))
-                LOGW(kTag, "the GPU has run none of the last %d submissions (%.1f s; the driver hides the fault): "
+                LOGW(kTag, "the GPU has run none of the last %d submissions (%.1f s; %s; the driver hides the fault): "
                            "handled as a lost GPU (the renderer restarts)",
-                     gpu_empty_run_,
-                     std::chrono::duration<double>(now - gpu_empty_since_).count());
+                     gpu_empty_run_, std::chrono::duration<double>(now - gpu_empty_since_).count(),
+                     marker == 0 ? "their progress markers were never written" : "no GPU time");
         }
     }
     // split_submit 2 (automatic): splitting a list lets the GPU start while the CPU is still translating the rest,
@@ -5411,6 +5475,11 @@ private:
     }
     void SubmitSlot(int i, VkSemaphore wait, VkSemaphore signal) {
         Slot& sl = slots_[i];
+        // The GPU writes the submission's marker last (no render pass is open here): proof that it ran it.
+        if (progress_buf_) {
+            sl.marker = ++progress_seq_;
+            vkCmdFillBuffer(cmd_, progress_buf_, VkDeviceSize(i) * 4, 4, sl.marker);
+        }
         if (sl.ts) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sl.ts, 1);
         vkEndCommandBuffer(cmd_);
         VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -5536,7 +5605,7 @@ private:
         if (Lost()) return;  // nothing finishes any more (a hung GPU would take the full timeout every time)
         const auto start = std::chrono::steady_clock::now();
         for (int attempt = 0;; attempt++) {
-            const VkResult r = vkWaitForFences(device_, 1, &sl.fence, VK_TRUE, 5000000000ull);
+            const VkResult r = vkWaitForFences(device_, 1, &sl.fence, VK_TRUE, 1000000000ull);
             if (r == VK_SUCCESS) return;
             fence_retries_++;
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -5553,12 +5622,16 @@ private:
                 if (vkGetFenceStatus(device_, sl.fence) == VK_SUCCESS) return;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
-            // No frame takes seconds on the GPU: one that has not finished in 10 s is a hung GPU, handled like a
-            // lost one (the renderer restarts) instead of the game waiting on it for good.
-            if (ms > 10000.0) {
+            // No frame takes seconds on the GPU: one that has not finished in 3 s is a hung GPU, handled like a
+            // lost one (the renderer restarts) instead of the game waiting on it for good. It was 10 s: a hung GPU
+            // also stalls the app's own Android windows (the touch overlay, notices: HWUI waits on GPU fences, the
+            // UI thread with it), and Android ends an app whose UI thread leaves touches unanswered for 5 s ("not
+            // responding": Infinix X6871 log 12-02 08:32, "Skipped 610 frames", killed 15 s after the hang began).
+            if (ms > 3000.0) {
                 int expected = 0;
                 if (lost_.compare_exchange_strong(expected, kLostHung))
-                    LOGW(kTag, "the GPU has not finished a frame in 10 s: handled as a lost GPU (the renderer restarts)");
+                    LOGW(kTag, "the GPU has not finished a frame in %.1f s: handled as a lost GPU (the renderer restarts)",
+                         ms / 1000.0);
                 return;
             }
         }
@@ -11794,6 +11867,7 @@ private:
         std::vector<VkFramebuffer> framebuffers;    // render pass fallback: destroyed when the slot is reused
         uint64_t submits_queued = 0;                // render thread
         uint64_t draws = 0;                         // draws recorded into the submission (silent GPU fault check)
+        uint32_t marker = 0;                        // the value its last submission writes to progress_buf_ (recorder)
         bool partial = false;                       // a list's earlier part (split_submit): GPU time counted with the rest
         uint64_t seq = 0;                           // submit_seq_ of its last submission
         std::atomic<uint64_t> submits_done{0};      // recorder, after vkQueueSubmit
@@ -11896,11 +11970,13 @@ private:
             const auto now = std::chrono::steady_clock::now();
             recent_.push_back(now);
             while (!recent_.empty() && now - recent_.front() > std::chrono::minutes(10)) recent_.erase(recent_.begin());
-            dsr::platform::ShowNotice(
-                recent_.size() >= 3
-                    ? "The GPU driver keeps failing: the renderer was restarted again. Lowering the render scale, "
-                      "the FPS cap or turning off experimental GPU settings may help."
-                    : "GPU driver error: the renderer was restarted.");
+            // Shown once the new renderer has a frame on screen: a notice is drawn by Android with the GPU, and
+            // while the old renderer's work still holds the GPU it would stall the app's UI thread with it.
+            PendingNotice().store(recent_.size() >= 3
+                                      ? "The GPU driver keeps failing: the renderer was restarted again. Lowering the "
+                                        "render scale, the FPS cap or turning off experimental GPU settings may help."
+                                      : "GPU driver error: the renderer was restarted.",
+                                  std::memory_order_release);
         }
         const DrawState st = old->TakeState();
         old->Abandon();
