@@ -661,8 +661,8 @@ void SkipIntroLogos(Runtime& rt, const GameBuild& b) {
 // ---- dynamic frame rate (fps = auto) ---------------------------------------------------------------------------
 // After PR #13 ("Dynamic FPS" mods for console ports): the game's time step already follows the real frame time
 // (FrameLimiter), so the game keeps its speed at any rate; this half picks the rate. A phone screen shows 60, 30, 20
-// and 15 fps with even frame spacing (they divide 60 and 90 Hz), 22-25 fps would alternate short and long frames, so
-// the cap moves between those rates with hysteresis: down quickly when frames do not fit their period, up slowly and
+// and 15 fps with even frame spacing (they divide 60 Hz); 25 fps alternates shorter and longer frames on most screens
+// but is a step between 30 and 20 for devices that fall just short of 30. The cap moves between those rates with hysteresis: down quickly when frames do not fit their period, up slowly and
 // only with clear headroom. Not while a video plays: videos are paced at the game version's movie rate.
 std::atomic<int> g_movies{0};
 std::atomic<int> g_cap_fps{60};  // the rate the limiter paces to with fps = auto
@@ -692,8 +692,8 @@ struct DynamicFps {
 };
 DynamicFps g_dyn;
 
-int DynamicRates(int out[6]) {  // highest first: 60, 30, 20, 15 down to min_fps
-    static constexpr int kRates[] = {60, 30, 20, 15};
+int DynamicRates(int out[6]) {  // highest first: 60, 30, 25, 20, 15 down to min_fps
+    static constexpr int kRates[] = {60, 30, 25, 20, 15};
     const int lo = MinFps();
     int n = 0;
     for (int r : kRates)
@@ -1187,7 +1187,7 @@ void InstallGameHooks() {
             ApplyGrazeFix(rt, step + 1);
             ApplyCameraEaseFix(rt, step + 4);
             if (rt.config.dynamic_fps)
-                LOGI("hooks", "frame rate: own frame limiter, fps auto (60 / 30 / 20 fps, not below %d; changeable in game), "
+                LOGI("hooks", "frame rate: own frame limiter, fps auto (60 / 30 / 25 / 20 fps, not below %d; changeable in game), "
                      "game time step follows the frame time", MinFps());
             else if (rt.config.unlocked_fps)
                 LOGI("hooks", "frame rate: own frame limiter, refresh rate (experimental): up to %d fps, the screen's refresh "

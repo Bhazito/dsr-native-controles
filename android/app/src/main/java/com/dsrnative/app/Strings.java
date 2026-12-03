@@ -212,17 +212,17 @@ final class Strings {
                 "Límite de fotogramas", "Limite de quadros", "Ограничение частоты кадров", "フレームレート上限",
                 "프레임 속도 제한", "帧率上限", "影格率上限");
         put("fps_auto", "Auto", "Auto", "Auto", "Auto", "Auto", "Auto", "Авто", "自動", "자동", "自动", "自動");
-        put("fps_auto_n", "Auto picks 60, 30 or 20 fps by what your device can hold, and keeps the game at normal speed. When Android reports the phone is getting hot it stays at 30 (20 when very hot) until it cools down.",
-                "Auto choisit 60, 30 ou 20 IPS selon ce que l'appareil peut tenir, et garde le jeu à vitesse normale.",
-                "Auto wählt 60, 30 oder 20 FPS, je nachdem, was das Gerät schafft, und hält das Spiel auf normaler Geschwindigkeit.",
-                "Auto sceglie 60, 30 o 20 FPS in base a ciò che il dispositivo regge e mantiene il gioco a velocità normale.",
-                "Auto elige 60, 30 o 20 FPS según lo que aguante tu dispositivo y mantiene el juego a velocidad normal.",
-                "Auto escolhe 60, 30 ou 20 FPS conforme o que o aparelho aguenta e mantém o jogo na velocidade normal.",
-                "«Авто» выбирает 60, 30 или 20 FPS по возможностям устройства и сохраняет нормальную скорость игры.",
-                "自動では端末が維持できる 60・30・20 FPS を選び、ゲームの速度は通常のまま保ちます。",
-                "자동은 기기가 유지할 수 있는 60, 30, 20 FPS 중에서 고르며 게임 속도는 정상으로 유지합니다.",
-                "自动会根据设备的承受能力选择 60、30 或 20 FPS，并保持游戏正常速度。",
-                "自動會依裝置可維持的程度選擇 60、30 或 20 FPS，並保持遊戲正常速度。");
+        put("fps_auto_n", "Auto picks 60, 30, 25 or 20 fps by what your device can hold, and keeps the game at normal speed. When Android reports the phone is getting hot it stays at 30 (20 when very hot) until it cools down.",
+                "Auto choisit 60, 30, 25 ou 20 IPS selon ce que l'appareil peut tenir, et garde le jeu à vitesse normale.",
+                "Auto wählt 60, 30, 25 oder 20 FPS, je nachdem, was das Gerät schafft, und hält das Spiel auf normaler Geschwindigkeit.",
+                "Auto sceglie 60, 30, 25 o 20 FPS in base a ciò che il dispositivo regge e mantiene il gioco a velocità normale.",
+                "Auto elige 60, 30, 25 o 20 FPS según lo que aguante tu dispositivo y mantiene el juego a velocidad normal.",
+                "Auto escolhe 60, 30, 25 ou 20 FPS conforme o que o aparelho aguenta e mantém o jogo na velocidade normal.",
+                "«Авто» выбирает 60, 30, 25 или 20 FPS по возможностям устройства и сохраняет нормальную скорость игры.",
+                "自動では端末が維持できる 60・30・25・20 FPS を選び、ゲームの速度は通常のまま保ちます。",
+                "자동은 기기가 유지할 수 있는 60, 30, 25, 20 FPS 중에서 고르며 게임 속도는 정상으로 유지합니다.",
+                "自动会根据设备的承受能力选择 60、30、25 或 20 FPS，并保持游戏正常速度。",
+                "自動會依裝置可維持的程度選擇 60、30、25 或 20 FPS，並保持遊戲正常速度。");
         put("tab_graphics", "Graphics", "Graphismes", "Grafik", "Grafica", "Gráficos", "Gráficos", "Графика", "グラフィック",
                 "그래픽", "图形", "圖形");
         put("sec_game", "Game", "Jeu", "Spiel", "Gioco", "Juego", "Jogo", "Игра", "ゲーム", "게임", "游戏", "遊戲");
@@ -1636,8 +1636,8 @@ final class Strings {
         put("skin_souls",
                 "Souls icons (drawn)", null, null, null,
                 "Iconos Souls (dibujados)");
-        put("menu_ok", "A \u00b7 Accept", null, null, null, "A \u00b7 Aceptar");
-        put("menu_back", "B \u00b7 Back", null, null, null, "B \u00b7 Atrás");
+        put("menu_ok", "B \u00b7 Accept", null, null, null, "B \u00b7 Aceptar");
+        put("menu_back", "A \u00b7 Back", null, null, null, "A \u00b7 Atrás");
         put("menu_x", "X", "X", "X", "X", "X");
         put("menu_y", "Y", "Y", "Y", "Y", "Y");
     }

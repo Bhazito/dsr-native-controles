@@ -20,8 +20,8 @@ struct RuntimeConfig {
     bool docked = false;      // nn::oe::GetOperationMode: false = handheld (720p), true = console
     std::string language = "en-US";
     // User settings (settings.txt next to the game folder on Android).
-    int target_fps = 60;          // presentation pace: 30 (the Switch rate) .. 60; with dynamic_fps the highest rate
-    // fps = auto: the cap follows what the device sustains (60, 30, 20 fps, not below min_fps), the game's time step
+    int target_fps = 60;          // presentation pace: 20 .. 60 (the Switch runs at 30); with dynamic_fps the highest rate
+    // fps = auto: the cap follows what the device sustains (60, 30, 25, 20 fps, not below min_fps), the game's time step
     // follows the frame time, so the game keeps its speed (dynamic fps, after PR #13).
     bool dynamic_fps = false;
     int min_fps = 20;             // lowest rate fps = auto may use (15..30); also the longest game time step
@@ -272,10 +272,10 @@ bool LimiterPacedRecently();
 void SetGpuHasBc(bool has);
 int GpuHasBc();
 bool FrameRateAdjustable();  // the frame rate patches are in: config.target_fps may change while the game runs
-// The rate a fixed cap paces at: target_fps (30..60), or with fps = unlocked the screen's refresh rate (60..144).
+// The rate a fixed cap paces at: target_fps (20..60), or with fps = unlocked the screen's refresh rate (60..144).
 inline int FixedFps(const RuntimeConfig& c) {
     if (c.unlocked_fps) return c.display_hz < 60 ? 60 : (c.display_hz > 144 ? 144 : c.display_hz);
-    return c.target_fps < 30 ? 30 : (c.target_fps > 60 ? 60 : c.target_fps);
+    return c.target_fps < 20 ? 20 : (c.target_fps > 60 ? 60 : c.target_fps);
 }
 
 // Prints an import binding summary (implemented / unimplemented / data) to the log.

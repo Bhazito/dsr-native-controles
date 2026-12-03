@@ -909,7 +909,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
 
     /**
      * Menu mode: for changing equipment while the fight goes on. The left thumb keeps the movement stick exactly
-     * where it is in play; the right thumb does the whole menu: d-pad, A (accept), B (back), X, Y and L / R for
+     * where it is in play; the right thumb does the whole menu: d-pad, B (accept), A (back), X, Y and L / R for
      * the tabs. Dragging elsewhere on the right still turns the camera. The middle of the screen stays free.
      */
     private void layoutMenu(int w, int h, float u) {
@@ -918,8 +918,9 @@ public final class TouchControls extends View implements InputManager.InputDevic
         place(DOWN, dx, dy + d, d, d);
         place(LEFT, dx - d, dy, d, d);
         place(RIGHT, dx + d, dy, d, d);
-        place(A, w - 1.6f * u, h - 2.0f * u, 1.6f * u, 1.6f * u);
-        place(B, w - 1.6f * u, h - 4.0f * u, 1.35f * u, 1.35f * u);
+        // The game's menus accept with B and go back with A: accept is the big bottom button, back above it.
+        place(B, w - 1.6f * u, h - 2.0f * u, 1.6f * u, 1.6f * u);
+        place(A, w - 1.6f * u, h - 4.0f * u, 1.35f * u, 1.35f * u);
         place(X, w - 1.6f * u, h - 5.7f * u, 1.05f * u, 1.05f * u);
         place(Y, w - 3.1f * u, h - 5.0f * u, 1.05f * u, 1.05f * u);
         place(L, w - 6.4f * u, h - 5.2f * u, 1.45f * u, 0.85f * u);
@@ -1959,8 +1960,8 @@ public final class TouchControls extends View implements InputManager.InputDevic
             case DOWN: return "m_down";
             case LEFT: return "m_left";
             case RIGHT: return "m_right";
-            case A: return "m_ok";
-            case B: return "m_back";
+            case A: return "m_back";
+            case B: return "m_ok";
             case X: return "m_x";
             case Y: return "m_y";
             case L: return "m_l";
@@ -1971,7 +1972,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
 
     /** Menu mode: what A and B do in the game's menus, under their pictures (the pack's A and B show combat icons). */
     private void menuCaption(Canvas c, Button b) {
-        final String key = b.bit == A ? "menu_ok" : b.bit == B ? "menu_back" : b.bit == X ? "menu_x" : b.bit == Y ? "menu_y" : null;
+        final String key = b.bit == B ? "menu_ok" : b.bit == A ? "menu_back" : b.bit == X ? "menu_x" : b.bit == Y ? "menu_y" : null;
         if (key == null) return;
         final float size = mText.getTextSize();
         mText.setTextSize(size * 0.62f);
