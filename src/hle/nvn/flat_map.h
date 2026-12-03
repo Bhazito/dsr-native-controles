@@ -46,8 +46,16 @@ public:
         Free(cur_);
         Free(old_);
     }
-    FlatMap(const FlatMap&) = delete;
-    FlatMap& operator=(const FlatMap&) = delete;
+    // Copies (Image holds one and is copied): the current storage after moving whatever is left of the old.
+    FlatMap(const FlatMap& o) { CopyFrom(o); }
+    FlatMap& operator=(const FlatMap& o) {
+        if (this != &o) {
+            Free(cur_);
+            Free(old_);
+            CopyFrom(o);
+        }
+        return *this;
+    }
     FlatMap(FlatMap&& o) noexcept { Swap(o); }
     FlatMap& operator=(FlatMap&& o) noexcept {
         if (this != &o) {
@@ -116,6 +124,12 @@ public:
 private:
     Table cur_, old_;
 
+    void CopyFrom(const FlatMap& o) {
+        Alloc(cur_, o.cur_.cap);
+        for (const Table* t : {&o.old_, &o.cur_})
+            for (size_t i = 0; t->slots && i < t->cap; i++)
+                if (t->slots[i].gen == t->gen) Put(cur_, t->slots[i].key, t->slots[i].val);
+    }
     void Swap(FlatMap& o) {
         std::swap(cur_, o.cur_);
         std::swap(old_, o.old_);
@@ -162,7 +176,7 @@ private:
     static void Alloc(Table& t, size_t cap) {
         if constexpr (kPlain) {
             t.slots = static_cast<Slot*>(std::calloc(cap, sizeof(Slot)));  // zero pages until written
-            if (!t.slots) throw std::bad_alloc();
+            if (!t.slots) std::abort();
         } else {
             t.slots = static_cast<Slot*>(::operator new(cap * sizeof(Slot)));
             for (size_t i = 0; i < cap; i++) new (&t.slots[i]) Slot{0, 0, V{}};

@@ -668,6 +668,8 @@ static void TestFlatMap() {
     bool ok2 = true;
     for (uint32_t k = 1; k <= 5000; k++) ok2 = ok2 && p.Find(k) && p.Find(k)->second == k + 1;
     CHECK(ok2 && p.size() == 5000);
+    FlatMap<Big> copy = m;  // a copy keeps the entries
+    CHECK(copy.size() == 1 && copy.Find(5));
     p = decltype(p){};
     CHECK(p.size() == 0);
 }
