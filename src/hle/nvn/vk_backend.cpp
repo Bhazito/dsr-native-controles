@@ -739,6 +739,14 @@ class VulkanBackend final : public Backend {
 public:
     const char* Name() const override { return "vulkan"; }
 
+    // Work timed as it happens, for the slow-list breakdown (never reset: a slow list takes differences). The draw
+    // phases time one draw in 8, which misses or multiplies a single expensive one (an area's textures).
+    struct ListWork {
+        double upload_ms = 0, convert_ms = 0, check_ms = 0, create_ms = 0, hash_ms = 0, copy_ms = 0;
+        uint64_t convert_levels = 0, checks = 0, creates = 0, hash_bytes = 0, copy_bytes = 0;
+    };
+    ListWork lw_;
+    std::atomic<uint64_t> prehash_total_{0};  // bytes the helpers hashed ahead (never reset)
     struct MsTimer {
         double& total;
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
@@ -1015,12 +1023,16 @@ public:
         std::chrono::steady_clock::time_point t;
         double drain, wait, compile, translate, phase[7];
         uint64_t draws, geo_bytes, upload_bytes, pipelines, reuploads, uploads, flushes, waits, barriers, passes;
+        ListWork work;
+        uint64_t prehashed;
     };
     ListMarks Marks() const {
         ListMarks m{std::chrono::steady_clock::now(), drain_ms_, wait_ms_, compile_ms_, translate_ms_, {},
                     drawn_, geo_bytes_, upload_bytes_, uint64_t(new_pipelines_), reuploads_, uint64_t(uploads_),
                     uint64_t(flushes_), pipeline_waits_, barriers_, render_passes_};
         for (int i = 0; i < 7; i++) m.phase[i] = phase_ms_[i];
+        m.work = lw_;
+        m.prehashed = prehash_total_.load(std::memory_order_relaxed);
         return m;
     }
     int slow_lists_logged_ = 0;
@@ -1064,6 +1076,18 @@ public:
         LOGI(kTag, "  slow list time (ms): draws ~%.1f (%s; shader translation %.1f of it), waiting %.1f, other ~%.1f",
              in_draws, ph.empty() ? " not measured" : ph.c_str() + 1, b.translate - a.translate, waits,
              std::max(0.0, ms - in_draws - waits));
+        // The same list's heavy work, each timed in full (part of the draws or other above).
+        const ListWork& x = a.work;
+        const ListWork& y = b.work;
+        LOGI(kTag, "  slow list work (ms): textures uploaded %.1f (BC conversion %.1f, %llu levels), change checks "
+             "%.1f (%llu), new images %.1f (%llu) | geometry hashed on the render thread %.1f (%.1f MB; %.1f MB "
+             "hashed ahead by helpers), copied %.1f (%.1f MB)",
+             y.upload_ms - x.upload_ms, y.convert_ms - x.convert_ms,
+             (unsigned long long)(y.convert_levels - x.convert_levels), y.check_ms - x.check_ms,
+             (unsigned long long)(y.checks - x.checks), y.create_ms - x.create_ms,
+             (unsigned long long)(y.creates - x.creates), y.hash_ms - x.hash_ms,
+             (y.hash_bytes - x.hash_bytes) / 1048576.0, (b.prehashed - a.prehashed) / 1048576.0,
+             y.copy_ms - x.copy_ms, (y.copy_bytes - x.copy_bytes) / 1048576.0);
     }
 
     void Execute(const CmdList& cmds) override {
@@ -3849,10 +3873,15 @@ private:
         if (!t.valid || t.tex.width <= 0 || t.tex.height <= 0) return nullptr;
         Image* img = FindImage(t);
         if (!img) img = Unpark(t);
-        if (!img) img = CreateImage(t, true);
+        if (!img) {
+            MsTimer tm(lw_.create_ms);
+            lw_.creates++;
+            img = CreateImage(t, true);
+        }
         if (!img) return nullptr;
         if (upload && TakeFrame(*img, t)) return img;
         if (upload && !img->written && !img->uploaded) {
+            MsTimer tm(lw_.upload_ms);
             Upload(*img, t);
         } else if (upload && img->cpu_source && img->checked_in_list != list_counter_ &&
                    (list_counter_ >= img->next_check_list ||
@@ -3862,11 +3891,16 @@ private:
             img->checked_in_list = list_counter_;
             const bool big = size_t(img->width) * img->height >= 512 * 512;
             if (big) big_checks_++;
-            if (SampleHash(t) == img->sample_hash) {
+            const auto c0 = std::chrono::steady_clock::now();
+            const uint64_t sample = SampleHash(t);
+            lw_.check_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+            lw_.checks++;
+            if (sample == img->sample_hash) {
                 img->check_interval = std::min<uint32_t>(img->check_interval * 2, kMaxCheckInterval);
                 img->next_check_list = list_counter_ + img->check_interval;
             } else {
                 if (big) big_changes_++;
+                MsTimer tm(lw_.upload_ms);
                 Upload(*img, t);
                 if (++reuploads_ <= 8 || reuploads_ % 300 == 0)
                     LOGI(kTag, "texture %dx%d format %d changed in game memory: re-uploaded (%llu so far)", img->width,
@@ -4381,6 +4415,8 @@ private:
         }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         bc_convert_ms_ += ms;
+        lw_.convert_ms += ms;
+        lw_.convert_levels += bc_jobs_.size();
         static int logged = 0;
         if (ms > 30 && logged++ < 20)
             LOGI(kTag, "texture conversion: %zu levels in %zu tasks, %.1f ms (%d workers + render thread)%s",
@@ -8932,6 +8968,7 @@ private:
                 PrehashJob& j = prehash_jobs_[i];
                 j.hash = GuestRangeValid(uint64_t(uintptr_t(j.src)), j.size) ? GeoHash(j.src, j.size) : 0;
                 prehash_bytes_.fetch_add(j.size, std::memory_order_relaxed);
+                prehash_total_.fetch_add(j.size, std::memory_order_relaxed);
                 j.done.store(true, std::memory_order_release);
             }
             prehash_active_.fetch_sub(1);
@@ -9125,7 +9162,10 @@ private:
             h = prehash_jobs_[*pre].hash;
             prehash_used_++;
         } else {
+            const auto h0 = std::chrono::steady_clock::now();
             h = GeoHash(src, size);
+            lw_.hash_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - h0).count();
+            lw_.hash_bytes += size;
             geo_hashed_bytes_ += size;
             prehash_inline_++;
         }
@@ -9135,7 +9175,10 @@ private:
             const uint64_t epoch = os::WatchArm(src, size);
             it->stable = 0;  // not armed (too small for whole pages, pages written too often): tried again later
             if (epoch) {
+                const auto h0 = std::chrono::steady_clock::now();
                 h = GeoHash(src, size);
+                lw_.hash_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - h0).count();
+                lw_.hash_bytes += size;
                 geo_hashed_bytes_ += size;
                 if (h == it->hash) {
                     it->watch = epoch;
@@ -9167,7 +9210,11 @@ private:
             InvalidateBoundState();
         }
         geo_off_ = off + need;
-        CopyOut(geo_ptr_ + off, src, size);
+        {
+            MsTimer tm(lw_.copy_ms);
+            CopyOut(geo_ptr_ + off, src, size);
+        }
+        lw_.copy_bytes += size;
         geo_misses_++;
         geo_bytes_ += size;
         // A changed range gets new space (the old copy may still be read by frames in flight).
