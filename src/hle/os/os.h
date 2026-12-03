@@ -61,6 +61,10 @@ void DumpGuestThreads(const char* why);
 // a few relaxed stores). Polls (Try*, zero timeouts, GetCurrentSemaphoreCount) are counted by object and caller:
 // what a thread that is running but getting nowhere keeps checking. DumpGuestThreads prints both.
 void NoteSignal(const void* obj, uintptr_t ret);
+// Stalled loading screens (issue #134): wakes, once, every guest thread asleep in WaitConditionVariable for at least
+// min_blocked_ns (a broadcast on its condition variable). Harmless: a condition variable's waiters may wake at any
+// time and re-check what they wait for. Returns how many threads; logs each.
+int KickConditionVariableSleepers(int64_t min_blocked_ns);
 void NotePoll(const void* obj, const char* kind, uintptr_t ret, bool hit);
 #define DSR_NOTE_SIGNAL(obj) \
     ::dsr::hle::os::NoteSignal(obj, reinterpret_cast<uintptr_t>(__builtin_return_address(0)))

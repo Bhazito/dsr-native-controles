@@ -137,6 +137,9 @@ struct RuntimeConfig {
     // (astc_encode.h TranscodeBc1ToAstc4x4: the same colours, ~100x less CPU than the ETC2 encode, nothing to cache)
     // instead of re-encoded as ETC2. Twice ETC2's size on the GPU (8 bits per texel, as BC3; RGBA8 is 32). 0 = ETC2.
     bool bc1_astc = true;
+    // stall_kick: a loading screen 10 s without progress (light frames, issue #134) wakes once every game thread
+    // asleep on a condition variable (an experiment: a lost wake-up would let loading go on; logged either way).
+    bool stall_kick = true;
     int astc_block = 4;
     // mali_bc (experimental, Mali GPUs only; the BC texture support of the malisx2 driver, which samples BC1-7 on
     // Mali-G52 / G57 / G610): 0 = BC textures are used as they are when the driver reports them (else converted as

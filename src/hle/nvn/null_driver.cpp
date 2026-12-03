@@ -637,12 +637,45 @@ void QueuePresentTexture(void* queue, void* window, int index) {
         if (frame_draws >= 300) world_seen = true;
         // The first load from the title screen counts too (Thor 19:07 log: a first load stalled with the loaders
         // idle and nothing logged, the world never drawn): before any world frame, after 25 s of light frames.
+        // The stall experiment (issue #134, stall_kick): after 10 s of light frames, every game thread asleep on a
+        // condition variable for 5 s or more is woken once. If a lost wake-up held the loading screen, loading goes
+        // on: the first frame of 200+ draws after it is logged with the time since the kick.
+        // Counted per screen: the title screen (7 draws a frame) is light too, and idling there must not use up the
+        // kick before Continue; a change of 20+ draws a frame starts the count again (3 kicks at most a light spell).
+        static bool kicked = false;
+        static double kick_at_s = -1, screen_s = 0;
+        static uint64_t screen_draws = 0;
+        static int kicks = 0;
         if (frame_draws >= 200) {
+            if (kick_at_s >= 0)
+                LOGW(kTag, "stall experiment: a frame of %llu draws %.1f s after waking the condition variable sleepers "
+                           "(the loading screen moved on)",
+                     (unsigned long long)frame_draws, light_s - kick_at_s);
+            kick_at_s = -1;
+            kicked = false;
+            kicks = 0;
+            screen_s = 0;
             light_s = 0;
             next_dump_s = world_seen ? 12 : 25;
             dumps = 0;
         } else {
             light_s += std::min(ms, 100.0) / 1000.0;  // a pause or a stall counts as one frame
+            if (frame_draws + 20 < screen_draws || frame_draws > screen_draws + 20) {
+                screen_draws = frame_draws;
+                screen_s = 0;
+                kicked = false;
+            }
+            screen_s += std::min(ms, 100.0) / 1000.0;
+            if (!kicked && kicks < 3 && screen_s >= 10.0 && dsr::GetRuntime().config.stall_kick) {
+                kicked = true;
+                kicks++;
+                kick_at_s = light_s;
+                LOGW(kTag, "stall experiment: 10 s on a light screen (%llu draws a frame): waking the threads asleep on condition "
+                           "variables for 5 s or more",
+                     (unsigned long long)frame_draws);
+                const int n = os::KickConditionVariableSleepers(5'000'000'000ll);
+                LOGW(kTag, "stall experiment: woke %d threads", n);
+            }
             if (light_s >= next_dump_s && dumps < 4) {
                 dumps++;
                 next_dump_s += 30;
