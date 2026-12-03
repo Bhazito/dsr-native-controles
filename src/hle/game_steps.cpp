@@ -66,7 +66,52 @@ struct StepClass {
     bool searched = false;
     uintptr_t vtable = 0;
     std::vector<std::string> steps;  // names, when the game has them
+    std::vector<uintptr_t> last;     // objects found by the last scan (checked first: the scan reads the whole heap)
 };
+
+std::string Hex(uintptr_t a, size_t n) {
+    std::vector<uint64_t> w((n + 7) / 8);
+    if (!Read(a, w.data(), w.size() * 8)) return "(unreadable)";
+    std::string s;
+    char b[20];
+    for (uint64_t v : w) {
+        snprintf(b, sizeof b, "%s%016llx", s.empty() ? "" : " ", (unsigned long long)v);
+        s += b;
+    }
+    return s;
+}
+
+// STEP_AreaResCheck / STEP_BlockResCheck (1.0.3): the step calls two checks on the object at +0x60 (call it A) and
+// moves on once both pass. One of them (main+0x34ec64) walks a list in A->+0x8 (M): count at M+0xd70, entries of
+// 0xd8 bytes at M+0xd78, and passes when every entry's state (+0x2c) is 0 or 6. The other (main+0x3426e8) reads
+// A+0x10 and A+0x70. Logged raw: which entry is stuck, in which state, says what the area waits for.
+void LogAreaRes(uintptr_t obj) {
+    uint64_t a = 0, m = 0;
+    if (!Read(obj + 0x60, &a, 8) || !a) return;
+    LOGW(kTag, "  area resources A=0x%llx: %s", (unsigned long long)a, Hex(a, 0x80).c_str());
+    if (!Read(a + 0x8, &m, 8) || !m) return;
+    int32_t n = 0, n2 = 0;
+    uint64_t arr = 0, arr2 = 0;
+    Read(m + 0xd70, &n, 4);
+    Read(m + 0xd78, &arr, 8);
+    Read(m + 0xd88, &n2, 4);
+    Read(m + 0xd90, &arr2, 8);
+    LOGW(kTag, "  M=0x%llx: %d entries at 0x%llx, %d blocks at 0x%llx | M+0xd70..0xdb0: %s", (unsigned long long)m, n,
+         (unsigned long long)arr, n2, (unsigned long long)arr2, Hex(m + 0xd70, 0x40).c_str());
+    for (int i = 0; arr && i < n && i < 24; i++) {
+        const uintptr_t e = arr + uintptr_t(i) * 0xd8;
+        int32_t st = -1;
+        Read(e + 0x2c, &st, 4);
+        LOGW(kTag, "    entry %d state %d%s: %s", i, st, st == 0 || st == 6 ? "" : "  <- not done",
+             Hex(e, 0x60).c_str());
+    }
+    for (int i = 0; arr2 && i < n2 && i < 24; i++) {
+        const uintptr_t e = arr2 + uintptr_t(i) * 0x268;
+        int32_t st = -1;
+        Read(e + 0x78, &st, 4);
+        LOGW(kTag, "    block %d state %d: %s", i, st, Hex(e + 0x20, 0x60).c_str());
+    }
+}
 StepClass g_classes[] = {{"MoveMapStep"}, {"NetworkCheckStep"}};
 
 void Locate(StepClass& c) {
@@ -143,28 +188,39 @@ void LogLoadingSteps() {
             continue;
         }
         int found = 0;
-        ForChunks(heap, heap_size, 0, [&](uintptr_t at, const uint8_t* p, size_t n) {
-            for (size_t i = 0; i + 8 <= n; i += 8) {
-                uint64_t v;
-                memcpy(&v, p + i, 8);
-                if (v != c.vtable) continue;
-                uint64_t f[12] = {};
-                if (!Read(at + i, f, sizeof f)) continue;
-                const int step = int32_t(f[1] >> 32);  // +0xc
-                const char* name = step >= 0 && size_t(step) < c.steps.size() ? c.steps[size_t(step)].c_str()
-                                   : c.steps.empty()                            ? "(this build has no step names)"
-                                                                                : "(out of range)";
-                LOGW(kTag, "%s @0x%lx: step %d %s | +0x00..0x58: %016llx %016llx %016llx %016llx %016llx %016llx "
-                           "%016llx %016llx %016llx %016llx %016llx %016llx",
-                     c.name, (unsigned long)(at + i), step, name, (unsigned long long)(f[0] - base),
-                     (unsigned long long)f[1], (unsigned long long)f[2], (unsigned long long)f[3],
-                     (unsigned long long)f[4], (unsigned long long)f[5], (unsigned long long)f[6],
-                     (unsigned long long)f[7], (unsigned long long)f[8], (unsigned long long)f[9],
-                     (unsigned long long)f[10], (unsigned long long)f[11]);
-                if (++found >= 6) return false;
-            }
+        auto report = [&](uintptr_t obj) {
+            uint64_t f[12] = {};
+            if (!Read(obj, f, sizeof f) || f[0] != c.vtable) return false;
+            const int step = int32_t(f[1] >> 32);  // +0xc
+            const char* name = step >= 0 && size_t(step) < c.steps.size() ? c.steps[size_t(step)].c_str()
+                               : c.steps.empty()                            ? "(this build has no step names)"
+                                                                            : "(out of range)";
+            LOGW(kTag, "%s @0x%lx: step %d %s | +0x00..0x58: %016llx %016llx %016llx %016llx %016llx %016llx "
+                       "%016llx %016llx %016llx %016llx %016llx %016llx",
+                 c.name, (unsigned long)obj, step, name, (unsigned long long)(f[0] - base),
+                 (unsigned long long)f[1], (unsigned long long)f[2], (unsigned long long)f[3],
+                 (unsigned long long)f[4], (unsigned long long)f[5], (unsigned long long)f[6],
+                 (unsigned long long)f[7], (unsigned long long)f[8], (unsigned long long)f[9],
+                 (unsigned long long)f[10], (unsigned long long)f[11]);
+            if (strstr(name, "ResCheck")) LogAreaRes(obj);
+            found++;
             return true;
-        });
+        };
+        // The objects found last time, if they are still there; otherwise a scan of the heap (seconds of reads).
+        std::vector<uintptr_t> now;
+        for (uintptr_t obj : c.last)
+            if (report(obj)) now.push_back(obj);
+        if (now.empty())
+            ForChunks(heap, heap_size, 0, [&](uintptr_t at, const uint8_t* p, size_t n) {
+                for (size_t i = 0; i + 8 <= n; i += 8) {
+                    uint64_t v;
+                    memcpy(&v, p + i, 8);
+                    if (v == c.vtable && report(at + i)) now.push_back(at + i);
+                    if (now.size() >= 6) return false;
+                }
+                return true;
+            });
+        c.last = now;
         if (!found) LOGW(kTag, "%s: no object in the guest heap (not loading a map through it)", c.name);
     }
 }
