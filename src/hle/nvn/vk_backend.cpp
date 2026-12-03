@@ -6078,6 +6078,30 @@ private:
         auto clampw = [](int v, int def) { return v > 0 ? v : def; };
         int sw = clampw(sr.width, src.width), sh = clampw(sr.height, src.height);
         int dw = clampw(dr.width, dst.width), dh = clampw(dr.height, dst.height);
+        // Regions are kept inside their images. A region past an image's edge is invalid in Vulkan; some drivers
+        // ignore the outside part, Mali's faulted. Galaxy A15 (Mali-G57, 12-03 logs 01:16:26 and 12:55:02): a
+        // 936x432 copy between two images 8 KB apart in game memory (the 16x16 light-adaptation textures' place)
+        // came 22 and 64 ms before a lost GPU.
+        const CopyRegion sr0 = sr, dr0 = dr;
+        CopyRegion s2 = sr, d2 = dr;
+        auto inside = [](CopyRegion& r, int& w, int& h, int iw, int ih) {
+            const int x0 = std::clamp(r.x, 0, iw), y0 = std::clamp(r.y, 0, ih);
+            const int x1 = std::clamp(r.x + w, 0, iw), y1 = std::clamp(r.y + h, 0, ih);
+            const bool changed = x0 != r.x || y0 != r.y || x1 - x0 != w || y1 - y0 != h;
+            r.x = x0;
+            r.y = y0;
+            w = x1 - x0;
+            h = y1 - y0;
+            return changed;
+        };
+        const int sw0 = sw, sh0 = sh, dw0 = dw, dh0 = dh;
+        const bool clipped = inside(s2, sw, sh, src.width, src.height) | inside(d2, dw, dh, dst.width, dst.height);
+        if (clipped && copies_clipped_++ < 8)
+            LOGW(kTag, "copy region outside its image, kept inside: %dx%d at %d,%d of a %dx%d image (format %d, @%llx) "
+                       "-> %dx%d at %d,%d of a %dx%d image (format %d, @%llx)",
+                 sw0, sh0, sr0.x, sr0.y, src.width, src.height, src.nvn_format, (unsigned long long)src.addr, dw0, dh0,
+                 dr0.x, dr0.y, dst.width, dst.height, dst.nvn_format, (unsigned long long)dst.addr);
+        if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
         Transition(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         Transition(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         const bool can_blit = (src.features & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
@@ -6086,11 +6110,11 @@ private:
         if (can_blit) {
             VkImageBlit b{};
             b.srcSubresource = {src.aspect, 0, 0, 1};
-            b.srcOffsets[0] = {sr.x, sr.y, 0};
-            b.srcOffsets[1] = {sr.x + sw, sr.y + sh, 1};
+            b.srcOffsets[0] = {s2.x, s2.y, 0};
+            b.srcOffsets[1] = {s2.x + sw, s2.y + sh, 1};
             b.dstSubresource = {dst.aspect, 0, 0, 1};
-            b.dstOffsets[0] = {dr.x, dr.y, 0};
-            b.dstOffsets[1] = {dr.x + dw, dr.y + dh, 1};
+            b.dstOffsets[0] = {d2.x, d2.y, 0};
+            b.dstOffsets[1] = {d2.x + dw, d2.y + dh, 1};
             if (flags & 0x8) std::swap(b.dstOffsets[0].y, b.dstOffsets[1].y);  // MIRROR_Y
             if (flags & 0x4) std::swap(b.dstOffsets[0].x, b.dstOffsets[1].x);  // MIRROR_X
             VkFilter filter = ((flags & 0x1) && !IsDepthFormat(src.nvn_format) &&
@@ -6104,9 +6128,9 @@ private:
         } else if (src.vk_format == dst.vk_format && sw == dw && sh == dh) {
             VkImageCopy c{};
             c.srcSubresource = {src.aspect, 0, 0, 1};
-            c.srcOffset = {sr.x, sr.y, 0};
+            c.srcOffset = {s2.x, s2.y, 0};
             c.dstSubresource = {dst.aspect, 0, 0, 1};
-            c.dstOffset = {dr.x, dr.y, 0};
+            c.dstOffset = {d2.x, d2.y, 0};
             c.extent = {uint32_t(sw), uint32_t(sh), 1};
             Rec([c, si = src.image, di = dst.image](VkCommandBuffer cb) {
                 vkCmdCopyImage(cb, si, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, di, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
@@ -6178,6 +6202,7 @@ private:
     static constexpr size_t kWritebackTexels = 64 * 64;
     std::unordered_set<Image*> small_rts_;
     std::unordered_set<uint64_t> copy_kinds_;  // copies logged (CopyImage)
+    int copies_clipped_ = 0;
     uint64_t image_uids_ = 0, stale_writebacks_ = 0;
     void WriteBackSmallTargets() {
         if (small_rts_.empty()) return;
