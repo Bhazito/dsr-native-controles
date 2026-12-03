@@ -29,6 +29,7 @@
 
 static int g_failures = 0;
 #include "hle/nvn/astc_encode.h"
+#include "hle/nvn/flat_map.h"
 #include "hle/nvn/etc_encode.h"
 #include "hle/nvn/parallel.h"
 #include "hle/nvn/bc_decode.h"
@@ -630,6 +631,47 @@ static void TestAbi() {
 // BC1 rewritten as ASTC 4x4 (TranscodeBc1ToAstc4x4): four-colour blocks match the BC1 decode within the
 // thirds' rounding; three-colour blocks go through the encoder (cut-outs stay transparent with punch-through,
 // index 3 stays opaque black without).
+// FlatMap (hle/nvn/flat_map.h): growth spread over later inserts must lose nothing; Clear, Retain and replacing
+// an entry that still sits in the old storage too.
+static void TestFlatMap() {
+    using dsr::hle::nvn::FlatMap;
+    struct Big {
+        uint64_t a, b;
+        uint32_t c;
+        bool d = false;
+    };
+    FlatMap<Big> m(16);
+    const uint64_t N = 200000;
+    for (uint64_t k = 1; k <= N; k++) {
+        m.Insert(k * 7919, Big{k, k * 3, uint32_t(k), false});
+        if (k % 997 == 0) {  // a replace, often of an entry still in the old storage
+            m.Insert((k / 2) * 7919, Big{k / 2, 0, 1, true});
+        }
+    }
+    CHECK(m.size() == N);
+    bool ok = true;
+    for (uint64_t k = 1; k <= N; k++) {
+        const Big* b = m.Find(k * 7919);
+        ok = ok && b && b->a == k;
+    }
+    CHECK(ok);
+    CHECK(!m.Find(12345678901ull));
+    m.Retain([](const Big& b) { return b.a % 2 == 0; });
+    CHECK(m.size() == N / 2);
+    CHECK(m.Find(2 * 7919) && !m.Find(3 * 7919));
+    m.Clear();
+    CHECK(m.size() == 0 && !m.Find(2 * 7919));
+    m.Insert(5, Big{5, 0, 0, false});
+    CHECK(m.size() == 1 && m.Find(5) && m.Find(5)->a == 5);
+    FlatMap<std::pair<uint32_t, uint32_t>> p(8);  // not a plain value: the constructed storage
+    for (uint32_t k = 1; k <= 5000; k++) p.Insert(k, {k, k + 1});
+    bool ok2 = true;
+    for (uint32_t k = 1; k <= 5000; k++) ok2 = ok2 && p.Find(k) && p.Find(k)->second == k + 1;
+    CHECK(ok2 && p.size() == 5000);
+    p = decltype(p){};
+    CHECK(p.size() == 0);
+}
+
 static void TestBc1ToAstc() {
     using namespace dsr::hle::nvn;
     const int W = 37, H = 29, BXN = (W + 3) / 4, BYN = (H + 3) / 4, STRIDE = BXN + 2;  // padded source rows
@@ -1350,6 +1392,7 @@ int main() {
         {"etc_encode", TestEtcEncode},
         {"astc_encode", TestAstcEncode},
         {"bc1_to_astc", TestBc1ToAstc},
+        {"flat_map", TestFlatMap},
         {"astc_block_sizes", TestAstcBlockSizes},
         {"bc7_bc6h", TestBc7Bc6h},
         {"guest_range_after_destroy", TestGuestRangeAfterDestroy},

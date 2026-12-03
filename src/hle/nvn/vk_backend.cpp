@@ -70,6 +70,8 @@
 #include "hle/nvn/state.h"
 #include "hle/video.h"
 
+#include "hle/nvn/flat_map.h"
+
 namespace dsr::hle::nvn {
 #include "hle/nvn/vk_dispatch.h"
 namespace {
@@ -277,92 +279,7 @@ std::vector<VkFormat> ImageCandidates(int f) {
     }
 }
 
-// Open-addressing hash table from 64-bit keys to V, for the per-draw caches the render thread looks up several
-// times per draw (uploads, geometry, index ranges): no allocation per entry (std::unordered_map allocated a node
-// for each of the thousands of entries a frame adds; operator new and free were ~5% of the render thread) and
-// Clear() is O(1) (a generation counter), as the upload cache is emptied at every list and every in-list write.
-// Find()'s pointer is valid until the next Insert().
-template <typename V>
-class FlatMap {
-public:
-    explicit FlatMap(size_t capacity = 1024) { Rehash(capacity); }  // a power of two
-    V* Find(uint64_t key) {
-        for (size_t i = Index(key);; i = (i + 1) & mask_) {
-            Slot& s = slots_[i];
-            if (s.gen != gen_) return nullptr;
-            if (s.key == key) return &s.val;
-        }
-    }
-    V& Insert(uint64_t key, const V& v) {
-        if ((count_ + 1) * 2 > slots_.size()) Rehash(slots_.size() * 2);
-        for (size_t i = Index(key);; i = (i + 1) & mask_) {
-            Slot& s = slots_[i];
-            if (s.gen != gen_) {
-                s.gen = gen_;
-                s.key = key;
-                s.val = v;
-                count_++;
-                return s.val;
-            }
-            if (s.key == key) {
-                s.val = v;
-                return s.val;
-            }
-        }
-    }
-    void Clear() {
-        if (!count_) return;
-        count_ = 0;
-        if (++gen_ == 0) {  // wrapped: forget every slot for real
-            for (Slot& s : slots_) s.gen = 0;
-            gen_ = 1;
-        }
-    }
-    size_t size() const { return count_; }
-    // Keeps the entries `keep(value)` accepts (a rebuild: pointers from Find are invalid after it).
-    template <typename F>
-    void Retain(F keep) {
-        std::vector<Slot> old;
-        old.swap(slots_);
-        const uint32_t old_gen = gen_;
-        size_t live = 0;
-        for (const Slot& s : old)
-            if (s.gen == old_gen && keep(s.val)) live++;
-        size_t cap = 1024;
-        while (cap < live * 2 + 2) cap *= 2;
-        slots_.assign(cap, Slot{});
-        mask_ = cap - 1;
-        shift_ = 64 - __builtin_ctzll(cap);
-        gen_ = 1;
-        count_ = 0;
-        for (const Slot& s : old)
-            if (s.gen == old_gen && keep(s.val)) Insert(s.key, s.val);
-    }
-
-private:
-    struct Slot {
-        uint64_t key = 0;
-        uint32_t gen = 0;
-        V val{};
-    };
-    std::vector<Slot> slots_;
-    size_t mask_ = 0, count_ = 0;
-    int shift_ = 64;
-    uint32_t gen_ = 1;
-    size_t Index(uint64_t key) const { return size_t((key * 0x9E3779B97F4A7C15ull) >> shift_); }
-    void Rehash(size_t cap) {
-        std::vector<Slot> old;
-        old.swap(slots_);
-        const uint32_t old_gen = gen_;
-        slots_.assign(cap, Slot{});
-        mask_ = cap - 1;
-        shift_ = 64 - __builtin_ctzll(cap);
-        gen_ = 1;
-        count_ = 0;
-        for (const Slot& s : old)
-            if (s.gen == old_gen) Insert(s.key, s.val);
-    }
-};
+// FlatMap: hle/nvn/flat_map.h (open addressing, O(1) Clear, growth spread over later inserts).
 
 struct VertexFormat {
     VkFormat format = VK_FORMAT_UNDEFINED;
