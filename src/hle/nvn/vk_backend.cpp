@@ -1119,6 +1119,7 @@ public:
         geo_lo_ = UINTPTR_MAX;
         geo_hi_ = 0;
         StartPrehash();
+        GeoCheckTick();
         split_from_draw_ = drawn_;
         splits_in_list_ = 0;
         ProfListStart();
@@ -1906,11 +1907,12 @@ public:
         // Hashing workers (CPU only): no more jobs.
         prehash_next_.store(kNoMoreJobs);
         idle &= wait_for([&] { return prehash_active_.load() == 0; }, 2000);
+        idle &= wait_for([&] { return geo_check_state_.load() != 2; }, 2000);  // a full check reads geo_ptr_
         // Every worker thread leaves its loop.
         quit_.store(true, std::memory_order_release);
         for (auto [mu, cv] : {std::pair{&rec_mutex_, &rec_cv_}, std::pair{&compile_mutex_, &compile_cv_},
                               std::pair{&bg_mutex_, &bg_cv_}, std::pair{&prehash_mutex_, &prehash_cv_},
-                              std::pair{&copy_mutex_, &copy_cv_}}) {
+                              std::pair{&copy_mutex_, &copy_cv_}, std::pair{&geo_check_mutex_, &geo_check_cv_}}) {
             std::lock_guard<std::mutex> wlk(*mu);
             cv->notify_all();
         }
@@ -9119,6 +9121,7 @@ private:
         uint64_t edge_hash = 0;
         uint32_t stable = 0;
         uint32_t seg_gen = 0;  // the generation of its segment it was copied in (older: emptied since, see GeoAlloc)
+        bool stale = false;    // the full check (GeoCheckTick) found its copy differing: copied again on its next use
     };
     static constexpr int kGeoMaxSegs = 16;
     int geo_segs_ = 8;
@@ -9324,6 +9327,117 @@ private:
         geo_failed_ = true;
         return false;
     }
+    // Full checks of the large ranges (issue #85: map geometry missing up close until a restart, Realme X50).
+    // Ranges over kGeoFullHashMax are hashed from samples (both ends and 256 points): a new mesh streamed into part
+    // of a large buffer the game already draws from can fall between the samples, and its old copy is then drawn on.
+    // Write tracking (geo_watch) catches writes to watched ranges, but not before a range is armed nor on pages
+    // written too often to protect. A helper thread compares one large range at a time byte for byte with its copy
+    // (every 250 ms, round robin); a copy that differs while the samples still match is copied again on its next use,
+    // and counted and logged ("changed between its samples").
+    static constexpr size_t kGeoFullHashMax = 512u << 10;
+    std::vector<uint64_t> geo_large_;
+    std::unordered_set<uint64_t> geo_large_set_;
+    size_t geo_large_next_ = 0;
+    struct GeoCheckJob {
+        uint64_t key = 0, hash = 0;
+        const uint8_t* src = nullptr;
+        size_t size = 0;
+        VkDeviceSize off = 0;
+        uint32_t seg_gen = 0;
+        bool watched = false;
+        int result = 0;  // 0 same, 1 changed and the sampled hash notices, 2 changed between the samples, 3 skipped
+    };
+    GeoCheckJob geo_check_job_;
+    std::atomic<int> geo_check_state_{0};  // 0 idle, 1 queued, 2 running, 3 result ready
+    std::mutex geo_check_mutex_;
+    std::condition_variable geo_check_cv_;
+    bool geo_check_started_ = false;
+    std::chrono::steady_clock::time_point geo_check_last_{};
+    uint64_t geo_checks_ = 0, geo_check_bytes_ = 0, geo_check_missed_ = 0, geo_check_noticed_ = 0;
+    uint64_t geo_check_missed_total_ = 0;
+    void GeoCheckWorker() {
+        dsr::profiler::RegisterCurrentThread("dsr-geocheck");
+        if (dsr::platform::LightHelpers()) dsr::platform::UseSlowCores();
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(geo_check_mutex_);
+                geo_check_cv_.wait(lk, [&] { return geo_check_state_.load() == 1 || quit_.load(); });
+                if (quit_.load()) return;  // Abandon
+                geo_check_state_.store(2, std::memory_order_release);
+            }
+            GeoCheckJob& j = geo_check_job_;
+            if (!geo_ptr_ || !GuestRangeValid(uint64_t(uintptr_t(j.src)), j.size)) {
+                j.result = 3;
+            } else if (memcmp(j.src, geo_ptr_ + j.off, j.size) == 0) {
+                j.result = 0;
+            } else {
+                j.result = GeoHash(j.src, j.size) == j.hash ? 2 : 1;
+            }
+            geo_check_state_.store(3, std::memory_order_release);
+        }
+    }
+    // Render thread, at the start of a list: takes a finished check's result, queues the next one.
+    void GeoCheckTick() {
+        if (!geo_ptr_ || geo_large_.empty()) return;
+        int st = geo_check_state_.load(std::memory_order_acquire);
+        if (st == 3) {
+            const GeoCheckJob& j = geo_check_job_;
+            GeoEntry* it = geo_.Find(j.key);
+            // Still the copy that was compared (not copied again nor its segment emptied since).
+            if (j.result != 3 && it && it->off == j.off && it->seg_gen == j.seg_gen && it->src == j.src &&
+                GeoLive(*it)) {
+                geo_checks_++;
+                geo_check_bytes_ += j.size;
+                if (j.result == 1) geo_check_noticed_++;
+                if (j.result == 2) {
+                    it->stale = true;
+                    geo_check_missed_++;
+                    if (geo_check_missed_total_++ < 12)
+                        LOGW(kTag, "geometry range @%p (%.2f MB%s) changed between its samples: its copy was out of date "
+                                   "(drawn as it was: missing or wrong geometry); copied again",
+                             static_cast<const void*>(j.src), j.size / 1048576.0,
+                             j.watched ? ", watched for writes" : "");
+                }
+            }
+            geo_check_state_.store(0, std::memory_order_release);
+            st = 0;
+        }
+        if (st != 0) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - geo_check_last_ < std::chrono::milliseconds(250)) return;
+        geo_check_last_ = now;
+        for (int tries = 0; tries < 16 && !geo_large_.empty(); tries++) {
+            const size_t i = geo_large_next_++ % geo_large_.size();
+            const uint64_t key = geo_large_[i];
+            const GeoEntry* e = geo_.Find(key);
+            if (!e) {  // gone from the table: dropped from the list
+                geo_large_set_.erase(key);
+                geo_large_[i] = geo_large_.back();
+                geo_large_.pop_back();
+                continue;
+            }
+            if (e->changes >= 2 || !e->src || e->stale || !GeoLive(*e)) continue;
+            GeoCheckJob& j = geo_check_job_;
+            j.key = key;
+            j.hash = e->hash;
+            j.src = e->src;
+            j.size = e->size;
+            j.off = e->off;
+            j.seg_gen = e->seg_gen;
+            j.watched = e->watch != 0;
+            j.result = 0;
+            if (!geo_check_started_) {
+                geo_check_started_ = true;
+                std::thread([this] { GeoCheckWorker(); }).detach();
+            }
+            {
+                std::lock_guard<std::mutex> lk(geo_check_mutex_);
+                geo_check_state_.store(1, std::memory_order_release);
+            }
+            geo_check_cv_.notify_one();
+            return;
+        }
+    }
     static uint64_t GeoHash(const uint8_t* p, size_t n) {
         constexpr uint64_t K = 0x9E3779B97F4A7C15ull;
         auto mix = [](uint64_t h, uint64_t v) { return (h ^ v) * K; };
@@ -9332,7 +9446,7 @@ private:
         // Up to 512 KB: the whole range, four independent lanes (a single chain is latency bound). Per-frame
         // geometry (particles, effects) lives in ranges like these; sampling them missed partial rewrites and
         // left stale particle quads on screen (flickering squares). Most of this runs on the hash workers.
-        if (n <= (512u << 10)) {
+        if (n <= kGeoFullHashMax) {
             uint64_t a = h, b = h + 1, c = h + 2, d = h + 3;
             size_t i = 0;
             for (; i + 32 <= n; i += 32) {
@@ -9373,7 +9487,7 @@ private:
             return VK_WHOLE_SIZE;  // rewritten every frame or so: streamed with the list
         }
         // Its copy was in a segment emptied since: copied again below (as unchanged: not counted as a change).
-        const bool evicted = it && !GeoLive(*it);
+        const bool evicted = it && (!GeoLive(*it) || it->stale);
         if (evicted) {
             it->watch = 0;
             it->checked_list = 0;
@@ -9470,6 +9584,8 @@ private:
         GeoEntry e{h, off, changes, list_counter_ + 1, 1, geo_token_, src, size};
         e.seg_gen = geo_seg_gen_[geo_cur_seg_];
         geo_.Insert(key, e);
+        if (size > kGeoFullHashMax && geo_large_.size() < 16384 && geo_large_set_.insert(key).second)
+            geo_large_.push_back(key);
         return off;
     }
 
@@ -9861,6 +9977,12 @@ private:
                  (unsigned long long)geo_drain_waits_, (unsigned long long)geo_compactions_);
             geo_drains_ = geo_drain_waits_ = geo_compactions_ = 0;
             geo_hits_ = geo_misses_ = geo_bytes_ = geo_volatile_ = 0;
+            if (geo_checks_)
+                LOGI(kTag, "geometry full checks (last 10 s): %llu large ranges compared with their copies (%.0f MB); "
+                           "%llu out of date while their samples matched (copied again), %llu changed and noticed",
+                     (unsigned long long)geo_checks_, geo_check_bytes_ / 1048576.0,
+                     (unsigned long long)geo_check_missed_, (unsigned long long)geo_check_noticed_);
+            geo_checks_ = geo_check_bytes_ = geo_check_missed_ = geo_check_noticed_ = 0;
             const uint64_t pre_bytes = prehash_bytes_.exchange(0);
             if (os::WatchEnabled()) {
                 const os::WatchStats ws = os::WatchTakeStats();
