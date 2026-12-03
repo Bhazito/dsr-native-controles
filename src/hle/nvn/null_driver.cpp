@@ -28,6 +28,7 @@
 #include "hle/nvn/shader_dump.h"
 #include "hle/nvn/nvn_types.h"
 #include "hle/fs.h"
+#include "hle/game_steps.h"
 #include "hle/os/os.h"
 
 namespace dsr::hle::nvn {
@@ -684,6 +685,8 @@ void QueuePresentTexture(void* queue, void* window, int index) {
                               (unsigned long long)frame_draws);
                 os::DumpGuestThreads(why);
                 dsr::hle::fs::LogRecentFileActivity();
+                // Which step of the game's map-loading state machine the loading screen sits in (issue #134).
+                dsr::hle::game::LogLoadingSteps();
                 // What the game's main thread loops on meanwhile (its code polls something that never comes:
                 // issue #134, Thor 19:07): its call chains, for reading the game's code at those addresses.
                 dsr::profiler::RequestChains("MainThread", why);
