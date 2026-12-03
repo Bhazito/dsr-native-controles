@@ -53,6 +53,7 @@ constexpr size_t kMaxUnused = 2048;
 // the texture, possibly minutes later. The player's face texture is filled that way after the save loads; its
 // list had long been dropped from the recent ones, so the face stayed black.
 constexpr size_t kMaxUploads = 4096;
+constexpr size_t kMaxKeptUploads = 256;  // transfer lists called repeatedly (see EndRecording)
 
 // The game checks GetCommandMemoryUsed before submitting and skips buffers that report 0, so report a
 // plausible figure: an estimate of what real NVN would have written, reset when memory is (re)added.
@@ -75,6 +76,7 @@ std::unordered_map<uint64_t, uint32_t> g_submit_counts;  // submissions per live
 std::deque<uint64_t> g_kept;                               // handles submitted twice or more
 std::deque<uint64_t> g_unused;                             // handles recorded ahead, not used yet (kMaxUnused)
 std::deque<uint64_t> g_uploads;                            // upload lists (see kMaxUploads)
+std::deque<uint64_t> g_kept_uploads;  // upload lists called repeatedly (see EndRecording)
 uint64_t g_next_handle = 1;
 
 GpuStats g_stats;
@@ -257,9 +259,25 @@ uint64_t EndRecording(void* cb) {
     if (upload) {  // kept apart, for as long as the game may call it
         g_uploads.push_back(h);
         while (g_uploads.size() > kMaxUploads) {
-            g_handles.erase(g_uploads.front());
-            g_submit_counts.erase(g_uploads.front());
+            const uint64_t old = g_uploads.front();
             g_uploads.pop_front();
+            // A transfer list the game calls again and again (the light adaptation's read-back, recorded at start-up
+            // and called every frame) is not a one-off upload: the oldest by recording, it was the first dropped
+            // once 4096 texture uploads had been recorded after it (Samsung A15 log 12-03 12:54:57, two minutes in:
+            // "handle 6 / 8 is no longer known"; the auto exposure stopped, and after a renderer restart the picture
+            // stayed black). Kept in a list of its own.
+            auto sc = g_submit_counts.find(old);
+            if (sc != g_submit_counts.end() && sc->second >= 2) {
+                g_kept_uploads.push_back(old);
+                while (g_kept_uploads.size() > kMaxKeptUploads) {
+                    g_handles.erase(g_kept_uploads.front());
+                    g_submit_counts.erase(g_kept_uploads.front());
+                    g_kept_uploads.pop_front();
+                }
+                continue;
+            }
+            g_handles.erase(old);
+            if (sc != g_submit_counts.end()) g_submit_counts.erase(sc);
         }
         return h;
     }
