@@ -362,20 +362,28 @@ void ProbeAreaRes(uint64_t a, double stalled_s) {
             if (ok || mgr != '1') continue;
             const int nr = Field<int32_t>(sub, 0x48);
             const uint64_t res = Field<uint64_t>(sub, 0x50);
-            int shown = 0, waiting = 0;
+            // What the part check asks of each resource is left in its target byte (+0xb2, set by main+0x38da14
+            // during the check): 0 = not wanted here, 2 = the first half (state at +0x70), 4 = both halves (+0x98
+            // too). The current step is +0xb1. A wanted resource whose halves are not at state 6 holds the load.
+            int shown = 0, waiting = 0, wanted = 0;
             for (int r = 0; res && r < nr; r++) {
                 const uint64_t e = res + uint64_t(r) * 0xc8;
                 const int s1 = Field<int8_t>(e, 0x70), s2 = Field<int8_t>(e, 0x98);
-                const bool need2 = !(Field<uint8_t>(e, 0xb0) & 8);
-                if (s1 == 6 && (!need2 || s2 == 6)) continue;
+                const int target = Field<uint8_t>(e, 0xb2), step = Field<int8_t>(e, 0xb1);
+                if (target == 0) continue;
+                wanted++;
+                if (s1 == 6 && (target != 4 || s2 == 6)) continue;
                 waiting++;
                 if (shown++ >= 8) continue;
-                LOGW(kTag, "      resource %d of %d: states %d / %d%s: %s%s", r, nr, s1, s2, need2 ? "" : " (second not needed)",
-                     Hex(e, 0xc8).c_str(), Texts(e, 0xc8).c_str());
+                LOGW(kTag,
+                     "      resource %d of %d WANTED (target %d, step %d): first half state %d (next %d, flags 0x%x), "
+                     "second half state %d (next %d, flags 0x%x) | +0xb0 0x%x%s",
+                     r, nr, target, step, s1, Field<int8_t>(e, 0x71), Field<uint8_t>(e, 0x72), s2,
+                     Field<int8_t>(e, 0x99), Field<uint8_t>(e, 0x9a), Field<uint8_t>(e, 0xb0), Texts(e, 0xc8).c_str());
                 LogFileCap("        first half's file request", Field<uint64_t>(e, 0x60 + 0x18));
-                if (s2 != 0) LogFileCap("        second half's file request", Field<uint64_t>(e, 0x88 + 0x18));
+                if (target == 4) LogFileCap("        second half's file request", Field<uint64_t>(e, 0x88 + 0x18));
             }
-            LOGW(kTag, "      %d of %d resources not ready", waiting, nr);
+            LOGW(kTag, "      %d of %d resources wanted, %d of them not ready", wanted, nr, waiting);
         }
     };
     auto items = [&](const char* name, uint64_t m, uint64_t count_off, uint64_t items_off, auto check) {
