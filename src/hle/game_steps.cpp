@@ -245,6 +245,7 @@ constexpr uint64_t kM1Got = 0x2275a00, kM2Got = 0x22759f8, kM3Got = 0x2272f78, k
 constexpr uint64_t kM1Check = 0x399c1c, kM2Check = 0x3aa0ec, kM3Check = 0x3d2cd8, kM4Check = 0x3180e8;
 constexpr uint64_t kM1Item = 0x38ff08, kM2Item = 0x3a6dc8, kM3Item = 0x3cce00, kEntriesCheck = 0x34ec64;
 constexpr uint64_t kF1Got = 0x227b910, kF2Got = 0x227b918;
+constexpr uint64_t kM1Sub = 0x3912a8, kM2Sub = 0x3a7818, kM3Sub = 0x3ceca8;
 
 template <typename R = void, typename... A>
 R Call(uint64_t off, A... a) {
@@ -260,6 +261,38 @@ T Field(uint64_t a, uint64_t off) {
     T v{};
     if (a) Read(a + off, &v, sizeof v);
     return v;
+}
+
+// Text a pointer leads to: an ASCII or UTF-16 string of 3+ characters (the game's names and paths), else "".
+std::string TextAt(uint64_t p) {
+    if (p < 0x10000) return "";
+    uint8_t b[96] = {};
+    if (!Read(p, b, sizeof b)) return "";
+    std::string s;
+    size_t i = 0;
+    for (; i < sizeof b && b[i] >= 0x20 && b[i] < 0x7f; i++) s += char(b[i]);
+    if (s.size() >= 3 && i < sizeof b && b[i] == 0) return s;
+    s.clear();
+    for (i = 0; i + 1 < sizeof b && b[i + 1] == 0 && b[i] >= 0x20 && b[i] < 0x7f; i += 2) s += char(b[i]);
+    if (s.size() >= 3 && i + 1 < sizeof b && b[i] == 0 && b[i + 1] == 0) return s;
+    return "";
+}
+// The strings a structure's pointers lead to (and those one pointer further), as " | +off "text"" pieces.
+std::string Texts(uint64_t a, size_t n) {
+    std::string out;
+    int found = 0;
+    for (size_t off = 0; off + 8 <= n && found < 6; off += 8) {
+        const uint64_t p = Field<uint64_t>(a, off);
+        std::string t = TextAt(p);
+        if (t.empty())
+            for (size_t k = 0; k < 0x40 && t.empty(); k += 8) t = TextAt(Field<uint64_t>(p, k));
+        if (t.empty()) continue;
+        char b[24];
+        snprintf(b, sizeof b, " | +0x%zx \"", off);
+        out += b + t + "\"";
+        found++;
+    }
+    return out;
 }
 
 void ProbeAreaRes(uint64_t a, double stalled_s) {
@@ -278,6 +311,40 @@ void ProbeAreaRes(uint64_t a, double stalled_s) {
          Field<int32_t>(m2, 0xed8), Field<int32_t>(m2, 0xedc), Field<int32_t>(m2, 0xee0), r3 ? "ready" : "NOT READY",
          (unsigned long long)m3, r4 ? "ready" : "NOT READY", (unsigned long long)m4,
          (unsigned long long)Field<uint64_t>(m4, 0x1e18), r5 ? "done" : "NOT DONE", (unsigned long long)set);
+    // An item's parts (count at +0x10, array at +0x18; M1 0x98 bytes each, checked by main+0x3912a8; M2 0x80, by
+    // main+0x3a7818; M3 0x168, by main+0x3ceca8): the ones not ready, with what they name. M1's parts list their
+    // resources (count +0x48, array +0x50, 0xc8 bytes each): ready when the state bytes at +0x70 and (unless bit 3
+    // of +0xb0) +0x98 are 6 (main+0x391b48).
+    auto Subs = [&](const char* name, uint64_t it) {
+        const int n = Field<int32_t>(it, 0x10);
+        const uint64_t arr = Field<uint64_t>(it, 0x18);
+        const char mgr = name[1];
+        const uint64_t stride = mgr == '1' ? 0x98 : mgr == '2' ? 0x80 : 0x168;
+        for (int k = 0; arr && k < n && k < 12; k++) {
+            const uint64_t sub = arr + uint64_t(k) * stride;
+            int32_t c[3] = {};
+            const bool ok = mgr == '1'   ? Call<bool>(kM1Sub, sub, set, Field<int32_t>(m1, 0x10), &c[0], &c[1], &c[2])
+                            : mgr == '2' ? Call<bool>(kM2Sub, sub, &c[0], &c[1], &c[2])
+                                         : Call<bool>(kM3Sub, sub);
+            LOGW(kTag, "    %s part %d of %d %s (counters %d %d %d): %s%s", name, k, n, ok ? "ready" : "NOT READY", c[0],
+                 c[1], c[2], Hex(sub, 0x60).c_str(), Texts(sub, stride).c_str());
+            if (ok || mgr != '1') continue;
+            const int nr = Field<int32_t>(sub, 0x48);
+            const uint64_t res = Field<uint64_t>(sub, 0x50);
+            int shown = 0, waiting = 0;
+            for (int r = 0; res && r < nr; r++) {
+                const uint64_t e = res + uint64_t(r) * 0xc8;
+                const int s1 = Field<int8_t>(e, 0x70), s2 = Field<int8_t>(e, 0x98);
+                const bool need2 = !(Field<uint8_t>(e, 0xb0) & 8);
+                if (s1 == 6 && (!need2 || s2 == 6)) continue;
+                waiting++;
+                if (shown++ >= 8) continue;
+                LOGW(kTag, "      resource %d of %d: states %d / %d%s: %s%s", r, nr, s1, s2, need2 ? "" : " (second not needed)",
+                     Hex(e, 0xc8).c_str(), Texts(e, 0xc8).c_str());
+            }
+            LOGW(kTag, "      %d of %d resources not ready", waiting, nr);
+        }
+    };
     auto items = [&](const char* name, uint64_t m, uint64_t count_off, uint64_t items_off, auto check) {
         const int n = Field<int32_t>(m, count_off);
         const uint64_t base = Field<uint64_t>(m, items_off);
@@ -288,8 +355,9 @@ void ProbeAreaRes(uint64_t a, double stalled_s) {
             if (check(it, c)) continue;
             shown++;
             const uint64_t obj = Field<uint64_t>(it, 0);
-            LOGW(kTag, "  %s item %d of %d not ready (counters %d %d %d): %s | *item: %s", name, i, n, c[0], c[1],
-                 c[2], Hex(it, 0x20).c_str(), obj ? Hex(obj, 0x60).c_str() : "-");
+            LOGW(kTag, "  %s item %d of %d not ready (counters %d %d %d): %s | *item: %s%s", name, i, n, c[0], c[1],
+                 c[2], Hex(it, 0x20).c_str(), obj ? Hex(obj, 0x60).c_str() : "-", Texts(it, 0x20).c_str());
+            Subs(name, it);
         }
     };
     if (!r1)
@@ -299,6 +367,17 @@ void ProbeAreaRes(uint64_t a, double stalled_s) {
     if (!r2) items("M2", m2, 0x10, 0x18, [&](uint64_t it, int32_t* c) { return Call<bool>(kM2Item, it, &c[0], &c[1], &c[2]); });
     if (!r3) items("M3", m3, 0x10, 0x18, [&](uint64_t it, int32_t*) { return Call<bool>(kM3Item, it); });
     if (!r4) LOGW(kTag, "  M4: %s | +0x170: %s", Hex(m4, 0x40).c_str(), Hex(m4 + 0x170, 0x60).c_str());
+    if (entries) {  // the areas being loaded (the items above point at them): their names
+        const int n = Field<int32_t>(entries, 0xd70);
+        const uint64_t arr = Field<uint64_t>(entries, 0xd78);
+        for (int i = 0; arr && i < n && i < 9; i++) {
+            const uint64_t e = arr + uint64_t(i) * 0xd8;
+            if (Field<int32_t>(e, 0x2c) == 0) continue;
+            const uint64_t area = Field<uint64_t>(e, 0x8);
+            LOGW(kTag, "  area entry %d (state %d) -> 0x%llx: %s%s%s", i, Field<int32_t>(e, 0x2c),
+                 (unsigned long long)area, Hex(area, 0x40).c_str(), Texts(area, 0x40).c_str(), Texts(e, 0xd8).c_str());
+        }
+    }
 }
 
 void AreaResCheckStep(uint8_t* self, float dt) {
@@ -343,7 +422,7 @@ void InstallAreaResProbe() {
         {kStep, 0xfc1d0fe8}, {kStep + 4, 0xa9014ff4}, {kAreaReady, 0xf81a0ffc}, {kAreaUpdate, 0xd10243ff},
         {kEntriesDone, 0xf9400400}, {kM1Check, 0xa9bb67fa}, {kM2Check, 0xf81b0ff9}, {kM3Check, 0xa9bd57f6},
         {kM4Check, 0xd101c3ff}, {kM1Item, 0xf81a0ffb}, {kM2Item, 0xf81b0ff9}, {kM3Item, 0xa9bd57f6},
-        {kEntriesCheck, 0xb98d7008}};
+        {kEntriesCheck, 0xb98d7008}, {kM1Sub, 0xf81e0ffc}, {kM2Sub, 0xd101c3ff}, {kM3Sub, 0xd101c3ff}};
     for (const auto& w : want)
         if (*reinterpret_cast<const uint32_t*>(g_b + w.at) != w.insn) {
             LOGW(kTag, "area resource probe not installed: main+0x%lx differs", (unsigned long)w.at);
