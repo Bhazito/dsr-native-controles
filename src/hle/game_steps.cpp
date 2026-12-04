@@ -295,6 +295,37 @@ std::string Texts(uint64_t a, size_t n) {
     return out;
 }
 
+// A file request ("cap") of the game's resource repository (made by main+0x1ac41c and its siblings, queued by
+// main+0x1a9310 / main+0x1ad940): status byte at +0x38 (a resource handle waits in its state 2 until it is 4;
+// main+0x1a8a1c: 2 -> 3, main+0x1a8a34: 3 -> 4), flags at +0x39 (bits 2..4: which of the repository's queues).
+void LogFileCap(const char* what, uint64_t cap) {
+    if (!cap) {
+        LOGW(kTag, "%s: none", what);
+        return;
+    }
+    const uint64_t vt = Field<uint64_t>(cap, 0);
+    LOGW(kTag, "%s 0x%llx: status %d, flags 0x%x (queue %u), vtable main+0x%llx: %s%s", what, (unsigned long long)cap,
+         Field<uint8_t>(cap, 0x38), Field<uint32_t>(cap, 0x39), (Field<uint32_t>(cap, 0x39) >> 2) & 7,
+         (unsigned long long)(vt - g_b), Hex(cap, 0x60).c_str(), Texts(cap, 0x60).c_str());
+}
+// The repository's request queues (main+0x22bf4d0 + 0x20 + 8 * i, i < 5; rings: head +0x28, tail +0x2c, size
+// +0x30, slots +0x38), emptied a little each frame (the loop at main+0x1a98ac, with a time budget): what is waiting in them.
+void LogFileQueues() {
+    for (int i = 0; i < 5; i++) {
+        const uint64_t q = Field<uint64_t>(g_b + 0x22bf4d0, 0x20 + 8 * uint64_t(i));
+        if (!q) continue;
+        const int head = Field<int32_t>(q, 0x28), tail = Field<int32_t>(q, 0x2c), size = Field<int32_t>(q, 0x30);
+        const uint64_t ring = Field<uint64_t>(q, 0x38);
+        const int n = size > 0 ? ((tail - head) % size + size) % size : 0;
+        LOGW(kTag, "  file request queue %d @0x%llx: %d waiting (head %d, tail %d, size %d) | %s", i,
+             (unsigned long long)q, n, head, tail, size, Hex(q, 0x48).c_str());
+        for (int k = 0; ring && size > 0 && k < n && k < 8; k++) {
+            const uint64_t cap = Field<uint64_t>(ring, 8 * uint64_t((head + k) % size));
+            LogFileCap("    queued", cap);
+        }
+    }
+}
+
 void ProbeAreaRes(uint64_t a, double stalled_s) {
     const uint64_t m1 = Global(kM1Got), m2 = Global(kM2Got), m3 = Global(kM3Got), m4 = Global(kM4Got);
     const uint64_t set = Field<uint64_t>(a, 0x78), entries = Field<uint64_t>(a, 0x8);
@@ -341,6 +372,8 @@ void ProbeAreaRes(uint64_t a, double stalled_s) {
                 if (shown++ >= 8) continue;
                 LOGW(kTag, "      resource %d of %d: states %d / %d%s: %s%s", r, nr, s1, s2, need2 ? "" : " (second not needed)",
                      Hex(e, 0xc8).c_str(), Texts(e, 0xc8).c_str());
+                LogFileCap("        first half's file request", Field<uint64_t>(e, 0x60 + 0x18));
+                if (s2 != 0) LogFileCap("        second half's file request", Field<uint64_t>(e, 0x88 + 0x18));
             }
             LOGW(kTag, "      %d of %d resources not ready", waiting, nr);
         }
@@ -367,6 +400,7 @@ void ProbeAreaRes(uint64_t a, double stalled_s) {
     if (!r2) items("M2", m2, 0x10, 0x18, [&](uint64_t it, int32_t* c) { return Call<bool>(kM2Item, it, &c[0], &c[1], &c[2]); });
     if (!r3) items("M3", m3, 0x10, 0x18, [&](uint64_t it, int32_t*) { return Call<bool>(kM3Item, it); });
     if (!r4) LOGW(kTag, "  M4: %s | +0x170: %s", Hex(m4, 0x40).c_str(), Hex(m4 + 0x170, 0x60).c_str());
+    if (!(r1 && r2 && r3 && r4)) LogFileQueues();
     if (entries) {  // the areas being loaded (the items above point at them): their names
         const int n = Field<int32_t>(entries, 0xd70);
         const uint64_t arr = Field<uint64_t>(entries, 0xd78);
