@@ -685,8 +685,10 @@ void QueuePresentTexture(void* queue, void* window, int index) {
                               (unsigned long long)frame_draws);
                 os::DumpGuestThreads(why);
                 dsr::hle::fs::LogRecentFileActivity();
-                // Which step of the game's map-loading state machine the loading screen sits in (issue #134).
-                dsr::hle::game::LogLoadingSteps();
+                // Which step of the game's map-loading state machine the loading screen sits in (issue #134). On a
+                // thread of its own: the first search reads the game's code and heap for seconds (a 4.4 s frame on
+                // the Thor, 12-04 17:33:46, when it ran here).
+                std::thread([] { dsr::hle::game::LogLoadingSteps(); }).detach();
                 // What the game's main thread loops on meanwhile (its code polls something that never comes:
                 // issue #134, Thor 19:07): its call chains, for reading the game's code at those addresses.
                 dsr::profiler::RequestChains("MainThread", why);
