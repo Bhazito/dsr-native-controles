@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <cstring>
 #include <mutex>
+#include <thread>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -228,7 +230,7 @@ void LogLoadingSteps() {
     }
 }
 
-// ---- STEP_AreaResCheck probe (issue #134; game build df3766a2 only) ----
+// ---- STEP_AreaResCheck probe (issues #134, #85; game builds df3766a2 and 6569410c, both 1.0.3) ----
 // The step (main+0x6b86fc) passes once two checks on the area object A (MoveMapStep +0x60) do:
 //   main+0x3426e8 (A, dt, two global floats): true when four resource managers all report their sets ready -
 //     M1 main+0x399c1c (M1, A+0x78): per item main+0x38ff08, with progress counters at M1+0x1160..0x1168
@@ -240,11 +242,23 @@ void LogLoadingSteps() {
 // failing for 10 s it logs, every 20 s, which manager says no and which of its items are not ready.
 namespace {
 uintptr_t g_b = 0;  // main's base
-constexpr uint64_t kStep = 0x6b86fc, kAreaReady = 0x3426e8, kAreaUpdate = 0x33f7b8, kEntriesDone = 0x33f734;
-constexpr uint64_t kM1Got = 0x2275a00, kM2Got = 0x22759f8, kM3Got = 0x2272f78, kM4Got = 0x2272638;
+// Addresses (df3766a2's in the comments): the two 1.0.3 builds share the code below except the step function;
+// their data (GOT slots, the repository's queues) sits at other places. The other build's values were found by
+// matching the same instructions in its code.
+uint64_t kStep = 0x6b86fc;
+constexpr uint64_t kAreaReady = 0x3426e8, kAreaUpdate = 0x33f7b8, kEntriesDone = 0x33f734;
+uint64_t kM1Got = 0x2275a00, kM2Got = 0x22759f8, kM3Got = 0x2272f78, kM4Got = 0x2272638, kQueues = 0x22bf4d0;
 constexpr uint64_t kM1Check = 0x399c1c, kM2Check = 0x3aa0ec, kM3Check = 0x3d2cd8, kM4Check = 0x3180e8;
 constexpr uint64_t kM1Item = 0x38ff08, kM2Item = 0x3a6dc8, kM3Item = 0x3cce00, kEntriesCheck = 0x34ec64;
-constexpr uint64_t kF1Got = 0x227b910, kF2Got = 0x227b918;
+uint64_t kF1Got = 0x227b910, kF2Got = 0x227b918;
+struct BuildAddrs {
+    const char* build;
+    uint64_t step, m1, m2, m3, m4, queues, f1, f2;
+};
+constexpr BuildAddrs kBuilds[] = {
+    {"df3766a2", 0x6b86fc, 0x2275a00, 0x22759f8, 0x2272f78, 0x2272638, 0x22bf4d0, 0x227b910, 0x227b918},
+    {"6569410c", 0x6b872c, 0x2271a10, 0x2271a08, 0x226ef88, 0x226e648, 0x22bb4d0, 0x2277920, 0x2277928},
+};
 constexpr uint64_t kM1Sub = 0x3912a8, kM2Sub = 0x3a7818, kM3Sub = 0x3ceca8;
 
 template <typename R = void, typename... A>
@@ -312,7 +326,7 @@ void LogFileCap(const char* what, uint64_t cap) {
 // +0x30, slots +0x38), emptied a little each frame (the loop at main+0x1a98ac, with a time budget): what is waiting in them.
 void LogFileQueues() {
     for (int i = 0; i < 5; i++) {
-        const uint64_t q = Field<uint64_t>(g_b + 0x22bf4d0, 0x20 + 8 * uint64_t(i));
+        const uint64_t q = Field<uint64_t>(g_b + kQueues, 0x20 + 8 * uint64_t(i));
         if (!q) continue;
         const int head = Field<int32_t>(q, 0x28), tail = Field<int32_t>(q, 0x2c), size = Field<int32_t>(q, 0x30);
         const uint64_t ring = Field<uint64_t>(q, 0x38);
@@ -422,6 +436,101 @@ void ProbeAreaRes(uint64_t a, double stalled_s) {
     }
 }
 
+// ---- Map streaming watch (issue #85: level pieces missing in play) ----
+// Every 10 s, from a thread of its own and by reading memory only (nothing of the game's is called), the map
+// pieces two of the managers above want loaded are checked:
+//   M1 (collision): items (count +0x14, array +0x18, 0x20 each) -> parts (count +0x10, array +0x18, 0x98 each) ->
+//     resources (count +0x48, array +0x50, 0xc8 each): wanted when the target byte +0xb2 is not 0; loaded when the
+//     first half's state (+0x70) is 6 and, for target 4, the second's (+0x98) too.
+//   M2: items (count +0x10, array +0x18) -> parts (array +0x18, 0x80 each) -> resources (count +0x38, array +0x40,
+//     0x80 each; main+0x3a7818): wanted when +0x61 is 2 (main+0x3a4c18), loaded when +0x28 is 6.
+// A piece wanted and not loaded for 15 s is logged once (what it is, its state, its file request), and again when
+// it loads. Nothing is logged while everything wanted is loaded. The structures can change under the reads (a map
+// unloading): reads of freed memory give nonsense, which the sanity limits keep from going far.
+struct Stuck {
+    std::chrono::steady_clock::time_point since;
+    bool reported = false;
+    std::string what;
+};
+std::vector<uint8_t> ReadBlock(uint64_t a, size_t n) {
+    std::vector<uint8_t> v(n);
+    if (!a || !n || n > (8u << 20) || !Read(a, v.data(), n)) v.clear();
+    return v;
+}
+template <typename T>
+T At(const std::vector<uint8_t>& v, size_t off) {
+    T x{};
+    if (off + sizeof x <= v.size()) memcpy(&x, v.data() + off, sizeof x);
+    return x;
+}
+void StreamWatch() {
+    using Clock = std::chrono::steady_clock;
+    std::unordered_map<uint64_t, Stuck> stuck;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+        const Clock::time_point now = Clock::now();
+        std::unordered_map<uint64_t, Stuck> seen;
+        int wanted = 0, missing = 0;
+        auto visit = [&](const char* mgr_name, uint64_t m, uint64_t count_off, uint64_t part_stride, uint64_t rc_off,
+                         uint64_t ra_off, uint64_t rstride, auto is_wanted, auto is_loaded) {
+            const int ni = Field<int32_t>(m, count_off);
+            const uint64_t items = Field<uint64_t>(m, 0x18);
+            if (!m || ni <= 0 || ni > 64 || !items) return;
+            const std::vector<uint8_t> iv = ReadBlock(items, size_t(ni) * 0x20);
+            for (int i = 0; i < ni && !iv.empty(); i++) {
+                const int np = At<int32_t>(iv, size_t(i) * 0x20 + 0x10);
+                const uint64_t parts = At<uint64_t>(iv, size_t(i) * 0x20 + 0x18);
+                if (np <= 0 || np > 64 || !parts) continue;
+                const std::vector<uint8_t> pv = ReadBlock(parts, size_t(np) * part_stride);
+                for (int k = 0; k < np && !pv.empty(); k++) {
+                    const int nr = At<int32_t>(pv, size_t(k) * part_stride + rc_off);
+                    const uint64_t res = At<uint64_t>(pv, size_t(k) * part_stride + ra_off);
+                    if (nr <= 0 || nr > 8192 || !res) continue;
+                    const std::vector<uint8_t> rv = ReadBlock(res, size_t(nr) * rstride);
+                    for (int r = 0; r < nr && !rv.empty(); r++) {
+                        const uint8_t* e = rv.data() + size_t(r) * rstride;
+                        if (!is_wanted(e)) continue;
+                        wanted++;
+                        if (is_loaded(e)) continue;
+                        missing++;
+                        const uint64_t addr = res + uint64_t(r) * rstride;
+                        auto it = stuck.find(addr);
+                        Stuck st = it != stuck.end() ? it->second : Stuck{now, false, ""};
+                        if (!st.reported && now - st.since >= std::chrono::seconds(15)) {
+                            st.reported = true;
+                            char head[96];
+                            snprintf(head, sizeof head, "%s item %d part %d resource %d of %d", mgr_name, i, k, r, nr);
+                            st.what = head + Texts(addr, rstride);
+                            LOGW(kTag, "map streaming: %s wanted and not loaded for %.0f s: %s", st.what.c_str(),
+                                 std::chrono::duration<double>(now - st.since).count(), Hex(addr, rstride).c_str());
+                            if (mgr_name[1] == '1') {
+                                LogFileCap("  first half's file request", Field<uint64_t>(addr, 0x60 + 0x18));
+                                if (e[0xb2] == 4) LogFileCap("  second half's file request", Field<uint64_t>(addr, 0x88 + 0x18));
+                            }
+                        }
+                        seen[addr] = st;
+                    }
+                }
+            }
+        };
+        visit("M1", Global(kM1Got), 0x14, 0x98, 0x48, 0x50, 0xc8,
+              [](const uint8_t* e) { return e[0xb2] != 0; },
+              [](const uint8_t* e) { return e[0x70] == 6 && (e[0xb2] != 4 || e[0x98] == 6); });
+        visit("M2", Global(kM2Got), 0x10, 0x80, 0x38, 0x40, 0x80,
+              [](const uint8_t* e) { return e[0x61] == 2; }, [](const uint8_t* e) { return e[0x28] == 6; });
+        for (const auto& [addr, st] : stuck)
+            if (st.reported && !seen.count(addr))
+                LOGI(kTag, "map streaming: %s loaded (or no longer wanted) after %.0f s", st.what.c_str(),
+                     std::chrono::duration<double>(now - st.since).count());
+        int long_missing = 0;
+        for (const auto& [addr, st] : seen) long_missing += st.reported;
+        if (long_missing)
+            LOGW(kTag, "map streaming: %d of %d wanted pieces not loaded, %d of them for 15 s or more", missing, wanted,
+                 long_missing);
+        stuck.swap(seen);
+    }
+}
+
 void AreaResCheckStep(uint8_t* self, float dt) {
     using Clock = std::chrono::steady_clock;
     static Clock::time_point since{}, last_probe{};
@@ -457,7 +566,12 @@ void AreaResCheckStep(uint8_t* self, float dt) {
 
 void InstallAreaResProbe() {
     Runtime& rt = dsr::GetRuntime();
-    if (rt.main_nso.build_id_hex.rfind("df3766a2", 0) != 0) return;
+    const BuildAddrs* b = nullptr;
+    for (const BuildAddrs& x : kBuilds)
+        if (rt.main_nso.build_id_hex.rfind(x.build, 0) == 0) b = &x;
+    if (!b) return;
+    kStep = b->step;
+    kM1Got = b->m1, kM2Got = b->m2, kM3Got = b->m3, kM4Got = b->m4, kQueues = b->queues, kF1Got = b->f1, kF2Got = b->f2;
     g_b = rt.main.base();
     // The step's first instructions: str d8,[sp,#-0x30]! / stp x20,x19,[sp,#0x10]; and the callees' entries.
     const struct { uint64_t at; uint32_t insn; } want[] = {
@@ -475,6 +589,7 @@ void InstallAreaResProbe() {
         LOGI(kTag, "area resource probe on STEP_AreaResCheck (main+0x%lx)", (unsigned long)kStep);
     else
         LOGW(kTag, "area resource probe not installed: %s", err.c_str());
+    std::thread(StreamWatch).detach();
 }
 
 }  // namespace dsr::hle::game
