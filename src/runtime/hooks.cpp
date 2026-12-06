@@ -650,13 +650,15 @@ void ApplyFxClusterFix(Runtime& rt) {
 //          -> ldrb w8,[x0,#0x38] / cmp w8,#2 / b.ne 0x1a99e4 / b 0x1a9af0
 //   0x1a9a64: ldr x8,[x0] / ldr x8,[x8,#0x48] / blr x8 / tbnz w0,#0,0x1a9af0
 //          -> ldrb w8,[x0,#0x38] / cmp w8,#2 / b.eq 0x1a9af0 / nop
-// Same code and addresses in game builds df3766a2 and 6569410c (1.0.3).
+// Same code and addresses in game builds df3766a2 and 6569410c (1.0.3); 1.0.0 (5a797a3a) has the same code
+// 0x797c further on (0x1b12c8 and 0x1b13e0), with the same branch distances, so the same words.
 void ApplyFileRequestFix(Runtime& rt) {
-    const char* builds[] = {"df3766a2", "6569410c"};
-    bool known = false;
-    for (const char* id : builds)
-        if (rt.main_nso.build_id_hex.rfind(id, 0) == 0) known = true;
-    if (!known) return;
+    struct Build { const char* id; int64_t shift; };
+    const Build builds[] = {{"df3766a2", 0}, {"6569410c", 0}, {"5a797a3a", 0x797c}};
+    const Build* bd = nullptr;
+    for (const Build& x : builds)
+        if (rt.main_nso.build_id_hex.rfind(x.id, 0) == 0) bd = &x;
+    if (!bd) return;
     struct W { uint64_t at; uint32_t from, to; };
     const W words[] = {
         {0x1a994c, 0xF9400008, 0x3940E008}, {0x1a9950, 0xF9402508, 0x7100091F},
@@ -665,15 +667,16 @@ void ApplyFileRequestFix(Runtime& rt) {
         {0x1a9a6c, 0xD63F0100, 0x54000420}, {0x1a9a70, 0x37000400, kNop},
     };
     for (const W& w : words) {
-        const uint32_t* at = reinterpret_cast<const uint32_t*>(rt.main.base() + w.at);
+        const uint32_t* at = reinterpret_cast<const uint32_t*>(rt.main.base() + w.at + bd->shift);
         if (!rt.main.Contains(reinterpret_cast<uintptr_t>(at)) || *at != w.from) {
-            LOGW("hooks", "file request fix not applied: main+0x%llx is not as expected", (unsigned long long)w.at);
+            LOGW("hooks", "file request fix not applied: main+0x%llx is not as expected",
+                 (unsigned long long)(w.at + bd->shift));
             return;
         }
     }
     std::string err;
     for (const W& w : words)
-        if (!rt.main.PatchInstruction(w.at, w.from, w.to, &err)) {
+        if (!rt.main.PatchInstruction(w.at + bd->shift, w.from, w.to, &err)) {
             LOGW("hooks", "file request fix: %s", err.c_str());
             return;
         }
