@@ -635,6 +635,52 @@ void ApplyFxClusterFix(Runtime& rt) {
     LOGI("hooks", "effect cluster fix: effects with more than 384 pieces are drawn in part instead of overwriting memory");
 }
 
+// Lost file requests (issue #134 stuck loading screen; likely #85 missing ground and walls). Each frame the main
+// thread pops finished reads off the file request queues (loop at main+0x1a98ac) and hands each to main+0x1a892c,
+// which starts the request's deserialisation (vtable +0x38) and asks whether it is still running (vtable +0x48,
+// main+0x19d590). If it is, 0x1a892c returns without marking the request done (status stays 2). The caller then asks
+// +0x48 a second time and puts the request back on its queue only if that answer is "still running" too. When the
+// background job finishes between the two questions, the first says "running" (no status 4) and the second "done"
+// (no requeue): the request is dropped at status 2, off every queue, and the resource that waits for status 4 never
+// loads. The #134 probe found exactly that: 11 collision pieces of m10_01_00_00 whose requests sat at status 2, job
+// state 2 (finished), with all queues empty, for over two minutes. The second question is replaced by a look at what
+// 0x1a892c did: a request still at status 2 goes back on the queue (next frame it is popped again, +0x48 now says
+// "done" and it is marked 4), anything else does not, as before.
+//   0x1a994c: ldr x8,[x0] / ldr x8,[x8,#0x48] / blr x8 / tbz w0,#0,0x1a99e4
+//          -> ldrb w8,[x0,#0x38] / cmp w8,#2 / b.ne 0x1a99e4 / b 0x1a9af0
+//   0x1a9a64: ldr x8,[x0] / ldr x8,[x8,#0x48] / blr x8 / tbnz w0,#0,0x1a9af0
+//          -> ldrb w8,[x0,#0x38] / cmp w8,#2 / b.eq 0x1a9af0 / nop
+// Same code and addresses in game builds df3766a2 and 6569410c (1.0.3).
+void ApplyFileRequestFix(Runtime& rt) {
+    const char* builds[] = {"df3766a2", "6569410c"};
+    bool known = false;
+    for (const char* id : builds)
+        if (rt.main_nso.build_id_hex.rfind(id, 0) == 0) known = true;
+    if (!known) return;
+    struct W { uint64_t at; uint32_t from, to; };
+    const W words[] = {
+        {0x1a994c, 0xF9400008, 0x3940E008}, {0x1a9950, 0xF9402508, 0x7100091F},
+        {0x1a9954, 0xD63F0100, 0x54000481}, {0x1a9958, 0x36000460, 0x14000066},
+        {0x1a9a64, 0xF9400008, 0x3940E008}, {0x1a9a68, 0xF9402508, 0x7100091F},
+        {0x1a9a6c, 0xD63F0100, 0x54000420}, {0x1a9a70, 0x37000400, kNop},
+    };
+    for (const W& w : words) {
+        const uint32_t* at = reinterpret_cast<const uint32_t*>(rt.main.base() + w.at);
+        if (!rt.main.Contains(reinterpret_cast<uintptr_t>(at)) || *at != w.from) {
+            LOGW("hooks", "file request fix not applied: main+0x%llx is not as expected", (unsigned long long)w.at);
+            return;
+        }
+    }
+    std::string err;
+    for (const W& w : words)
+        if (!rt.main.PatchInstruction(w.at, w.from, w.to, &err)) {
+            LOGW("hooks", "file request fix: %s", err.c_str());
+            return;
+        }
+    LOGI("hooks", "file request fix: a map file whose processing finishes at the wrong moment is no longer dropped "
+                  "(stuck loading screens, missing ground and walls)");
+}
+
 void SkipIntroLogos(Runtime& rt, const GameBuild& b) {
     const LogoSkip* p = nullptr;
     for (const LogoSkip& l : kLogoSkips)
@@ -1273,6 +1319,7 @@ void InstallGameHooks() {
         }
     }
     ApplyFxClusterFix(rt);
+    ApplyFileRequestFix(rt);
     if (rt.config.skip_intro) SkipIntroLogos(rt, b);
     if (rt.config.performance_mode) ApplyPerformanceMode(rt, b);
     ApplyShadowQuality(rt, b);
