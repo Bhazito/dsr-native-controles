@@ -445,6 +445,10 @@ std::string g_custom_game_dir;  // settings.txt `game_dir`: a game folder the pl
     "# (1 = normal, 2 = twice as fast). touch_camera_invert: 1 = up looks down.\n"
 #define TOUCH_DEFAULTS "touch_controls = 1\ntouch_opacity = 0.7\ntouch_camera_speed = 1.0\ntouch_camera_invert = 0\n"
 
+#define DEPTH_DISCARD_HELP                                                                                \
+    "# depth_discard: 1 = a render pass's depth is not written back to memory when nothing reads it afterwards\n" \
+    "# (learned while playing; less memory traffic on Mali and Adreno; experimental: the game reads some depth only\n" \
+    "# now and then, which can show a wrong frame). 0 = always written back (default)\n"
 #define PVR_SAFE_HELP                                                                                     \
     "# pvr_safe (experimental, for PowerVR GPUs that crash at the first frame): 1 = plainer shaders (no debug\n" \
     "# names, no invariant position, variables zeroed by plain writes), no pipeline cache, and the first\n"     \
@@ -544,7 +548,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                     "audio_smooth = 0\n"
                     PRESENT_MODE_HELP
                     "present_mode = fifo\n"
-                    "settings_version = 3\n"
+                    "settings_version = 4\n"
                     FACE_BUTTONS_HELP
                     "face_buttons = label\n"
                     "# lrz_workaround: 1 = refresh depth buffers written by shaders before reuse (experiment, off)\n"
@@ -556,6 +560,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                     BC_ENABLER_HELP
                     "bc_enabler = 1\n"
                     PVR_SAFE_HELP "pvr_safe = 0\n"
+                    DEPTH_DISCARD_HELP "depth_discard = 0\n"
                     TOUCH_HELP TOUCH_DEFAULTS
                     ASPECT_HELP "aspect_ratio = 16:9\n",
                     cfg->target_fps, cfg->async_pipelines ? 1 : 0, cfg->auto_capture ? 1 : 0, cfg->profile ? 1 : 0,
@@ -567,7 +572,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
         }
     } else {
         bool have_present_mode = false, have_face_buttons = false, have_gpu_driver = false, have_bc_enabler = false;
-        bool have_touch = false, have_aspect = false, have_pvr_safe = false;
+        bool have_touch = false, have_aspect = false, have_pvr_safe = false, have_depth_discard = false;
         int settings_version = 1;
         char line[256];
         while (fgets(line, sizeof(line), f)) {
@@ -620,6 +625,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "bc3_etc2")) cfg->bc3_etc2 = v != 0;
             else if (!strcmp(key, "tex_cache_mb")) cfg->tex_cache_mb = std::clamp(v, 0, 4096);
             else if (!strcmp(key, "bc_astc")) cfg->bc_astc = v != 0;
+            else if (!strcmp(key, "bc1_astc")) cfg->bc1_astc = v != 0;
             else if (!strcmp(key, "astc_block")) cfg->astc_block = v == 6 || v == 8 ? v : 4;
             else if (!strcmp(key, "mali_bc")) cfg->mali_bc = v == 1 || v == 2 ? v : 0;
             else if (!strcmp(key, "aspect_ratio")) {
@@ -673,7 +679,11 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 have_present_mode = true;
             } else if (!strcmp(key, "settings_version")) settings_version = v;
             else if (!strcmp(key, "mali_barriers")) cfg->mali_barriers = v != 0;
-            else if (!strcmp(key, "pvr_safe")) {
+            else if (!strcmp(key, "early_depth")) cfg->early_depth = v != 0;
+            else if (!strcmp(key, "depth_discard")) {
+                cfg->depth_discard = v != 0;
+                have_depth_discard = true;
+            } else if (!strcmp(key, "pvr_safe")) {
                 cfg->pvr_safe = v != 0;
                 have_pvr_safe = true;
             }
@@ -734,6 +744,13 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             SaveSetting(path, "settings_version", "3");
             LOGI(kTag, "settings: exposure reset to 1.00 (the new default) in %s", path.c_str());
         }
+        // Version 4: depth_discard defaults to off (Thor log: the one pass where it saved anything has its depth read
+        // every 0.5-2 s; dropping it there would show a wrong frame that often). Files that got it on go off, once.
+        if (settings_version < 4) {
+            cfg->depth_discard = false;
+            if (have_depth_discard) SaveSetting(path, "depth_discard", "0");
+            SaveSetting(path, "settings_version", "4");
+        }
         // Settings added since the file was written are appended with their defaults, so they can be found.
         if (!have_present_mode)
             if (FILE* w = fopen(path.c_str(), "a")) {
@@ -765,6 +782,12 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 fclose(w);
                 LOGI(kTag, "settings: added gpu_driver to %s", path.c_str());
             }
+        if (!have_depth_discard)
+            if (FILE* w = fopen(path.c_str(), "a")) {
+                fputs("\n" DEPTH_DISCARD_HELP "depth_discard = 0\n", w);
+                fclose(w);
+                LOGI(kTag, "settings: added depth_discard to %s", path.c_str());
+            }
         if (!have_pvr_safe)
             if (FILE* w = fopen(path.c_str(), "a")) {
                 fputs("\n" PVR_SAFE_HELP "pvr_safe = 0\n", w);
@@ -789,12 +812,14 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
          cfg->hole_test);
     // The newer graphics settings (one line, so a report shows what was tried).
     LOGI(kTag, "settings: sharp_hud %d, fsr %d (half %d), fxaa %d, shadow_quality %d, anisotropy %d, skip_hidden %d, skip_prepass %d, "
-         "bc_astc %d, astc_block %d, mali_bc %d, bc3_etc2 %d, tex_cache_mb %d, geo_cache_mb %d, geo_watch %d, performance_mode %d, late_depth %d",
+         "bc_astc %d, bc1_astc %d, astc_block %d, mali_bc %d, bc3_etc2 %d, tex_cache_mb %d, geo_cache_mb %d, geo_watch %d, performance_mode %d, late_depth %d",
          int(cfg->sharp_hud), int(cfg->fsr), int(cfg->fsr_half), cfg->fxaa, cfg->shadow_quality, cfg->anisotropy, cfg->skip_hidden,
-         int(cfg->skip_prepass), int(cfg->bc_astc), cfg->astc_block, cfg->mali_bc, int(cfg->bc3_etc2), cfg->tex_cache_mb, cfg->geo_cache_mb, int(cfg->geo_watch),
+         int(cfg->skip_prepass), int(cfg->bc_astc), int(cfg->bc1_astc), cfg->astc_block, cfg->mali_bc, int(cfg->bc3_etc2), cfg->tex_cache_mb, cfg->geo_cache_mb, int(cfg->geo_watch),
          int(cfg->performance_mode), int(cfg->late_depth));
-    LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d", cfg->cpu_scaling,
-         cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu));
+    LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d, depth_discard %d, pvr_safe %d",
+         cfg->cpu_scaling, cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu), int(cfg->depth_discard),
+         int(cfg->pvr_safe));
+    LOGI(kTag, "settings: early_depth %d", int(cfg->early_depth));
     if (!g_custom_game_dir.empty()) LOGI(kTag, "settings: game_dir %s", g_custom_game_dir.c_str());
     LOGI(kTag, "settings: touch controls %s, opacity %.2f, camera speed %.2f%s", g_touch.enabled ? "on" : "off",
          g_touch.opacity, g_touch.camera_speed, g_touch.camera_invert ? ", camera inverted" : "");

@@ -320,8 +320,38 @@ int SyncPath(const std::string& path, bool dir) {
 }
 }  // namespace
 
+namespace {
+struct RecentOp {
+    int64_t ns = 0;
+    std::string what, path, thread;
+};
+std::mutex g_recent_mutex;
+RecentOp g_recent[48];
+size_t g_recent_next = 0;
+void NoteRecent(const char* what, const char* path) {
+    const char* th = dsr::hle::os::CurrentThreadName();
+    std::lock_guard<std::mutex> lk(g_recent_mutex);
+    RecentOp& r = g_recent[g_recent_next++ % (sizeof(g_recent) / sizeof(g_recent[0]))];
+    r.ns = dsr::hle::os::NowNs();
+    r.what = what;
+    r.path = path ? path : "";
+    r.thread = th ? th : "?";
+}
+}  // namespace
+
 namespace dsr::hle::fs {
 bool ResolveGuestPath(const char* guest, std::string* host) { return Resolve(guest, host); }
+void LogRecentFileActivity() {
+    std::lock_guard<std::mutex> lk(g_recent_mutex);
+    const size_t n = sizeof(g_recent) / sizeof(g_recent[0]);
+    const int64_t now = dsr::hle::os::NowNs();
+    const size_t count = std::min(g_recent_next, n);
+    LOGW(kTag, "last %zu file opens / save commits (oldest first):", count);
+    for (size_t i = g_recent_next - count; i < g_recent_next; i++) {
+        const RecentOp& r = g_recent[i % n];
+        LOGW(kTag, "  %.1f s ago '%s': %s %s", (now - r.ns) / 1e9, r.thread.c_str(), r.what.c_str(), r.path.c_str());
+    }
+}
 }  // namespace dsr::hle::fs
 
 // ---- mounting ------------------------------------------------------------------------------------
@@ -345,6 +375,7 @@ HLE_FUNC(_ZN2nn2fs7UnmountEPKc, void, fs_Unmount, (const char* name)) {
 }
 HLE_FUNC(_ZN2nn2fs14CommitSaveDataEPKc, uint32_t, fs_CommitSaveData, (const char*)) {
     FS_TIMED(kFsCommit, FS_CALLER);
+    NoteRecent("save commit", "save:");
     fs_timer_.Trace("CommitSaveData", dsr::GetRuntime().config.save_dir);
     g_commits.fetch_add(1, std::memory_order_relaxed);
     std::set<std::string> files, dirs;
@@ -370,10 +401,12 @@ HLE_FUNC(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci, uint32_t, fs_OpenFile, (void
     int flags = (mode & kWrite) ? ((mode & kRead) ? O_RDWR : O_WRONLY) : O_RDONLY;
     int fd = open(host.c_str(), flags | O_CLOEXEC);
     if (fd < 0) {
+        NoteRecent((mode & kWrite) ? "open for writing FAILED" : "open FAILED", path);
         LOGD(kTag, "OpenFile('%s') failed: %s", path, strerror(errno));
         return fs_timer_.Ret(FromErrno(errno));
     }
     *out = new HostFile{fd, mode, host, false};
+    NoteRecent((mode & kWrite) ? "open for writing" : "open", path);
     LOGD(kTag, "OpenFile('%s', %d) -> fd %d", path, mode, fd);
     return fs_timer_.Ret(kOk);
 }

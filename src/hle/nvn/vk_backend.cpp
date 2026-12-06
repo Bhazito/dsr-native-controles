@@ -65,6 +65,7 @@
 #include "hle/os/write_watch.h"
 #include "hle/nvn/shader/spirv_builder.h"
 #include "hle/nvn/shader/translator.h"
+#include "hle/nvn/shader/shader_disk_cache.h"
 #include "hle/nvn/tex_disk_cache.h"
 #include "hle/nvn/state.h"
 #include "hle/video.h"
@@ -73,6 +74,12 @@ namespace dsr::hle::nvn {
 #include "hle/nvn/vk_dispatch.h"
 namespace {
 constexpr const char* kTag = "vulkan";
+
+// A GPU-recovery notice waiting for the new renderer's first frame (RecoveringBackend::Replace).
+std::atomic<const char*>& PendingNotice() {
+    static std::atomic<const char*> n{nullptr};
+    return n;
+}
 
 // Opens the Vulkan driver: a custom one (settings.txt `gpu_driver`, prepared by the Android front end into the
 // app's private folder) through libadrenotools, or the system's libvulkan. Loads the global entry points.
@@ -440,7 +447,12 @@ VkFormat BcDecodedFormat(int f) {
 // (settings bc_astc, experimental; encoder from pull request #47 by fernanfez00) as ASTC: BC1 / BC3 as RGBA, BC5 as
 // luminance + alpha (dual plane), with astc_block x astc_block blocks.
 enum class BcTo : uint8_t { Decoded, Etc2, Etc2Rgba8, Astc, AstcLa };
-int AstcBlock() { return AstcBlockDim(dsr::GetRuntime().config.astc_block); }
+// astc_block applies to bc_astc's encoder; BC1 rewritten as ASTC (bc1_astc) is always 4x4.
+int AstcBlock() {
+    const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+    return c.bc_astc ? AstcBlockDim(c.astc_block) : 4;
+}
+bool IsBc1Format(int f) { return f == 65 || f == 66 || f == 69 || f == 70; }
 VkFormat AstcFormat(int block, bool srgb) {
     switch (block) {
         case 6: return srgb ? VK_FORMAT_ASTC_6x6_SRGB_BLOCK : VK_FORMAT_ASTC_6x6_UNORM_BLOCK;
@@ -617,6 +629,10 @@ struct Image {
     int mip_skip = 0;
     // Depth written by a fragment shader (gl_FragDepth) since the image was last attached: see LrzTouch.
     bool depth_exported = false;
+    // depth_discard: the depth this image's last pass left, until its next use shows whether it was needed (0 = none
+    // pending); store_dropped: that pass did not store it (predicted unneeded).
+    uint64_t store_key = 0;
+    bool store_dropped = false;
     // Ever had depth written by a fragment shader (gl_FragDepth): depth tests against it are done in the shader.
     bool fragdepth_written = false;
     BcKind bc = BcKind::None;  // block-compressed texture converted on upload (GPU without BC support)
@@ -635,11 +651,22 @@ struct Image {
     bool presented = false;   // has been shown as the game's frame (Present): see sharp_hud
 };
 
+// A shader translation running on a pipeline compiler thread (GetShader with async_pipelines).
+struct XlateJob {
+    std::vector<uint8_t> code;  // a copy of the game's shader code
+    shader::TranslateOptions opt;
+    shader::TranslateResult result;
+    double ms = 0;
+    std::atomic<bool> done{false};
+};
 struct Shader {
     bool ok = false;
     VkShaderModule module = VK_NULL_HANDLE;
     shader::ShaderInfo info;
     std::string error;
+    std::shared_ptr<XlateJob> job;  // translating in the background (ok false meanwhile)
+    shader::ShaderDiskCache::Key disk_key{};
+    bool cacheable = false;
 };
 
 // Per-stage resources for one draw.
@@ -718,6 +745,14 @@ class VulkanBackend final : public Backend {
 public:
     const char* Name() const override { return "vulkan"; }
 
+    // Work timed as it happens, for the slow-list breakdown (never reset: a slow list takes differences). The draw
+    // phases time one draw in 8, which misses or multiplies a single expensive one (an area's textures).
+    struct ListWork {
+        double upload_ms = 0, convert_ms = 0, check_ms = 0, create_ms = 0, hash_ms = 0, copy_ms = 0;
+        uint64_t convert_levels = 0, checks = 0, creates = 0, hash_bytes = 0, copy_bytes = 0;
+    };
+    ListWork lw_;
+    std::atomic<uint64_t> prehash_total_{0};  // bytes the helpers hashed ahead (never reset)
     struct MsTimer {
         double& total;
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
@@ -992,13 +1027,19 @@ public:
     // What a slow list spent its time on (stutters): counters at the start of the list.
     struct ListMarks {
         std::chrono::steady_clock::time_point t;
-        double drain, wait, compile;
+        double drain, wait, compile, translate, phase[7];
         uint64_t draws, geo_bytes, upload_bytes, pipelines, reuploads, uploads, flushes, waits, barriers, passes;
+        ListWork work;
+        uint64_t prehashed;
     };
     ListMarks Marks() const {
-        return {std::chrono::steady_clock::now(), drain_ms_, wait_ms_, compile_ms_, drawn_, geo_bytes_, upload_bytes_,
-                uint64_t(new_pipelines_), reuploads_, uint64_t(uploads_), uint64_t(flushes_), pipeline_waits_,
-                barriers_, render_passes_};
+        ListMarks m{std::chrono::steady_clock::now(), drain_ms_, wait_ms_, compile_ms_, translate_ms_, {},
+                    drawn_, geo_bytes_, upload_bytes_, uint64_t(new_pipelines_), reuploads_, uint64_t(uploads_),
+                    uint64_t(flushes_), pipeline_waits_, barriers_, render_passes_};
+        for (int i = 0; i < 7; i++) m.phase[i] = phase_ms_[i];
+        m.work = lw_;
+        m.prehashed = prehash_total_.load(std::memory_order_relaxed);
+        return m;
     }
     int slow_lists_logged_ = 0;
     std::chrono::steady_clock::time_point slow_window_;
@@ -1020,6 +1061,39 @@ public:
              (unsigned long long)(b.uploads - a.uploads), (unsigned long long)(b.reuploads - a.reuploads),
              (b.geo_bytes - a.geo_bytes) / 1048576.0, (b.upload_bytes - a.upload_bytes) / 1048576.0,
              (unsigned long long)(b.flushes - a.flushes));
+        // Where the render thread's time went in it: the draw phases (one draw in 8 timed, scaled), shader
+        // translation, waits, and the rest (copies, clears, state, list overhead). The 10 s report resets the phase
+        // totals: a list across it shows none.
+        std::string ph;
+        double in_draws = 0;
+        for (int i = 0; i < 7; i++) {
+            const double d = b.phase[i] - a.phase[i];
+            if (d < 0) {
+                ph.clear();
+                in_draws = 0;
+                break;
+            }
+            in_draws += d;
+            char t[48];
+            snprintf(t, sizeof(t), " %s %.1f", kPhaseNames[i], d);
+            ph += t;
+        }
+        const double waits = (b.drain - a.drain) + (b.wait - a.wait);
+        LOGI(kTag, "  slow list time (ms): draws ~%.1f (%s; shader translation %.1f of it), waiting %.1f, other ~%.1f",
+             in_draws, ph.empty() ? " not measured" : ph.c_str() + 1, b.translate - a.translate, waits,
+             std::max(0.0, ms - in_draws - waits));
+        // The same list's heavy work, each timed in full (part of the draws or other above).
+        const ListWork& x = a.work;
+        const ListWork& y = b.work;
+        LOGI(kTag, "  slow list work (ms): textures uploaded %.1f (BC conversion %.1f, %llu levels), change checks "
+             "%.1f (%llu), new images %.1f (%llu) | geometry hashed on the render thread %.1f (%.1f MB; %.1f MB "
+             "hashed ahead by helpers), copied %.1f (%.1f MB)",
+             y.upload_ms - x.upload_ms, y.convert_ms - x.convert_ms,
+             (unsigned long long)(y.convert_levels - x.convert_levels), y.check_ms - x.check_ms,
+             (unsigned long long)(y.checks - x.checks), y.create_ms - x.create_ms,
+             (unsigned long long)(y.creates - x.creates), y.hash_ms - x.hash_ms,
+             (y.hash_bytes - x.hash_bytes) / 1048576.0, (b.prehashed - a.prehashed) / 1048576.0,
+             y.copy_ms - x.copy_ms, (y.copy_bytes - x.copy_bytes) / 1048576.0);
     }
 
     void Execute(const CmdList& cmds) override {
@@ -1045,6 +1119,7 @@ public:
         geo_lo_ = UINTPTR_MAX;
         geo_hi_ = 0;
         StartPrehash();
+        GeoCheckTick();
         split_from_draw_ = drawn_;
         splits_in_list_ = 0;
         ProfListStart();
@@ -1632,9 +1707,13 @@ public:
         if (Lost() || !EnsureDevice()) return;
         hud_menu_seen_ = false;
         marker_follow_ = 99;
+        depth_pass_ord_.clear();
+        depth_pass_seg_.clear();
+        present_count_++;
         frame_world_draws_ = 0;
         hud_prev_group_ = -1;
         hud_prev_vs_ = 0;
+        hud_bc_age_ = 99;
         FinishUploads();
         ReportDraws();
         ProfCollect();
@@ -1719,7 +1798,11 @@ public:
         Publish();
         NextSlot();
         AdaptiveOutputUpdate();
-        if (++presented_ == 1) LOGI(kTag, "first frame on screen");
+        if (++presented_ == 1) {
+            LOGI(kTag, "first frame on screen");
+            if (const char* notice = PendingNotice().exchange(nullptr, std::memory_order_acq_rel))
+                dsr::platform::ShowNotice(notice);
+        }
         SplitAutoCheck();
         dsr::platform::CountFrameShown();
         // settings test_gpu_lost: act as if the GPU had been lost, every that many seconds (tests the recovery).
@@ -1759,6 +1842,20 @@ public:
         st_ = st;
     }
     void SetGeneration(int g) { generation_ = g; }
+    // The small tables the game fills once with a buffer -> texture copy (the brightness ramp the final pass
+    // reads) exist only on the GPU: rebuilt from the game's memory after a recovery they were empty, and every
+    // pixel of the picture came out black from then on (Thor 16:04 test, Galaxy A15 Mali-G57 log). The new
+    // renderer gets the copies, marked changed: its first list repeats them from their sources.
+    void HandOverTableCopies(VulkanBackend* n) {
+        std::lock_guard<std::mutex> lk(m_);
+        for (WatchedCopy w : watched_copies_) {
+            w.hash = 0;
+            n->watched_copies_.push_back(w);
+        }
+        if (!watched_copies_.empty())
+            LOGI(kTag, "GPU recovery: %zu table copies (the brightness ramp) are repeated by the new renderer",
+                 watched_copies_.size());
+    }
 
     // Stops this backend for good and gives back its GPU objects, device and window surface (render thread; the
     // window can then take a new surface). Workers that might still be inside a driver call after a few seconds:
@@ -1797,6 +1894,7 @@ public:
             std::unordered_set<PipelineJob*> queued;
             for (auto& j : compile_queue_) queued.insert(j.get());
             compile_queue_.clear();
+            xlate_queue_.clear();
             for (auto& [h, e] : compiling_)
                 if (!queued.count(e.second.get())) running.push_back(e.second);
         }
@@ -1809,11 +1907,12 @@ public:
         // Hashing workers (CPU only): no more jobs.
         prehash_next_.store(kNoMoreJobs);
         idle &= wait_for([&] { return prehash_active_.load() == 0; }, 2000);
+        idle &= wait_for([&] { return geo_check_state_.load() != 2; }, 2000);  // a full check reads geo_ptr_
         // Every worker thread leaves its loop.
         quit_.store(true, std::memory_order_release);
         for (auto [mu, cv] : {std::pair{&rec_mutex_, &rec_cv_}, std::pair{&compile_mutex_, &compile_cv_},
                               std::pair{&bg_mutex_, &bg_cv_}, std::pair{&prehash_mutex_, &prehash_cv_},
-                              std::pair{&copy_mutex_, &copy_cv_}}) {
+                              std::pair{&copy_mutex_, &copy_cv_}, std::pair{&geo_check_mutex_, &geo_check_cv_}}) {
             std::lock_guard<std::mutex> wlk(*mu);
             cv->notify_all();
         }
@@ -1899,6 +1998,11 @@ private:
                 if (fb) vkDestroyFramebuffer(d, fb, nullptr);
             fb_cache_.clear();
         }
+        if (progress_buf_) vkDestroyBuffer(d, progress_buf_, nullptr);
+        if (progress_mem_) vkFreeMemory(d, progress_mem_, nullptr);
+        progress_buf_ = VK_NULL_HANDLE;
+        progress_mem_ = VK_NULL_HANDLE;
+        progress_ptr_ = nullptr;
         for (Slot& sl : slots_) {
             for (VkFramebuffer fb : sl.framebuffers)
                 if (fb) vkDestroyFramebuffer(d, fb, nullptr);
@@ -2093,6 +2197,181 @@ private:
         LOGI(kTag, "present check (present %llu): screen image middle row %.3f %.3f %.3f, game frame %.3f %.3f %.3f%s",
              (unsigned long long)pcheck_presents_, m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2],
              frame_lit && screen_dark ? ": the copy to the screen image FAILED" : "");
+    }
+    // bc1_astc self-check, once per renderer before the first texture: BC1 test blocks (every index, both end
+    // orders, near-black and near-white ends) rewritten by TranscodeBc1ToAstc4x4 are uploaded as an ASTC 4x4 image,
+    // the GPU blits that into an RGBA8 image (its own ASTC decoder), and the result read back must match the BC1
+    // colours within 4 levels. A mismatch, an error, or a GPU that cannot blit from ASTC turns the fast path off for
+    // this renderer (BC1 goes to ETC2 as before) and says why: a mistake of ours in the block layout, or a driver that
+    // decodes ASTC wrongly, shows up here instead of as garbled textures.
+    bool bc1_astc_ok_ = false;
+    void VerifyBc1Astc() {
+        const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+        bc1_astc_ok_ = false;
+        if (!c.bc1_astc || c.bc_astc || !features_.textureCompressionASTC_LDR || features_.textureCompressionBC) return;
+        constexpr int kW = 32, kH = 16, kBX = kW / 4, kBY = kH / 4;  // 32 blocks
+        const VkFormat astc_fmt = VK_FORMAT_ASTC_4x4_UNORM_BLOCK, rgba_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+        const char* why = nullptr;
+        VkFormatProperties pa, pr;
+        vkGetPhysicalDeviceFormatProperties(phys_, astc_fmt, &pa);
+        vkGetPhysicalDeviceFormatProperties(phys_, rgba_fmt, &pr);
+        if (!(pa.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
+            !(pr.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT))
+            why = "the GPU cannot blit from ASTC images to check it";
+        // Test data: four-colour BC1 blocks (c0 > c1) covering every index in every block and varied ends.
+        uint8_t bc[kBX * kBY * 8];
+        uint32_t seed = 0x2545F491u;
+        auto rnd = [&] { return seed = seed * 1664525u + 1013904223u; };
+        for (int b = 0; b < kBX * kBY; b++) {
+            uint16_t c0 = uint16_t(rnd() >> 16), c1 = uint16_t(rnd() >> 16);
+            if (b == 0) c0 = 0xFFFF, c1 = 0x0000;                 // white to black
+            if (b == 1) c0 = 0x0821, c1 = 0x0000;                 // near black
+            if (b == 2) c0 = 0xFFFF, c1 = 0xF7DE;                 // near white
+            if (b == 3) c0 = 0x001F, c1 = 0x0000;                 // blue only (end order and blue contraction)
+            if (b == 4) c0 = 0xF800, c1 = 0x07E0;                 // red over green: the darker end comes second
+            if (c0 == c1) c0 ^= 1;
+            if (c0 < c1) std::swap(c0, c1);
+            uint32_t idx = 0;
+            for (int t = 0; t < 16; t++) idx |= uint32_t((t + b) & 3) << (2 * t);  // every index, shuffled
+            uint8_t* p = bc + b * 8;
+            p[0] = uint8_t(c0), p[1] = uint8_t(c0 >> 8), p[2] = uint8_t(c1), p[3] = uint8_t(c1 >> 8);
+            memcpy(p + 4, &idx, 4);
+        }
+        uint8_t astc[kBX * kBY * 16];
+        TranscodeBc1ToAstc4x4(astc, bc, kBX, kBX, kBY, false);
+        std::vector<uint8_t> want(size_t(kW) * kH * 4);
+        BcDecode(BcKind::BC1, bc, kBX, kBY, want.data(), kW, kH);
+
+        VkImage img[2] = {};
+        VkDeviceMemory img_mem[2] = {};
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkDeviceMemory buf_mem = VK_NULL_HANDLE;
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        void* map = nullptr;
+        const VkDeviceSize buf_size = VkDeviceSize(kW) * kH * 4;  // the ASTC data in, the RGBA8 result out
+        int worst = -1, bad = 0;
+        if (!why) {
+            for (int i = 0; i < 2 && !why; i++) {
+                VkImageCreateInfo ic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+                ic.imageType = VK_IMAGE_TYPE_2D;
+                ic.format = i == 0 ? astc_fmt : rgba_fmt;
+                ic.extent = {uint32_t(kW), uint32_t(kH), 1};
+                ic.mipLevels = ic.arrayLayers = 1;
+                ic.samples = VK_SAMPLE_COUNT_1_BIT;
+                ic.tiling = VK_IMAGE_TILING_OPTIMAL;
+                ic.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                ic.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                if (vkCreateImage(device_, &ic, nullptr, &img[i]) != VK_SUCCESS) {
+                    img[i] = VK_NULL_HANDLE;
+                    why = "a test image could not be made";
+                    break;
+                }
+                VkMemoryRequirements req;
+                vkGetImageMemoryRequirements(device_, img[i], &req);
+                VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                ai.allocationSize = req.size;
+                ai.memoryTypeIndex = FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                if (vkAllocateMemory(device_, &ai, nullptr, &img_mem[i]) != VK_SUCCESS ||
+                    vkBindImageMemory(device_, img[i], img_mem[i], 0) != VK_SUCCESS)
+                    why = "test image memory could not be allocated";
+            }
+        }
+        if (!why) {
+            VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bci.size = buf_size;
+            bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            VkMemoryRequirements req{};
+            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            if (vkCreateBuffer(device_, &bci, nullptr, &buf) != VK_SUCCESS) {
+                buf = VK_NULL_HANDLE;
+                why = "a test buffer could not be made";
+            } else {
+                vkGetBufferMemoryRequirements(device_, buf, &req);
+                ai.allocationSize = req.size;
+                ai.memoryTypeIndex = FindMemory(req.memoryTypeBits, host);
+                if ((mem_props_.memoryTypes[ai.memoryTypeIndex].propertyFlags & host) != host ||
+                    vkAllocateMemory(device_, &ai, nullptr, &buf_mem) != VK_SUCCESS ||
+                    vkBindBufferMemory(device_, buf, buf_mem, 0) != VK_SUCCESS ||
+                    vkMapMemory(device_, buf_mem, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS || !map)
+                    why = "test buffer memory could not be allocated";
+            }
+        }
+        if (!why) {
+            memcpy(map, astc, sizeof(astc));
+            VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            cai.commandPool = pool_;
+            cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            cai.commandBufferCount = 1;
+            VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+            if (vkAllocateCommandBuffers(device_, &cai, &cb) != VK_SUCCESS ||
+                vkCreateFence(device_, &fci, nullptr, &fence) != VK_SUCCESS)
+                why = "no command buffer for the test";
+        }
+        if (!why) {
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkBeginCommandBuffer(cb, &bi);
+            CmdImageBarrier(cb, img[0], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            CmdImageBarrier(cb, img[1], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkBufferImageCopy up{};
+            up.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            up.imageExtent = {uint32_t(kW), uint32_t(kH), 1};
+            vkCmdCopyBufferToImage(cb, buf, img[0], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &up);
+            CmdImageBarrier(cb, img[0], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkImageBlit bl{};
+            bl.srcSubresource = bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            bl.srcOffsets[1] = bl.dstOffsets[1] = {kW, kH, 1};
+            vkCmdBlitImage(cb, img[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, img[1], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           1, &bl, VK_FILTER_NEAREST);
+            CmdImageBarrier(cb, img[1], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            vkCmdCopyImageToBuffer(cb, img[1], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &up);
+            VkBufferMemoryBarrier hb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+            hb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            hb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            hb.srcQueueFamilyIndex = hb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            hb.buffer = buf;
+            hb.size = VK_WHOLE_SIZE;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &hb,
+                                 0, nullptr);
+            vkEndCommandBuffer(cb);
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cb;
+            if (vkQueueSubmit(queue_, 1, &si, fence) != VK_SUCCESS)
+                why = "the test submission failed";
+            else if (vkWaitForFences(device_, 1, &fence, VK_TRUE, 2000000000ull) != VK_SUCCESS)
+                why = "the test did not finish on the GPU";
+        }
+        if (!why) {
+            const uint8_t* got = static_cast<const uint8_t*>(map);
+            for (int i = 0; i < kW * kH; i++)
+                for (int ch = 0; ch < 4; ch++) {
+                    const int d = std::abs(int(got[i * 4 + ch]) - int(want[size_t(i) * 4 + ch]));
+                    worst = std::max(worst, d);
+                    if (d > 4) bad++;
+                }
+            if (bad) why = "the GPU decoded the test blocks differently";
+        }
+        if (fence) vkDestroyFence(device_, fence, nullptr);
+        if (cb) vkFreeCommandBuffers(device_, pool_, 1, &cb);
+        if (buf) vkDestroyBuffer(device_, buf, nullptr);
+        if (buf_mem) vkFreeMemory(device_, buf_mem, nullptr);
+        for (int i = 0; i < 2; i++) {
+            if (img[i]) vkDestroyImage(device_, img[i], nullptr);
+            if (img_mem[i]) vkFreeMemory(device_, img_mem[i], nullptr);
+        }
+        bc1_astc_ok_ = !why;
+        if (why)
+            LOGW(kTag, "bc1_astc self-check failed: %s%s; BC1 textures use ETC2 instead", why,
+                 bad ? (" (" + std::to_string(bad) + " channel values off by more than 4, worst " +
+                        std::to_string(worst) + ")").c_str()
+                     : "");
+        else
+            LOGI(kTag, "bc1_astc self-check passed: the GPU decodes the rewritten BC1 blocks as BC1 (worst difference "
+                       "%d of 255)",
+                 worst);
     }
     static void CmdImageBarrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImageLayout to) {
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -2974,7 +3253,9 @@ private:
             LOGI(kTag, "aspect ratio: HUD and menus drawn in a centred %dx%d box of the %dx720 frame", hud_box_w_,
                  hud_box_h_, rw);
         }
-        // FXAA and FSR 1 work on the screen-sized image too (the 3D picture is enlarged into it), so either turns it on.
+        // FXAA and FSR 1 work on the image the HUD is drawn into (the 3D picture filtered into it). FSR 1 enlarges, so
+        // it makes that image screen-sized like sharp_hud; FXAA alone keeps it at the game's size (a Mali G68 log:
+        // FXAA at 720p, then enlarged to 1080p with the HUD drawn there, ~13 ms a frame more than without FXAA).
         if (const dsr::RuntimeConfig& rc = dsr::GetRuntime().config; rc.sharp_hud || rc.fxaa || rc.fsr) {
             const int rw = rc.render_width, rh = rc.render_height;
             const bool postfx = rc.fxaa || rc.fsr;
@@ -2982,7 +3263,9 @@ private:
             // draws cost a slow GPU about what a 0.75 render scale saves (a Mali G68 log: 1922x1080, ~28 ms frames).
             const int cap_h = rc.performance_mode ? 720 : 1080;
             const int target_h =
-                std::max(std::min(rc.screen_height > 0 ? rc.screen_height : 1080, cap_h), postfx ? rh : 0);
+                (rc.sharp_hud || rc.fsr)
+                    ? std::max(std::min(rc.screen_height > 0 ? rc.screen_height : 1080, cap_h), postfx ? rh : 0)
+                    : rh;
             if (rc.performance_mode && target_h <= 720)
                 LOGI(kTag, "sharp_hud: performance_mode, the HUD and post-processing image is capped at 720 lines");
             if (rc.render_scale >= 0.999f && !postfx) {
@@ -3049,6 +3332,7 @@ private:
         pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         pci.queueFamilyIndex = family_;
         vkCreateCommandPool(device_, &pci, nullptr, &pool_);
+        CreateProgressBuffer();
         // Two sets of per-submission resources: the GPU executes one while the next is recorded.
         for (Slot& sl : slots_) {
             VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -3083,11 +3367,13 @@ private:
         vkCreateSemaphore(device_, &sci, nullptr, &acquire_sem_);
         vkCreateSemaphore(device_, &sci, nullptr, &render_sem_);
         dsr::spv::g_safe_spirv = dsr::GetRuntime().config.pvr_safe;
+        OpenShaderCache();
         if (dsr::GetRuntime().config.pvr_safe)
             LOGI(kTag, "pvr_safe: plainer shaders (no debug names, no invariant position, no variable "
                        "initializers), no pipeline cache");
         else
             LoadPipelineCache();
+        VerifyBc1Astc();
         init_failed_ = false;
         LOGI(kTag, "device ready (queue family %u)", family_);
         return true;
@@ -3221,6 +3507,28 @@ private:
     // Written on a background thread: fetching the cache data (megabytes) and writing the file took the render
     // thread tens of milliseconds, 10 s after new scenery came into view (a stutter).
     std::atomic<bool> cache_saving_{false};
+    void OpenShaderCache() {
+        const std::string& dir = dsr::GetRuntime().config.cache_dir;
+        static bool logged = false;
+        if (dir.empty()) return;
+        shader::ShaderDiskCache& c = shader::DiskCache();
+        const bool ok = c.Open(dir + "/shaders_spirv.bin", DSR_BUILD_ID, dsr::spv::g_safe_spirv ? 1u : 0u);
+        if (!logged) {
+            logged = true;
+            if (!ok) LOGW(kTag, "shader disk cache: %s/shaders_spirv.bin cannot be opened: shaders translated each session",
+                          dir.c_str());
+            else LOGI(kTag, "shader disk cache: %zu translated shaders on disk%s", c.Entries(),
+                      c.StartedOver() ? " (started over: written by another build or setting)" : "");
+        }
+    }
+    // New translations written on a background thread (with the 10 s report).
+    void SaveShaderCache() {
+        if (shader_cache_saving_.exchange(true)) return;
+        std::thread([this] {
+            shader::DiskCache().Flush();
+            shader_cache_saving_ = false;
+        }).detach();
+    }
     void SavePipelineCache() {
         if (!pipeline_cache_ || cache_saving_.exchange(true)) return;
         std::thread([this] {
@@ -3683,6 +3991,13 @@ private:
             const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
             if ((p.optimalTilingFeatures & need) == need) return to;
         }
+        // bc1_astc: BC1 rewritten as ASTC 4x4 block for block (no encoding search; see TranscodeBc1ToAstc4x4).
+        if (c.bc1_astc && bc1_astc_ok_ && IsBc1Format(nvn_format) && features_.textureCompressionASTC_LDR) {
+            VkFormatProperties p;
+            vkGetPhysicalDeviceFormatProperties(phys_, ConvertedFormat(nvn_format, BcTo::Astc, 4), &p);
+            const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+            if ((p.optimalTilingFeatures & need) == need) return BcTo::Astc;
+        }
         if (!features_.textureCompressionETC2 || !c.bc_etc2) return BcTo::Decoded;
         BcTo to = BcTo::Decoded;
         if (IsEtcEncodable(nvn_format)) to = BcTo::Etc2;
@@ -3730,6 +4045,8 @@ private:
                 LOGI(kTag, "NVN format %d (block-compressed) not supported by the GPU: %s on upload (Vulkan format %d)",
                      nvn_format,
                      to == BcTo::Decoded ? "decoded"
+                     : to == BcTo::Astc && IsBc1Format(nvn_format) && !dsr::GetRuntime().config.bc_astc
+                         ? "rewritten as ASTC 4x4 (bc1_astc, block for block)"
                      : to == BcTo::Astc  ? (AstcBlock() > 4 ? "re-encoded as ASTC (world textures at the astc_block size, "
                                                              "the HUD, text and small textures 4x4)"
                                                            : "re-encoded as ASTC 4x4")
@@ -3750,10 +4067,15 @@ private:
         if (!t.valid || t.tex.width <= 0 || t.tex.height <= 0) return nullptr;
         Image* img = FindImage(t);
         if (!img) img = Unpark(t);
-        if (!img) img = CreateImage(t, true);
+        if (!img) {
+            MsTimer tm(lw_.create_ms);
+            lw_.creates++;
+            img = CreateImage(t, true);
+        }
         if (!img) return nullptr;
         if (upload && TakeFrame(*img, t)) return img;
         if (upload && !img->written && !img->uploaded) {
+            MsTimer tm(lw_.upload_ms);
             Upload(*img, t);
         } else if (upload && img->cpu_source && img->checked_in_list != list_counter_ &&
                    (list_counter_ >= img->next_check_list ||
@@ -3763,11 +4085,16 @@ private:
             img->checked_in_list = list_counter_;
             const bool big = size_t(img->width) * img->height >= 512 * 512;
             if (big) big_checks_++;
-            if (SampleHash(t) == img->sample_hash) {
+            const auto c0 = std::chrono::steady_clock::now();
+            const uint64_t sample = SampleHash(t);
+            lw_.check_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+            lw_.checks++;
+            if (sample == img->sample_hash) {
                 img->check_interval = std::min<uint32_t>(img->check_interval * 2, kMaxCheckInterval);
                 img->next_check_list = list_counter_ + img->check_interval;
             } else {
                 if (big) big_changes_++;
+                MsTimer tm(lw_.upload_ms);
                 Upload(*img, t);
                 if (++reuploads_ <= 8 || reuploads_ % 300 == 0)
                     LOGI(kTag, "texture %dx%d format %d changed in game memory: re-uploaded (%llu so far)", img->width,
@@ -4182,6 +4509,9 @@ private:
     uint64_t bc_disk_hits_ = 0;  // levels read back from the texture disk cache (tex_disk_cache.h)
     double bc_disk_ms_ = 0;      // time those reads took (they run on the render thread)
 
+    // BC1 to ASTC 4x4: a block-for-block rewrite (TranscodeBc1ToAstc4x4) about as fast as a plain decode, so it is
+    // neither cached (memory or disk) nor deferred to the background with a quick preview.
+    static bool DirectBc1(const BcJob& j) { return j.kind == BcKind::BC1 && j.to == BcTo::Astc && AstcBlockDim(j.astc) == 4; }
     // Converts rows [k.row0, k.row0 + k.rows) of one slice of job `j` (quick: the preview encode).
     static void ConvertTask(const BcJob& j, const BcTask& k, bool quick) {
         thread_local std::vector<uint8_t> rgba;
@@ -4207,6 +4537,11 @@ private:
                     EncodeEtc2Rgba8(out + size_t(k.row0) * size_t(bxn) * 16, rgba.data(), j.w, hh, 1, quick);
                 break;
             case BcTo::Astc:
+                if (DirectBc1(j)) {  // BC1 at 4x4: rewritten block for block
+                    TranscodeBc1ToAstc4x4(out + size_t(k.row0) * size_t(bxn) * 16, blocks, j.bx, bxn, (hh + 3) / 4,
+                                          j.punch);
+                    break;
+                }
                 rgba.resize(size_t(j.w) * size_t(hh) * 4);
                 BcDecode(j.kind, blocks, j.bx, k.rows, rgba.data(), j.w, hh);
                 EncodeAstc(out + size_t(y0 / ab) * size_t(abx) * 16, rgba.data(), j.w, hh, 1, ab, quick);
@@ -4274,6 +4609,8 @@ private:
         }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         bc_convert_ms_ += ms;
+        lw_.convert_ms += ms;
+        lw_.convert_levels += bc_jobs_.size();
         static int logged = 0;
         if (ms > 30 && logged++ < 20)
             LOGI(kTag, "texture conversion: %zu levels in %zu tasks, %.1f ms (%d workers + render thread)%s",
@@ -4539,7 +4876,7 @@ private:
                               int(l.row_bytes / std::max(1, fi.bytes_per_block)), int(l.rows), w, h, l.depth,
                               stream_ptr_ + off, out_bytes, 0, img.astc_block};
                     bool cached = false;
-                    if (img.bc_to != BcTo::Decoded) {
+                    if (img.bc_to != BcTo::Decoded && !DirectBc1(job)) {
                         job.key = HashStep(Fnv(blocks, n), uint64_t(img.nvn_format) << 48 ^ uint64_t(w) << 24 ^
                                                                uint64_t(h) ^ uint64_t(l.depth) << 40 ^
                                                                uint64_t(img.bc_to) << 56 ^ uint64_t(img.astc_block) << 60) | 1;
@@ -4590,7 +4927,8 @@ private:
         bool deferred = false;
         if (img.bc_to != BcTo::Decoded && !bc_jobs_.empty() && !capture_active_) {
             size_t texels = 0;
-            for (const BcJob& j : bc_jobs_) texels += size_t(j.w) * size_t(j.h) * size_t(j.depth);
+            for (const BcJob& j : bc_jobs_)
+                if (!DirectBc1(j)) texels += size_t(j.w) * size_t(j.h) * size_t(j.depth);
             if (texels >= kBgTexels) {
                 DeferBcJobs(img, regions);
                 deferred = true;
@@ -5144,35 +5482,83 @@ private:
     // Silent GPU fault: some drivers (MediaTek's Mali driver, "MTK_SUPPRESS_DEVICE_LOST") never report a lost device.
     // After a GPU fault (logcat: "GROUP_ERROR_FATAL") they rebuild the queue themselves; fences still signal and frames
     // still "present", but the GPU no longer runs what is submitted: the picture freezes while the game goes on
-    // (Infinix X6871 log: GPU busy 15.5 s per 10 s, then 4 ms). Seen here: submissions with many draws that take no
-    // GPU time (their timestamps are missing or a few microseconds apart). Once the GPU has given real timings for
-    // this renderer, 60 such submissions in a row over at least 2 s are handled as a lost GPU (the renderer restarts).
+    // (Infinix X6871 log: GPU busy 15.5 s per 10 s, then 4 ms).
+    // The evidence: every submission ends by having the GPU write a marker (vkCmdFillBuffer into progress_buf_,
+    // host-visible). A submission whose fence signalled but whose marker was never written did not run. Timestamps
+    // alone are not evidence: the Mali-G610 driver 54.1 (Infinix X6871, 12-02 08:32 log) read 0 for 654 submissions
+    // while 59 frames a second reached the screen, and a renderer was restarted for that (08:17 log). Without the
+    // marker buffer (it could not be made), zero timestamps are the fallback evidence, as before. Once this renderer
+    // has shown the GPU running work, 60 not-run submissions in a row over at least 2 s are handled as a lost GPU.
+    VkBuffer progress_buf_ = VK_NULL_HANDLE;
+    VkDeviceMemory progress_mem_ = VK_NULL_HANDLE;
+    volatile uint32_t* progress_ptr_ = nullptr;
+    uint32_t progress_seq_ = 0;  // recorder thread
+    void CreateProgressBuffer() {
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = 4 * 16;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (vkCreateBuffer(device_, &bci, nullptr, &progress_buf_) != VK_SUCCESS) {
+            progress_buf_ = VK_NULL_HANDLE;
+            return;
+        }
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(device_, progress_buf_, &req);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex =
+            FindMemory(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        void* p = nullptr;
+        const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if ((mem_props_.memoryTypes[ai.memoryTypeIndex].propertyFlags & host) != host || vkAllocateMemory(device_, &ai, nullptr, &progress_mem_) != VK_SUCCESS ||
+            vkBindBufferMemory(device_, progress_buf_, progress_mem_, 0) != VK_SUCCESS ||
+            vkMapMemory(device_, progress_mem_, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS || !p) {
+            if (progress_mem_) vkFreeMemory(device_, progress_mem_, nullptr);
+            vkDestroyBuffer(device_, progress_buf_, nullptr);
+            progress_buf_ = VK_NULL_HANDLE;
+            progress_mem_ = VK_NULL_HANDLE;
+            LOGW(kTag, "GPU progress markers unavailable: silent GPU faults judged by timestamps alone");
+            return;
+        }
+        memset(p, 0, size_t(bci.size));
+        progress_ptr_ = static_cast<volatile uint32_t*>(p);
+    }
     uint64_t gpu_good_timings_ = 0, slot_draw_mark_ = 0;
     int gpu_empty_run_ = 0;
     std::chrono::steady_clock::time_point gpu_empty_since_{};
-    uint64_t gpu_empty_total_ = 0;
+    uint64_t gpu_empty_total_ = 0, gpu_zero_but_ran_ = 0;
     void CheckSilentFault(const Slot& sl, double ms) {
         if (sl.draws < 50) return;  // too little work to tell
-        if (ms >= 0.02) {
+        // -1: no marker to check; 1: the GPU wrote this submission's marker; 0: it did not.
+        int marker = -1;
+        if (progress_ptr_ && sl.marker) {
+            const size_t i = size_t(&sl - slots_);
+            marker = i < size_t(kSlots) && progress_ptr_[i] == sl.marker ? 1 : 0;
+        }
+        const bool ran = marker == 1 || (marker < 0 && ms >= 0.02);
+        if (ran) {
+            if (ms < 0.02 && gpu_zero_but_ran_++ < 3)
+                LOGI(kTag, "a submission of %llu draws read %.3f ms of GPU time but the GPU ran it (its progress "
+                           "marker was written): this driver's timestamps are unreliable, not a fault",
+                     (unsigned long long)sl.draws, ms);
             gpu_good_timings_++;
             gpu_empty_run_ = 0;
             return;
         }
         gpu_empty_total_++;
-        if (gpu_good_timings_ < 100) return;  // timestamps never worked on this renderer: no judgement
+        if (gpu_good_timings_ < 100) return;  // this renderer never showed the GPU running work: no judgement
         const auto now = std::chrono::steady_clock::now();
         if (gpu_empty_run_++ == 0) {
             gpu_empty_since_ = now;
-            LOGW(kTag, "a submission of %llu draws took no GPU time (%.3f ms): watching for a silent GPU fault",
-                 (unsigned long long)sl.draws, ms);
+            LOGW(kTag, "a submission of %llu draws %s: watching for a silent GPU fault", (unsigned long long)sl.draws,
+                 marker == 0 ? "finished without the GPU writing its progress marker" : "took no GPU time");
         }
         if (gpu_empty_run_ >= 60 && now - gpu_empty_since_ >= std::chrono::seconds(2)) {
             int expected = 0;
             if (lost_.compare_exchange_strong(expected, kLostSilent))
-                LOGW(kTag, "the GPU has run none of the last %d submissions (%.1f s; the driver hides the fault): "
+                LOGW(kTag, "the GPU has run none of the last %d submissions (%.1f s; %s; the driver hides the fault): "
                            "handled as a lost GPU (the renderer restarts)",
-                     gpu_empty_run_,
-                     std::chrono::duration<double>(now - gpu_empty_since_).count());
+                     gpu_empty_run_, std::chrono::duration<double>(now - gpu_empty_since_).count(),
+                     marker == 0 ? "their progress markers were never written" : "no GPU time");
         }
     }
     // split_submit 2 (automatic): splitting a list lets the GPU start while the CPU is still translating the rest,
@@ -5267,6 +5653,11 @@ private:
     }
     void SubmitSlot(int i, VkSemaphore wait, VkSemaphore signal) {
         Slot& sl = slots_[i];
+        // The GPU writes the submission's marker last (no render pass is open here): proof that it ran it.
+        if (progress_buf_) {
+            sl.marker = ++progress_seq_;
+            vkCmdFillBuffer(cmd_, progress_buf_, VkDeviceSize(i) * 4, 4, sl.marker);
+        }
         if (sl.ts) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sl.ts, 1);
         vkEndCommandBuffer(cmd_);
         VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -5392,7 +5783,7 @@ private:
         if (Lost()) return;  // nothing finishes any more (a hung GPU would take the full timeout every time)
         const auto start = std::chrono::steady_clock::now();
         for (int attempt = 0;; attempt++) {
-            const VkResult r = vkWaitForFences(device_, 1, &sl.fence, VK_TRUE, 5000000000ull);
+            const VkResult r = vkWaitForFences(device_, 1, &sl.fence, VK_TRUE, 1000000000ull);
             if (r == VK_SUCCESS) return;
             fence_retries_++;
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -5409,12 +5800,16 @@ private:
                 if (vkGetFenceStatus(device_, sl.fence) == VK_SUCCESS) return;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
-            // No frame takes seconds on the GPU: one that has not finished in 10 s is a hung GPU, handled like a
-            // lost one (the renderer restarts) instead of the game waiting on it for good.
-            if (ms > 10000.0) {
+            // No frame takes seconds on the GPU: one that has not finished in 3 s is a hung GPU, handled like a
+            // lost one (the renderer restarts) instead of the game waiting on it for good. It was 10 s: a hung GPU
+            // also stalls the app's own Android windows (the touch overlay, notices: HWUI waits on GPU fences, the
+            // UI thread with it), and Android ends an app whose UI thread leaves touches unanswered for 5 s ("not
+            // responding": Infinix X6871 log 12-02 08:32, "Skipped 610 frames", killed 15 s after the hang began).
+            if (ms > 3000.0) {
                 int expected = 0;
                 if (lost_.compare_exchange_strong(expected, kLostHung))
-                    LOGW(kTag, "the GPU has not finished a frame in 10 s: handled as a lost GPU (the renderer restarts)");
+                    LOGW(kTag, "the GPU has not finished a frame in %.1f s: handled as a lost GPU (the renderer restarts)",
+                         ms / 1000.0);
                 return;
             }
         }
@@ -5552,6 +5947,9 @@ private:
         });
     }
     void Transition(Image& img, VkImageLayout to) {
+        // Sampled, copied, cleared by a command...: anything but a pass on it reads (or may read) the depth left.
+        if (img.store_key && to != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL && !img.clear_pending)
+            DepthStoreUsed(img, true);
         if (img.clear_pending) FlushClear(img);
         if (img.layout == to) return;
         RawBarrier(img.image, img.aspect, img.layout, to, uint32_t(img.levels), uint32_t(img.layers));
@@ -5607,6 +6005,10 @@ private:
     // ======================================================================================================
     // Performs a deferred clear (outside a render pass).
     void FlushClear(Image& img, int why = 0) {
+        // depth_discard: a clear of the whole image (every aspect; one level and layer) overwrites the depth the last
+        // pass left without reading it (the game clears its main depth buffer this way about once a frame).
+        if (img.store_key)
+            DepthStoreUsed(img, !(img.clear_aspect == img.aspect && img.levels == 1 && img.layers == 1));
         img.clear_pending = false;
         // Predicts the next clear of this image: done early (EarlyClear) only if this one cost a pass. A clear done
         // separately with no pass open costs nothing extra, and predicting from it made the prediction stick: the
@@ -6122,6 +6524,73 @@ private:
     }
     bool load_skip_ = true;
     uint64_t loads_skipped_ = 0;
+    // ---- depth_discard: depth not stored when nothing reads it --------------------------------------------------
+    // A pass stores its depth when it ends (on a tile-based GPU: every tile written out, 3.7 MB at 1280x720 D24S8).
+    // Often nothing reads it: the next pass on the image clears it. Whether one does is only known at that next use,
+    // long after the pass's store op was recorded, so it is learned: each pass on a depth image is a slot (the image,
+    // and which of its passes this frame); a slot whose depth went unread 30 frames in a row is not stored. A slot
+    // whose dropped depth turns out to be read (a sample, a copy, a pass that loads it) is stored from then on
+    // (that frame's depth there was lost: at most one wrong frame per slot).
+    struct DepthSlot {
+        uint32_t unneeded_run = 0;
+        uint32_t misses = 0;  // dropped, then read after all: each one doubles the run needed (30, 60, ...)
+        bool never = false;   // after 4 of them
+    };
+    std::unordered_map<uint64_t, DepthSlot> depth_slots_;
+    std::unordered_map<uint64_t, uint32_t> depth_pass_ord_;  // image serial -> its passes this frame (not resumed ones)
+    std::unordered_map<uint64_t, uint32_t> depth_pass_seg_;  // image serial -> part of its current pass (splits)
+    bool begin_resumed_ = false;  // the pass being started continues the one just split
+    uint64_t depth_stores_ = 0, depth_unneeded_ = 0, depth_dropped_ = 0, depth_mispredicted_ = 0;
+    double depth_dropped_mb_ = 0, depth_unneeded_mb_ = 0;
+    static double DepthMb(const Image& img) { return double(img.width) * img.height * 4.0 / (1024.0 * 1024.0); }
+    void DepthStoreUsed(Image& img, bool needed) {
+        DepthSlot& sl = depth_slots_[img.store_key];
+        if (needed) {
+            if (img.store_dropped) {
+                depth_mispredicted_++;
+                // Often a one-off (the frame's passes change at a load or a menu): stored again for a while, for
+                // good after the 4th time (Thor log: the main depth's drop stopped for the whole run by one at the
+                // first load).
+                sl.never = ++sl.misses >= 4;
+                LOGW(kTag, "depth_discard: the depth of a %dx%d pass was not stored but then read: that pass stores it "
+                           "%s", img.width, img.height, sl.never ? "from now on" : "again for a while");
+            }
+            sl.unneeded_run = 0;
+        } else {
+            if (sl.unneeded_run < 1000000) sl.unneeded_run++;
+            depth_unneeded_++;
+            depth_unneeded_mb_ += DepthMb(img);
+        }
+        img.store_key = 0;
+        img.store_dropped = false;
+    }
+    VkAttachmentStoreOp DepthStoreOp(Image& depth) {
+        // The pass's identity: which of this image's passes this frame (passes resumed after a split not counted,
+        // so a split elsewhere does not renumber the rest), and which part of it (0, or the part after the n-th
+        // split: only the last part's depth can go unread).
+        uint32_t& n = depth_pass_ord_[depth.serial];
+        uint32_t& seg = depth_pass_seg_[depth.serial];
+        if (begin_resumed_ && n) {
+            seg = std::min<uint32_t>(seg + 1, 255);
+        } else {
+            n++;
+            seg = 0;
+        }
+        const uint32_t ord = std::min<uint32_t>(n - 1, 255);
+        const uint64_t key = ((depth.serial << 16) | (uint64_t(ord) << 8) | seg) + 1;
+        depth.store_key = key;
+        depth.store_dropped = false;
+        depth_stores_++;
+        if (!dsr::GetRuntime().config.depth_discard || capture_active_ || depth.depth_exported)
+            return VK_ATTACHMENT_STORE_OP_STORE;
+        auto it = depth_slots_.find(key);
+        if (it == depth_slots_.end() || it->second.never || it->second.unneeded_run < (30u << (2 * it->second.misses)))
+            return VK_ATTACHMENT_STORE_OP_STORE;
+        depth.store_dropped = true;
+        depth_dropped_++;
+        depth_dropped_mb_ += DepthMb(depth);
+        return VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    }
 
     bool EnsureRendering(const std::vector<Image*>& colors, Image* depth, VkExtent2D* extent) {
         std::vector<uint64_t>& key = scratch_rendering_key_;
@@ -6155,13 +6624,15 @@ private:
         if (rendering_ && key == rendering_key_) return true;
         // A pass that starts again on the targets of the pass ended last, by something other than a change of
         // targets: split (its tiles stored, then loaded again). Counted by what ended it.
-        if (!rendering_ && key == ended_key_ && ended_line_) resumed_passes_[ended_line_]++;
+        begin_resumed_ = !rendering_ && key == ended_key_ && ended_line_;
+        if (begin_resumed_) resumed_passes_[ended_line_]++;
         EndRendering();
         ended_line_ = 0;
         // Work done between passes (and the copies / clears recorded since the last pass started) is its own
         // interval when there is any, not part of the previous pass's time.
         if (!late_depth_q_.empty() || !early_clears_.empty()) ProfStamp("between passes");
         FlushLateDepth();
+        EarlyDepthCopy(depth);
         FlushEarlyClears(&colors, depth);
         ProfMark(colors, depth, w, h);
         if (depth && depth->depth_exported && dsr::GetRuntime().config.lrz_workaround) LrzTouch(*depth);
@@ -6274,6 +6745,9 @@ private:
                 da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
                 da.clearValue = depth->clear_value;
             }
+            // depth_discard: the depth the last pass on this image left: needed if this pass loads it.
+            if (depth->store_key) DepthStoreUsed(*depth, da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
+            da.storeOp = DepthStoreOp(*depth);
             NoteWritten(depth);
             depth->written = true;
             depth->cpu_source = false;
@@ -6310,7 +6784,13 @@ private:
     // ======================================================================================================
     // shaders, layouts, pipelines
     // ======================================================================================================
-    Shader* GetShader(const ShaderCode& code, const shader::TranslateOptions& opt) {
+    // The Vulkan shader for a game shader and translation options. Translated shaders are kept on disk
+    // (shader::DiskCache): from the second session on they are loaded instead of translated. A new one is
+    // translated on the render thread, or with `async` (async_pipelines) on a pipeline compiler thread: the
+    // returned shader is then not ok yet and has a `job` (the draw is skipped, or waits: see Draw), and a later
+    // call takes the finished translation. Translating on the render thread took 13-22 ms of a frame whenever new
+    // effects came into view (Thor 16:27 log).
+    Shader* GetShader(const ShaderCode& code, const shader::TranslateOptions& opt, bool async = false) {
         const uint32_t parts[7] = {uint32_t(code.hash), uint32_t(code.hash >> 32), opt.int_attrib_mask,
                                    opt.signed_attrib_mask, uint32_t(opt.gl_depth_range),
                                    uint32_t(opt.alpha_func) | (opt.debug_outputs ? 0x100u : 0u) |
@@ -6322,16 +6802,81 @@ private:
         std::vector<uint32_t> key(parts, parts + 7);
         auto it = shaders_.find(key);
         if (it != shaders_.end()) {
-            shaders_fast_.Insert(fk.h, &it->second);
-            return &it->second;
+            Shader& s = it->second;
+            if (s.job) {
+                if (!s.job->done.load(std::memory_order_acquire)) return &s;
+                FinishShader(code, s);
+            }
+            shaders_fast_.Insert(fk.h, &s);
+            return &s;
         }
         Shader& s = shaders_[key];
-        shader::TranslateResult r = shader::Translate(code.code.data(), code.code.size(), opt);
+        memcpy(s.disk_key.w, parts, sizeof(parts));
+        s.cacheable = !opt.debug_outputs;
+        shader::TranslateResult r;
+        if (s.cacheable && shader::DiskCache().Find(s.disk_key, &r)) {
+            shaders_from_disk_++;
+            MakeModule(code, s, r);
+            shaders_fast_.Insert(fk.h, &s);
+            return &s;
+        }
+        if (async) {
+            auto job = std::make_shared<XlateJob>();
+            job->code = code.code;
+            job->opt = opt;
+            {
+                std::lock_guard<std::mutex> lk(compile_mutex_);
+                xlate_queue_.push_back(job);
+            }
+            StartCompilers();
+            compile_cv_.notify_one();
+            s.job = job;
+            // A short one is used this frame.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(1000);
+            while (!job->done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            if (!job->done.load(std::memory_order_acquire)) {
+                shaders_async_++;
+                return &s;
+            }
+            FinishShader(code, s);
+            shaders_fast_.Insert(fk.h, &s);
+            return &s;
+        }
+        const auto tr0 = std::chrono::steady_clock::now();
+        r = shader::Translate(code.code.data(), code.code.size(), opt);
+        translate_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
+        if (s.cacheable) shader::DiskCache().Add(s.disk_key, r);
+        MakeModule(code, s, r);
+        if (s.ok) shaders_fast_.Insert(fk.h, &s);
+        return &s;
+    }
+    // A background translation finished: its module.
+    void FinishShader(const ShaderCode& code, Shader& s) {
+        std::shared_ptr<XlateJob> job = std::move(s.job);
+        s.job.reset();
+        xlate_ms_ += job->ms;
+        if (s.cacheable) shader::DiskCache().Add(s.disk_key, job->result);
+        MakeModule(code, s, job->result);
+    }
+    // Waits for a background translation (a draw that cannot be skipped).
+    void WaitShader(const ShaderCode& code, Shader& s) {
+        if (!s.job) return;
+        while (!s.job->done.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        FinishShader(code, s);
+    }
+    static void RunXlate(XlateJob& j) {
+        const auto t0 = std::chrono::steady_clock::now();
+        j.result = shader::Translate(j.code.data(), j.code.size(), j.opt);
+        j.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        j.done.store(true, std::memory_order_release);
+    }
+    void MakeModule(const ShaderCode& code, Shader& s, const shader::TranslateResult& r) {
         if (!r.ok) {
             s.error = r.error;
             if (shader_failures_logged_++ < 24)
                 LOGW(kTag, "shader %016llx not translated: %s", (unsigned long long)code.hash, r.error.c_str());
-            return &s;
+            return;
         }
         VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         ci.codeSize = r.spirv.size() * 4;
@@ -6339,16 +6884,21 @@ private:
         if (vkCreateShaderModule(device_, &ci, nullptr, &s.module) != VK_SUCCESS) {
             s.error = "vkCreateShaderModule failed";
             LogOnce("module", "vkCreateShaderModule failed for shader %016llx", (unsigned long long)code.hash);
-            return &s;
+            return;
         }
         s.info = r.info;
         s.ok = true;
         if (++shaders_translated_ <= 8 || shaders_translated_ % 100 == 0)
-            LOGI(kTag, "translated %s shader %016llx (%u instructions); %d so far",
+            LOGI(kTag, "shader %s %016llx ready (%u instructions); %d so far (%llu loaded from the disk cache)",
                  r.info.stage == shader::Stage::Vertex ? "vertex" : "pixel", (unsigned long long)code.hash,
-                 r.info.instruction_count, shaders_translated_);
-        return &s;
+                 r.info.instruction_count, shaders_translated_, (unsigned long long)shaders_from_disk_total_());
     }
+    uint64_t shaders_from_disk_ = 0, shaders_async_ = 0, shader_waits_ = 0, shader_skips_ = 0;
+    uint64_t shaders_from_disk_all_ = 0;
+    uint64_t shaders_from_disk_total_() const { return shaders_from_disk_all_ + shaders_from_disk_; }
+    double xlate_ms_ = 0;  // background translation time (reported)
+    std::deque<std::shared_ptr<XlateJob>> xlate_queue_;  // under compile_mutex_
+    std::atomic<bool> shader_cache_saving_{false};
 
     // Uniform buffers of a stage are bound with dynamic offsets (so descriptor sets do not depend on where this
     // draw's uniform data landed in the stream, and are shared between draws) when the device allows that many.
@@ -6491,7 +7041,31 @@ private:
             snap = CreateImage(snap_ref);
         if (!snap) return nullptr;
         auto& gen = snapshot_gen_[snap_ref.addr];
+        EarlyDepth* ed = nullptr;
+        if (auto e = early_depth_.find(depth.serial); e != early_depth_.end()) ed = &e->second;
+        if (ed && ed->armed) {
+            ed->armed = false;
+            if (gen == depth_gen_ + 1) {  // nothing wrote depth since the copy at the pass start: it is current
+                early_depth_hits_++;
+                ed->miss_run = 0;
+                ed->frame = present_count_;  // still needed
+            } else if (++ed->miss_run >= 120) {
+                ed->off_until = present_count_ + 1800;  // depth always written in between here: rest ~30-60 s
+                ed->miss_run = 0;
+            }
+        }
+        if (gen != depth_gen_ + 1 && rendering_ && InOpenPass(&depth) && !capture_active_) {
+            // About to split the open pass for a copy: copy at the start of this pass next frame instead (exact
+            // when nothing writes depth before this point; checked by depth_gen_ above).
+            const uint32_t ord = depth_pass_ord_[depth.serial];
+            EarlyDepth& e = early_depth_[depth.serial];
+            e.ord = ord ? ord - 1 : 0;
+            e.snap = snap_ref.addr;
+            e.snap_serial = snap->serial;
+            e.frame = present_count_;
+        }
         if (gen != depth_gen_ + 1) {
+            if (rendering_ && InOpenPass(&depth)) depth_snapshot_splits_++;
             // late_depth: the depth buffer is in the open pass (a copy now splits it: its tiles stored, copied and
             // loaded again, about once a frame). Shaders read the copy taken when that pass ends (last frame's
             // depth, the first time in a frame) and the copy is made then (FlushLateDepth).
@@ -6502,6 +7076,7 @@ private:
                 if (!queued && late_depth_q_.size() < 8)
                     late_depth_q_.push_back({depth.addr, depth.serial, snap_ref.addr, snap->serial});
                 late_depth_reads_++;
+                depth_snapshot_splits_--;  // not split: last frame's copy read
                 return snap;
             }
             EndRendering();
@@ -6549,6 +7124,43 @@ private:
     bool late_depth_ = false;
     std::vector<LateDepth> late_depth_q_;
     uint64_t late_depth_reads_ = 0, late_depth_copies_ = 0;
+    // Early depth copy: a shader reading the depth buffer of the open pass (soft particles, fog) needs a copy of it,
+    // and a copy splits the pass (on tile-based GPUs every tile of colour and depth stored, then loaded again; Mali
+    // G68 log: about once a frame). When nothing writes depth in that pass before the read (the depth-only pass
+    // before it laid it down), the depth then is what it was when the pass started: copied there, between passes,
+    // where it splits nothing. Learned per depth image (which of its passes this frame needed the copy); used only
+    // when depth_gen_ shows no depth write since (else the pass splits as before).
+    struct EarlyDepth {
+        uint32_t ord = 0;
+        uint64_t snap = 0, snap_serial = 0, frame = 0, off_until = 0;
+        uint32_t miss_run = 0;
+        bool armed = false;
+    };
+    std::unordered_map<uint64_t, EarlyDepth> early_depth_;  // depth image serial ->
+    uint64_t present_count_ = 0;  // frames presented (early depth copies: what was needed lately)
+    uint64_t early_depth_copies_ = 0, early_depth_hits_ = 0, depth_snapshot_splits_ = 0;
+    void EarlyDepthCopy(Image* depth) {
+        if (!depth || capture_active_ || rendering_ || !dsr::GetRuntime().config.early_depth) return;
+        auto it = early_depth_.find(depth->serial);
+        if (it == early_depth_.end()) return;
+        EarlyDepth& e = it->second;
+        if (present_count_ < e.off_until || present_count_ > e.frame + 120) return;  // resting, or not needed lately
+        auto ord = depth_pass_ord_.find(depth->serial);
+        if ((ord == depth_pass_ord_.end() ? 0u : ord->second) != e.ord) return;  // not the pass that needs it
+        if (depth->clear_pending || !depth->written) return;  // the pass starts from a clear: not this depth
+        auto sn = images_.find(e.snap);
+        if (sn == images_.end() || sn->second.serial != e.snap_serial || sn->second.width != depth->width ||
+            sn->second.height != depth->height || sn->second.vk_format != depth->vk_format)
+            return;
+        Image& snap = sn->second;
+        CopyImage(*depth, CopyRegion{}, snap, CopyRegion{}, 0);
+        snap.written = true;
+        snapshot_gen_[e.snap] = depth_gen_ + 1;
+        Transition(*depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        Transition(snap, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        e.armed = true;
+        early_depth_copies_++;
+    }
     void FlushLateDepth() {
         if (late_depth_q_.empty() || rendering_) return;
         for (const LateDepth& l : late_depth_q_) {
@@ -6641,6 +7253,7 @@ private:
     static constexpr const char* kPhaseNames[7] = {"setup", "targets", "textures", "uniforms", "vertices",
                                                    "pipeline", "pass+queue"};
     double phase_ms_[7] = {};
+    double translate_ms_ = 0;  // shader translation on the render thread (GetShader), all time
     std::chrono::steady_clock::time_point phase_t_;
     bool phase_timing_ = false;  // one draw in 8 is timed (7 clock reads per draw showed up in profiles)
     void Phase(int finished) {
@@ -6754,9 +7367,28 @@ private:
             if (bloom_skipped_++ == 0) LOGI(kTag, "lighter post-processing: bloom passes not drawn");
             return;
         }
-        Shader* vs = GetShader(*st_.program[0], vopt);
+        const bool async_xlate = dsr::GetRuntime().config.async_pipelines;
+        Shader* vs = GetShader(*st_.program[0], vopt, async_xlate);
         // No pixel program: a depth-only pass (shadow maps, depth prepass). Draw with the vertex stage only.
-        Shader* fs = st_.program[1] ? GetShader(*st_.program[1], fopt) : &no_fragment_;
+        Shader* fs = st_.program[1] ? GetShader(*st_.program[1], fopt, async_xlate) : &no_fragment_;
+        if (vs->job || (st_.program[1] && fs->job)) {
+            // Still translating in the background: skipped like a draw whose pipeline is compiling (it appears a
+            // frame or two later), except a draw into a target not drawn into in the last 2 lists (drawn once
+            // into a texture the game keeps, like the player's face): that one waits.
+            bool one_shot = false;
+            for (int i = 0; i < st_.num_rt && size_t(i) < st_.rts.size() && !one_shot; i++)
+                if (Image* img = GetImage(st_.rts[size_t(i)], false); img && img->attached_list + 2 < list_counter_)
+                    one_shot = true;
+            if (!one_shot && st_.num_rt == 0 && st_.rts.size() > 0)
+                if (Image* img = GetImage(st_.rts[0], false); img && img->attached_list + 2 < list_counter_) one_shot = true;
+            if (!one_shot) {
+                shader_skips_++;
+                return;
+            }
+            shader_waits_++;
+            if (vs->job) WaitShader(*st_.program[0], *vs);
+            if (st_.program[1] && fs->job) WaitShader(*st_.program[1], *fs);
+        }
         if (!vs->ok || (st_.program[1] && !fs->ok)) return Skip("shader not translated");
 
         VertexInput& vin = scratch_vin_;
@@ -7003,6 +7635,7 @@ private:
                     Image* copy = SampledCopy(*img, bt.texture);
                     if (copy) img = copy;
                 }
+                if (img->store_key) DepthStoreUsed(*img, true);  // read as a texture
                 if (depth == img) {
                     // Sampling the bound depth buffer (soft particles, fog): read a snapshot copy instead.
                     img = DepthSnapshot(*depth, st_.rts[size_t(st_.num_rt)]);
@@ -7475,6 +8108,7 @@ private:
         // the full width and 9/16 of it high on narrower ones, so the HUD keeps its shape and layout. Full-screen
         // quads (fades, dimming behind menus) still cover the whole frame.
         bool hud_boxed_now = false;
+        marker_fix_ = false;
         if (hud_box_w_ && int(dyn_extent.height) == dsr::GetRuntime().config.render_height &&
             int(dyn_extent.width) == dsr::GetRuntime().config.render_width && HudBoxed(p, vin)) {
             hud_boxed_now = true;
@@ -7508,6 +8142,21 @@ private:
             sc.offset = {il, it};
             sc.extent = {uint32_t(std::max(0, ir - il)), uint32_t(std::max(0, ib - it))};
             hud_draws_boxed_++;
+        } else if (marker_fix_) {
+            // A marker on the 3D world goes where the game puts it on the wide frame (its centre), at the HUD's own
+            // scale: stretched with the frame it was 1680/1280 as wide (a wide lock-on icon, enemy bars and damage
+            // numbers). The game's 2D projection maps layout x to vp.x + vp.width * x / 1280 (y likewise, flipped).
+            VkViewport& vp = d.dyn.vp;
+            const float kx = float(hud_box_w_) / 1280.0f, ky = float(hud_box_h_) / 720.0f;
+            const float X = vp.x + vp.width * marker_ax_ / 1280.0f;
+            const float Y = vp.y + vp.height - vp.height * marker_ay_ / 720.0f;
+            const float w = kx * 1280.0f * (vp.width < 0 ? -1.0f : 1.0f);
+            const float h = -ky * 720.0f * (vp.height < 0 ? 1.0f : -1.0f);
+            vp.x = X - w * marker_ax_ / 1280.0f;
+            vp.width = w;
+            vp.y = Y - h + h * marker_ay_ / 720.0f;
+            vp.height = h;
+            markers_reshaped_++;
         }
         // The player's HUD layout (settings hud_pos_*, "Edit HUD" in the settings menu): the zone a HUD draw is in
         // moves and grows by its viewport and scissor, in the frame's own size (the sharp image scaling follows).
@@ -8194,14 +8843,25 @@ private:
                 setpriority(PRIO_PROCESS, 0, 8);
                 for (;;) {
                     std::shared_ptr<PipelineJob> j;
+                    std::shared_ptr<XlateJob> x;
                     {
                         std::unique_lock<std::mutex> lk(compile_mutex_);
-                        compile_cv_.wait(lk, [&] { return !compile_queue_.empty() || quit_.load(); });
-                        if (compile_queue_.empty()) return;  // Abandon
-                        j = std::move(compile_queue_.front());
-                        compile_queue_.pop_front();
+                        compile_cv_.wait(lk, [&] {
+                            return !compile_queue_.empty() || !xlate_queue_.empty() || quit_.load();
+                        });
+                        // Translations first: the pipelines that need them come after.
+                        if (!xlate_queue_.empty()) {
+                            x = std::move(xlate_queue_.front());
+                            xlate_queue_.pop_front();
+                        } else if (!compile_queue_.empty()) {
+                            j = std::move(compile_queue_.front());
+                            compile_queue_.pop_front();
+                        } else {
+                            return;  // Abandon
+                        }
                     }
-                    BuildPipeline(*j);
+                    if (x) RunXlate(*x);
+                    else BuildPipeline(*j);
                 }
             });
         for (auto& t : compilers_) t.detach();
@@ -8461,6 +9121,7 @@ private:
         uint64_t edge_hash = 0;
         uint32_t stable = 0;
         uint32_t seg_gen = 0;  // the generation of its segment it was copied in (older: emptied since, see GeoAlloc)
+        bool stale = false;    // the full check (GeoCheckTick) found its copy differing: copied again on its next use
     };
     static constexpr int kGeoMaxSegs = 16;
     int geo_segs_ = 8;
@@ -8559,6 +9220,7 @@ private:
                 PrehashJob& j = prehash_jobs_[i];
                 j.hash = GuestRangeValid(uint64_t(uintptr_t(j.src)), j.size) ? GeoHash(j.src, j.size) : 0;
                 prehash_bytes_.fetch_add(j.size, std::memory_order_relaxed);
+                prehash_total_.fetch_add(j.size, std::memory_order_relaxed);
                 j.done.store(true, std::memory_order_release);
             }
             prehash_active_.fetch_sub(1);
@@ -8665,6 +9327,117 @@ private:
         geo_failed_ = true;
         return false;
     }
+    // Full checks of the large ranges (issue #85: map geometry missing up close until a restart, Realme X50).
+    // Ranges over kGeoFullHashMax are hashed from samples (both ends and 256 points): a new mesh streamed into part
+    // of a large buffer the game already draws from can fall between the samples, and its old copy is then drawn on.
+    // Write tracking (geo_watch) catches writes to watched ranges, but not before a range is armed nor on pages
+    // written too often to protect. A helper thread compares one large range at a time byte for byte with its copy
+    // (every 250 ms, round robin); a copy that differs while the samples still match is copied again on its next use,
+    // and counted and logged ("changed between its samples").
+    static constexpr size_t kGeoFullHashMax = 512u << 10;
+    std::vector<uint64_t> geo_large_;
+    std::unordered_set<uint64_t> geo_large_set_;
+    size_t geo_large_next_ = 0;
+    struct GeoCheckJob {
+        uint64_t key = 0, hash = 0;
+        const uint8_t* src = nullptr;
+        size_t size = 0;
+        VkDeviceSize off = 0;
+        uint32_t seg_gen = 0;
+        bool watched = false;
+        int result = 0;  // 0 same, 1 changed and the sampled hash notices, 2 changed between the samples, 3 skipped
+    };
+    GeoCheckJob geo_check_job_;
+    std::atomic<int> geo_check_state_{0};  // 0 idle, 1 queued, 2 running, 3 result ready
+    std::mutex geo_check_mutex_;
+    std::condition_variable geo_check_cv_;
+    bool geo_check_started_ = false;
+    std::chrono::steady_clock::time_point geo_check_last_{};
+    uint64_t geo_checks_ = 0, geo_check_bytes_ = 0, geo_check_missed_ = 0, geo_check_noticed_ = 0;
+    uint64_t geo_check_missed_total_ = 0;
+    void GeoCheckWorker() {
+        dsr::profiler::RegisterCurrentThread("dsr-geocheck");
+        if (dsr::platform::LightHelpers()) dsr::platform::UseSlowCores();
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(geo_check_mutex_);
+                geo_check_cv_.wait(lk, [&] { return geo_check_state_.load() == 1 || quit_.load(); });
+                if (quit_.load()) return;  // Abandon
+                geo_check_state_.store(2, std::memory_order_release);
+            }
+            GeoCheckJob& j = geo_check_job_;
+            if (!geo_ptr_ || !GuestRangeValid(uint64_t(uintptr_t(j.src)), j.size)) {
+                j.result = 3;
+            } else if (memcmp(j.src, geo_ptr_ + j.off, j.size) == 0) {
+                j.result = 0;
+            } else {
+                j.result = GeoHash(j.src, j.size) == j.hash ? 2 : 1;
+            }
+            geo_check_state_.store(3, std::memory_order_release);
+        }
+    }
+    // Render thread, at the start of a list: takes a finished check's result, queues the next one.
+    void GeoCheckTick() {
+        if (!geo_ptr_ || geo_large_.empty()) return;
+        int st = geo_check_state_.load(std::memory_order_acquire);
+        if (st == 3) {
+            const GeoCheckJob& j = geo_check_job_;
+            GeoEntry* it = geo_.Find(j.key);
+            // Still the copy that was compared (not copied again nor its segment emptied since).
+            if (j.result != 3 && it && it->off == j.off && it->seg_gen == j.seg_gen && it->src == j.src &&
+                GeoLive(*it)) {
+                geo_checks_++;
+                geo_check_bytes_ += j.size;
+                if (j.result == 1) geo_check_noticed_++;
+                if (j.result == 2) {
+                    it->stale = true;
+                    geo_check_missed_++;
+                    if (geo_check_missed_total_++ < 12)
+                        LOGW(kTag, "geometry range @%p (%.2f MB%s) changed between its samples: its copy was out of date "
+                                   "(drawn as it was: missing or wrong geometry); copied again",
+                             static_cast<const void*>(j.src), j.size / 1048576.0,
+                             j.watched ? ", watched for writes" : "");
+                }
+            }
+            geo_check_state_.store(0, std::memory_order_release);
+            st = 0;
+        }
+        if (st != 0) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - geo_check_last_ < std::chrono::milliseconds(250)) return;
+        geo_check_last_ = now;
+        for (int tries = 0; tries < 16 && !geo_large_.empty(); tries++) {
+            const size_t i = geo_large_next_++ % geo_large_.size();
+            const uint64_t key = geo_large_[i];
+            const GeoEntry* e = geo_.Find(key);
+            if (!e) {  // gone from the table: dropped from the list
+                geo_large_set_.erase(key);
+                geo_large_[i] = geo_large_.back();
+                geo_large_.pop_back();
+                continue;
+            }
+            if (e->changes >= 2 || !e->src || e->stale || !GeoLive(*e)) continue;
+            GeoCheckJob& j = geo_check_job_;
+            j.key = key;
+            j.hash = e->hash;
+            j.src = e->src;
+            j.size = e->size;
+            j.off = e->off;
+            j.seg_gen = e->seg_gen;
+            j.watched = e->watch != 0;
+            j.result = 0;
+            if (!geo_check_started_) {
+                geo_check_started_ = true;
+                std::thread([this] { GeoCheckWorker(); }).detach();
+            }
+            {
+                std::lock_guard<std::mutex> lk(geo_check_mutex_);
+                geo_check_state_.store(1, std::memory_order_release);
+            }
+            geo_check_cv_.notify_one();
+            return;
+        }
+    }
     static uint64_t GeoHash(const uint8_t* p, size_t n) {
         constexpr uint64_t K = 0x9E3779B97F4A7C15ull;
         auto mix = [](uint64_t h, uint64_t v) { return (h ^ v) * K; };
@@ -8673,7 +9446,7 @@ private:
         // Up to 512 KB: the whole range, four independent lanes (a single chain is latency bound). Per-frame
         // geometry (particles, effects) lives in ranges like these; sampling them missed partial rewrites and
         // left stale particle quads on screen (flickering squares). Most of this runs on the hash workers.
-        if (n <= (512u << 10)) {
+        if (n <= kGeoFullHashMax) {
             uint64_t a = h, b = h + 1, c = h + 2, d = h + 3;
             size_t i = 0;
             for (; i + 32 <= n; i += 32) {
@@ -8714,7 +9487,7 @@ private:
             return VK_WHOLE_SIZE;  // rewritten every frame or so: streamed with the list
         }
         // Its copy was in a segment emptied since: copied again below (as unchanged: not counted as a change).
-        const bool evicted = it && !GeoLive(*it);
+        const bool evicted = it && (!GeoLive(*it) || it->stale);
         if (evicted) {
             it->watch = 0;
             it->checked_list = 0;
@@ -8752,7 +9525,10 @@ private:
             h = prehash_jobs_[*pre].hash;
             prehash_used_++;
         } else {
+            const auto h0 = std::chrono::steady_clock::now();
             h = GeoHash(src, size);
+            lw_.hash_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - h0).count();
+            lw_.hash_bytes += size;
             geo_hashed_bytes_ += size;
             prehash_inline_++;
         }
@@ -8762,7 +9538,10 @@ private:
             const uint64_t epoch = os::WatchArm(src, size);
             it->stable = 0;  // not armed (too small for whole pages, pages written too often): tried again later
             if (epoch) {
+                const auto h0 = std::chrono::steady_clock::now();
                 h = GeoHash(src, size);
+                lw_.hash_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - h0).count();
+                lw_.hash_bytes += size;
                 geo_hashed_bytes_ += size;
                 if (h == it->hash) {
                     it->watch = epoch;
@@ -8794,13 +9573,19 @@ private:
             InvalidateBoundState();
         }
         geo_off_ = off + need;
-        CopyOut(geo_ptr_ + off, src, size);
+        {
+            MsTimer tm(lw_.copy_ms);
+            CopyOut(geo_ptr_ + off, src, size);
+        }
+        lw_.copy_bytes += size;
         geo_misses_++;
         geo_bytes_ += size;
         // A changed range gets new space (the old copy may still be read by frames in flight).
         GeoEntry e{h, off, changes, list_counter_ + 1, 1, geo_token_, src, size};
         e.seg_gen = geo_seg_gen_[geo_cur_seg_];
         geo_.Insert(key, e);
+        if (size > kGeoFullHashMax && geo_large_.size() < 16384 && geo_large_set_.insert(key).second)
+            geo_large_.push_back(key);
         return off;
     }
 
@@ -9148,17 +9933,19 @@ private:
         sharp_draws_ = sharp_restarts_ = sharp_dropped_ = 0;
         if (dsr::hud::Active()) {
             LOGI(kTag, "hud layout: last 10 s: %llu draws moved (zones tl %llu, tr %llu, bl %llu, br %llu, bc %llu seen); "
-                 "%llu markers on the 3D world (lock-on, enemy bars) left in place",
+                 "%llu markers on the 3D world (lock-on, enemy bars) left in place (%llu kept at the HUD's scale)",
                  (unsigned long long)hud_layout_draws_, (unsigned long long)hud_zone_draws_[0],
                  (unsigned long long)hud_zone_draws_[1], (unsigned long long)hud_zone_draws_[2],
                  (unsigned long long)hud_zone_draws_[3], (unsigned long long)hud_zone_draws_[4],
-                 (unsigned long long)std::exchange(world_markers_, 0));
+                 (unsigned long long)std::exchange(world_markers_, 0), (unsigned long long)std::exchange(markers_reshaped_, 0));
             LOGI(kTag, "hud layout: last 10 s: left where the game puts them: %llu unreadable, %llu in no zone, %llu after a "
-                 "full-screen draw; joined a zone by its box %llu, by the draw before it %llu; %llu draws split by zone",
+                 "menu or panel; joined a zone by its box %llu, by the draw before it %llu; %llu draws split by zone, %llu text "
+                 "lines kept whole",
                  (unsigned long long)hud_left_[0], (unsigned long long)hud_left_[1], (unsigned long long)hud_left_[2],
-                 (unsigned long long)hud_edge_joined_, (unsigned long long)hud_blind_joined_, (unsigned long long)hud_splits_);
+                 (unsigned long long)hud_edge_joined_, (unsigned long long)hud_blind_joined_, (unsigned long long)hud_splits_,
+                 (unsigned long long)hud_lines_whole_);
             hud_left_[0] = hud_left_[1] = hud_left_[2] = 0;
-            hud_edge_joined_ = hud_blind_joined_ = hud_splits_ = 0;
+            hud_edge_joined_ = hud_blind_joined_ = hud_splits_ = hud_lines_whole_ = 0;
             hud_layout_draws_ = 0;
             for (uint64_t& n : hud_zone_draws_) n = 0;
         }
@@ -9190,6 +9977,12 @@ private:
                  (unsigned long long)geo_drain_waits_, (unsigned long long)geo_compactions_);
             geo_drains_ = geo_drain_waits_ = geo_compactions_ = 0;
             geo_hits_ = geo_misses_ = geo_bytes_ = geo_volatile_ = 0;
+            if (geo_checks_)
+                LOGI(kTag, "geometry full checks (last 10 s): %llu large ranges compared with their copies (%.0f MB); "
+                           "%llu out of date while their samples matched (copied again), %llu changed and noticed",
+                     (unsigned long long)geo_checks_, geo_check_bytes_ / 1048576.0,
+                     (unsigned long long)geo_check_missed_, (unsigned long long)geo_check_noticed_);
+            geo_checks_ = geo_check_bytes_ = geo_check_missed_ = geo_check_noticed_ = 0;
             const uint64_t pre_bytes = prehash_bytes_.exchange(0);
             if (os::WatchEnabled()) {
                 const os::WatchStats ws = os::WatchTakeStats();
@@ -9226,6 +10019,13 @@ private:
             LOGI(kTag, "late_depth: %llu draws read the depth copied at a pass end, %llu copies made there",
                  (unsigned long long)late_depth_reads_, (unsigned long long)late_depth_copies_);
         late_depth_reads_ = late_depth_copies_ = 0;
+        if (depth_snapshot_splits_ || early_depth_copies_)
+            LOGI(kTag, "depth copies for shaders (last 10 s): %llu passes split for one, %llu copies made early at a pass "
+                       "start (%llu used: no split)%s",
+                 (unsigned long long)depth_snapshot_splits_, (unsigned long long)early_depth_copies_,
+                 (unsigned long long)early_depth_hits_, dsr::GetRuntime().config.early_depth ? "" : " (early_depth off)");
+        depth_snapshot_splits_ = early_depth_copies_ = early_depth_hits_ = 0;
+        if (early_depth_.size() > 256) early_depth_.clear();
         if (clears_early_ || clears_breaking_)
             LOGI(kTag, "separate clears: %llu done early at a pass boundary, %llu still ended an open pass",
                  (unsigned long long)clears_early_, (unsigned long long)clears_breaking_);
@@ -9249,6 +10049,17 @@ private:
             LOGI(kTag, "passes split and resumed on the same targets (stored and loaded again), by what ended them:%s",
                  top.c_str());
             resumed_passes_.clear();
+        }
+        if (depth_stores_) {
+            LOGI(kTag, "depth_discard (last 10 s): %llu depth stores, %llu went unread by what came next (%.0f MB); "
+                 "%llu not stored (%.0f MB of writes saved)%s, %llu read after all%s",
+                 (unsigned long long)depth_stores_, (unsigned long long)depth_unneeded_, depth_unneeded_mb_,
+                 (unsigned long long)depth_dropped_, depth_dropped_mb_,
+                 dsr::GetRuntime().config.depth_discard ? "" : " (depth_discard off)",
+                 (unsigned long long)depth_mispredicted_, depth_slots_.size() > 4096 ? ", slots reset" : "");
+            if (depth_slots_.size() > 4096) depth_slots_.clear();  // images come and go (areas)
+            depth_stores_ = depth_unneeded_ = depth_dropped_ = depth_mispredicted_ = 0;
+            depth_dropped_mb_ = depth_unneeded_mb_ = 0;
         }
         if (load_skip_ && loads_skipped_) {
             LOGI(kTag, "render target loads skipped (passes whose first draw overwrites them): %llu",
@@ -9302,6 +10113,16 @@ private:
         one_shot_waits_ = 0;
         desc_reused_ = 0;
         if (new_pipelines_) SavePipelineCache();
+        SaveShaderCache();
+        if (shaders_from_disk_ || shaders_async_ || shader_skips_ || shader_waits_) {
+            LOGI(kTag, "shaders: %llu loaded from the disk cache, %llu translated in the background (%.0f ms), %llu "
+                 "draws skipped while theirs translated, %llu waited for it (last 10 s)",
+                 (unsigned long long)shaders_from_disk_, (unsigned long long)shaders_async_, xlate_ms_,
+                 (unsigned long long)shader_skips_, (unsigned long long)shader_waits_);
+            shaders_from_disk_all_ += shaders_from_disk_;
+            shaders_from_disk_ = shaders_async_ = shader_skips_ = shader_waits_ = 0;
+            xlate_ms_ = 0;
+        }
         new_pipelines_ = 0;
         compile_ms_ = 0;
         fast_draws_ = 0;
@@ -9394,7 +10215,8 @@ private:
         }
     }
     VkRenderPass MakeRenderPass(const VkFormat* colors, uint32_t ncolors, VkFormat depth, VkFormat stencil_hint,
-                                const VkAttachmentLoadOp* color_load, VkAttachmentLoadOp depth_load) {
+                                const VkAttachmentLoadOp* color_load, VkAttachmentLoadOp depth_load,
+                                VkAttachmentStoreOp depth_store = VK_ATTACHMENT_STORE_OP_STORE) {
         std::vector<uint32_t> key;
         for (uint32_t i = 0; i < ncolors; i++) {
             key.push_back(uint32_t(colors[i]));
@@ -9403,6 +10225,7 @@ private:
         key.push_back(0xffffffffu);
         key.push_back(uint32_t(depth));
         key.push_back(uint32_t(depth_load));
+        key.push_back(uint32_t(depth_store));
         // The stencil hint decides the depth attachment's stencil load/store: two passes differing only in it need
         // two render passes (it was missing from the key; fix from PR #73 by Dann-os3d).
         key.push_back(uint32_t(stencil_hint));
@@ -9433,10 +10256,10 @@ private:
             a.format = depth;
             a.samples = VK_SAMPLE_COUNT_1_BIT;
             a.loadOp = depth_load;
-            a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            a.storeOp = depth_store;
             const bool stencil = stencil_hint != VK_FORMAT_UNDEFINED;
             a.stencilLoadOp = stencil ? depth_load : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-            a.stencilStoreOp = stencil ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            a.stencilStoreOp = stencil ? depth_store : VK_ATTACHMENT_STORE_OP_DONT_CARE;
             a.initialLayout = a.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             dref = {uint32_t(att.size()), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
             att.push_back(a);
@@ -9486,7 +10309,8 @@ private:
             views[nviews++] = bp.depth.imageView;
         }
         VkRenderPass rp = MakeRenderPass(colors, bp.count, dfmt, bp.has_stencil ? dfmt : VK_FORMAT_UNDEFINED, loads,
-                                         ds ? bp.depth.loadOp : VK_ATTACHMENT_LOAD_OP_LOAD);
+                                         ds ? bp.depth.loadOp : VK_ATTACHMENT_LOAD_OP_LOAD,
+                                         ds ? bp.depth.storeOp : VK_ATTACHMENT_STORE_OP_STORE);
         if (!rp) {
             LogOnce("framebuffer", "no render pass object");
             return;
@@ -9726,6 +10550,10 @@ private:
     float marker_x0_ = 0, marker_x1_ = 0, marker_y0_ = 0, marker_y1_ = 0;
     int marker_follow_ = 99;  // draws since the last enemy bar this frame (text right after it may belong to it)
     uint64_t world_markers_ = 0;
+    bool marker_fix_ = false;                  // this draw is a marker (set by WorldMarker, used by Draw)
+    float marker_ax_ = 0, marker_ay_ = 0;      // ... the point it is scaled around (layout units)
+    float bar_ax_ = 0, bar_ay_ = 0;            // the current enemy bar's centre
+    uint64_t markers_reshaped_ = 0;
     bool WorldMarker(const DrawParams& p, const VertexInput& vin, float x0, float x1, float y0, float y1) {
         if (marker_follow_ < 99) marker_follow_++;
         BoundTexture bt = st_.textures[1][0];
@@ -9735,6 +10563,19 @@ private:
             DrawBounds(p, vin, &u0, &u1, &v0, &v1, nullptr, 0, -1, 2)) {
             const bool lock_on = u0 >= 147.0f && u1 <= 187.0f && v0 >= 64.0f && v1 <= 141.0f;
             const bool enemy_bar = u0 >= 262.0f && u1 <= 319.0f && v0 >= 278.0f && v1 <= 298.0f;
+            // The shape fix (Draw) scales each marker around a point: its own centre, but for an enemy bar's
+            // pieces the centre of its back (the full-length piece, drawn first: v 293..297), so the narrower
+            // pieces stay lined up with its left end.
+            marker_ax_ = (x0 + x1) * 0.5f;
+            marker_ay_ = (y0 + y1) * 0.5f;
+            if (enemy_bar) {
+                if (v0 >= 292.0f || marker_follow_ > 3) {
+                    bar_ax_ = marker_ax_;
+                    bar_ay_ = marker_ay_;
+                }
+                marker_ax_ = bar_ax_;
+                marker_ay_ = bar_ay_;
+            }
             if (enemy_bar) {
                 marker_x0_ = x0;
                 marker_x1_ = x1;
@@ -9744,6 +10585,7 @@ private:
             }
             if (lock_on || enemy_bar) {
                 world_markers_++;
+                marker_fix_ = true;
                 return true;
             }
         }
@@ -9754,6 +10596,9 @@ private:
                 cy <= marker_y1_ + 20.0f) {
                 marker_follow_ = 0;
                 world_markers_++;
+                marker_ax_ = cx;
+                marker_ay_ = cy;
+                marker_fix_ = true;
                 return true;
             }
         }
@@ -9794,6 +10639,9 @@ private:
             hud_full_screen_++;
             hud_menu_seen_ = true;  // see HudGroupOf: the player's HUD layout leaves what is drawn after it alone
         }
+        // A band is not boxed, so HudGroupOf never sees it: the darkening behind dialogue and subtitles marks what
+        // follows (the subtitle line, its speaker's name) as not the player's HUD here.
+        if (band && HudMenuPanel(x0, x1, y0, y1, p.count, p, vin)) hud_menu_seen_ = true;
         return !full && !band;
     }
     // The zone (dsr::hud) of the game's 2D HUD draw being made, or -1 when it is not one the player can move: not a
@@ -9824,16 +10672,37 @@ private:
         // Lock-on icon, enemy health bars: on the 3D world, not part of the player's layout (with a box they
         // never get here: HudBoxed left them unboxed).
         if (!hud_box_w_ && WorldMarker(p, vin, x0, x1, y0, y1)) return -1;
-        if (HudMenuPanel(x0, x1, y0, y1, p.count)) {
+        if (HudMenuPanel(x0, x1, y0, y1, p.count, p, vin)) {
             hud_menu_seen_ = true;
             return -1;
         }
         if (hud_menu_seen_) {
-            HudLeftInPlace(2, "after a full-screen draw", vs_hash, p.count, x0, x1, y0, y1);
+            HudLeftInPlace(2, "after a menu or panel", vs_hash, p.count, x0, x1, y0, y1);
             return -1;
         }
         int how = -1;
-        const int g = hud_zones_.Classify(x0, x1, y0, y1, &how);
+        int g = hud_zones_.Classify(x0, x1, y0, y1, &how);
+        // The boss bar's end caps (its frame's left and right ends, ~80 wide) have their centres in the bottom
+        // corner zones, outside the bar's strip, and went with the item slots / souls (Thor 15:33 capture): a piece
+        // drawn right after a bottom-centre draw, level with it and touching it, goes with it.
+        if (hud_bc_age_ < 99) hud_bc_age_++;
+        if ((g == 2 || g == 3) && hud_bc_age_ <= 4) {
+            const float cy = (y0 + y1) * 0.5f;
+            if (cy >= hud_bc_y0_ - 24.0f && cy <= hud_bc_y1_ + 24.0f && x1 >= hud_bc_x0_ - 16.0f &&
+                x0 <= hud_bc_x1_ + 16.0f) {
+                g = 4;
+                how = 3;
+            }
+        }
+        if (g == 4) {
+            if (hud_bc_age_ > 4) {
+                hud_bc_x0_ = x0, hud_bc_x1_ = x1, hud_bc_y0_ = y0, hud_bc_y1_ = y1;
+            } else {
+                hud_bc_x0_ = std::min(hud_bc_x0_, x0), hud_bc_x1_ = std::max(hud_bc_x1_, x1);
+                hud_bc_y0_ = std::min(hud_bc_y0_, y0), hud_bc_y1_ = std::max(hud_bc_y1_, y1);
+            }
+            hud_bc_age_ = 0;
+        }
         if (how == 0) hud_zones_.Learn(g, x0, x1, y0, y1);
         hud_prev_group_ = g;
         hud_prev_vs_ = vs_hash;
@@ -9858,11 +10727,35 @@ private:
     // quad whose projection is then 1280x720 like the HUD's (below 100% it is the render size and was never looked
     // at), and every HUD draw after it was left in place (Thor 14:16 log: 6,369 a 10 s, 210 moved). Each new kind
     // that marks a menu is logged.
-    bool HudMenuPanel(float x0, float x1, float y0, float y1, int count) {
+    // Smaller panels count too when they are one quad whose centre is in no zone: the bonfire / NPC menu's backing
+    // (~480x520, 27% of the screen), an item pickup's message box (~470x100), the darkening behind dialogue and
+    // subtitles. Their pieces, text and icons reached into the corner zones and were moved away from the panel
+    // (Thor 14:14 captures: a bonfire menu's frame and rows split three ways, a picked-up item's icon in the
+    // bottom left zone, a subtitle line in three pieces). The HUD's own large quads are in a zone (item slots,
+    // boss bar) or thin (life / stamina bars).
+    // A message box at the top (a floor message being read: its left part's centre is in the top left zone, its
+    // right part's in the top right) is told by its texture instead: the frame of the game's message boxes, in the
+    // 2048x2048 menu atlas at u 200..512, v 300..430 (texel coordinates; Thor 15:32 capture; the item pickup box
+    // uses the same frame).
+    bool MenuFrame(const DrawParams& p, const VertexInput& vin) {
+        BoundTexture bt = st_.textures[1][0];
+        if (!bt.valid) bt = HandleFromUniforms(1, 0);
+        float u0, u1, v0, v1;
+        return bt.valid && bt.texture.tex.width == 2048 && bt.texture.tex.height == 2048 &&
+               DrawBounds(p, vin, &u0, &u1, &v0, &v1, nullptr, 0, -1, 2) && u0 >= 199.0f && u1 <= 513.0f &&
+               v0 >= 299.0f && v1 <= 431.0f;
+    }
+    bool HudMenuPanel(float x0, float x1, float y0, float y1, int count, const DrawParams& p, const VertexInput& vin) {
         if (x0 <= 2.0f && x1 >= 1278.0f && y0 <= 2.0f && y1 >= 718.0f) return false;  // the whole screen
         const float cx0 = std::max(x0, 0.0f), cx1 = std::min(x1, 1280.0f), cy0 = std::max(y0, 0.0f),
                     cy1 = std::min(y1, 720.0f);
-        if (cx1 <= cx0 || cy1 <= cy0 || (cx1 - cx0) * (cy1 - cy0) < 0.4f * 1280.0f * 720.0f) return false;
+        if (cx1 <= cx0 || cy1 <= cy0) return false;
+        const float area = (cx1 - cx0) * (cy1 - cy0);
+        const bool big = count <= 6 && cx1 - cx0 >= 300.0f && cy1 - cy0 >= 80.0f;
+        const bool panel = big && ((area >= 0.04f * 1280.0f * 720.0f &&
+                                    dsr::hud::GroupAt((cx0 + cx1) * 0.5f, (cy0 + cy1) * 0.5f) < 0) ||
+                                   MenuFrame(p, vin));
+        if (!panel && area < 0.4f * 1280.0f * 720.0f) return false;
         const uint64_t vs = st_.program[0] ? st_.program[0]->hash : 0;
         const uint64_t key = vs ^ (uint64_t(int(x0) & 0xFFFF) << 16) ^ (uint64_t(int(y0) & 0xFFFF) << 32) ^ uint64_t(count);
         if (hud_menu_logged_.size() < 12 && hud_menu_logged_.insert(key).second)
@@ -9873,6 +10766,10 @@ private:
         return true;
     }
     std::unordered_set<uint64_t> hud_menu_logged_;
+    int hud_bc_age_ = 99;  // HudGroupOf: draws since the last bottom-centre one this frame
+    float hud_bc_x0_ = 0, hud_bc_x1_ = 0, hud_bc_y0_ = 0, hud_bc_y1_ = 0;  // ... the bottom-centre pieces' box
+    std::vector<std::pair<float, float>> hud_split_xs_;  // HudSplit: each unit's x extent
+    uint64_t hud_lines_whole_ = 0;                       // HudSplit: text lines kept whole
     // The player's HUD layout is for play only: loading screens and the title screen draw no 3D world (no
     // depth-tested draws into a full-size depth buffer) and their text and effects, some in the corner zones, were
     // moved and bunched up. The HUD comes after the world in a frame, so the count is known by then.
@@ -9906,6 +10803,8 @@ private:
         const int units = p.count / unit;
         std::vector<int>& gs = hud_split_groups_;
         gs.assign(size_t(units), -1);
+        std::vector<std::pair<float, float>>& ux = hud_split_xs_;
+        ux.clear();
         float ax0 = 1e30f, ax1 = -1e30f, ay0 = 1e30f, ay1 = -1e30f;
         int first_zone = -1;
         bool many = false, blind = false;
@@ -9925,6 +10824,7 @@ private:
             ay1 = std::max(ay1, y1);
             const int g = hud_zones_.Classify(x0, x1, y0, y1);
             gs[size_t(u)] = g;
+            ux.push_back({x0, x1});
             if (g >= 0) {
                 if (first_zone < 0) first_zone = g;
                 else if (g != first_zone) many = true;
@@ -9932,12 +10832,27 @@ private:
                 blind = true;
             }
         }
-        if (HudMenuPanel(ax0, ax1, ay0, ay1, p.count)) {  // a menu's backing (or a full-screen quad): what follows stays put
+        if (HudMenuPanel(ax0, ax1, ay0, ay1, p.count, p, vin)) {  // a menu's backing (or a full-screen quad): what follows stays put
             hud_menu_seen_ = true;
             return false;
         }
         const bool large = ax1 - ax0 >= dsr::hud::ZoneMap::kNearMaxW || ay1 - ay0 >= dsr::hud::ZoneMap::kNearMaxH;
         if (!(many || (first_zone >= 0 && blind && large))) return false;
+        // One line of text (one row, no wide gaps between its letters) stays whole: a centred line long enough to
+        // reach past the bottom zones' edges (a boss's name, a subtitle) was cut into a left, middle and right
+        // piece, each moved with a different zone. The whole line goes by its box (its centre: the boss bar's zone).
+        if (ay1 - ay0 <= 60.0f) {
+            std::sort(ux.begin(), ux.end());
+            float reach = ux[0].second, gap = 0.0f;
+            for (size_t i = 1; i < ux.size(); i++) {
+                gap = std::max(gap, ux[i].first - reach);
+                reach = std::max(reach, ux[i].second);
+            }
+            if (gap <= 48.0f) {
+                hud_lines_whole_++;
+                return false;
+            }
+        }
         // Runs of units with the same zone.
         struct Run {
             int from, n;
@@ -9981,17 +10896,23 @@ private:
         const bool custom = st_.scissor_set && st_.scissor[2] > 0 && st_.scissor[3] > 0 &&
                             !(st_.scissor[0] <= 0 && st_.scissor[1] <= 0 && st_.scissor[2] >= int(fe.width) &&
                               st_.scissor[3] >= int(fe.height));
+        // Either way the draw stays cut at the edges of the layout (moved with it): the game parks hidden pieces
+        // outside the 1280x720 layout (small dark squares left of the life bar, x -168), which a moved zone had
+        // brought into view (the dark line beside the bars while moving the HUD).
+        const float lx0 = std::max(0.0f, mx(bx)), ly0 = std::max(0.0f, my(by));
+        const float lx1 = std::min(fw, mx(bx + bw)), ly1 = std::min(fh, my(by + bh));
         VkRect2D& sc = dyn->sc;
         if (custom) {
-            const float l = std::max(0.0f, mx(float(sc.offset.x))), t0 = std::max(0.0f, my(float(sc.offset.y)));
-            const float r = std::min(fw, mx(float(sc.offset.x) + float(sc.extent.width)));
-            const float b = std::min(fh, my(float(sc.offset.y) + float(sc.extent.height)));
+            const float l = std::max(lx0, mx(float(sc.offset.x))), t0 = std::max(ly0, my(float(sc.offset.y)));
+            const float r = std::min(lx1, mx(float(sc.offset.x) + float(sc.extent.width)));
+            const float b = std::min(ly1, my(float(sc.offset.y) + float(sc.extent.height)));
             const int il = int(std::floor(l)), it = int(std::floor(t0)), ir = int(std::ceil(r)), ib = int(std::ceil(b));
             sc.offset = {il, it};
             sc.extent = {uint32_t(std::max(0, ir - il)), uint32_t(std::max(0, ib - it))};
         } else {
-            sc.offset = {0, 0};
-            sc.extent = fe;
+            const int il = int(std::floor(lx0)), it = int(std::floor(ly0)), ir = int(std::ceil(lx1)), ib = int(std::ceil(ly1));
+            sc.offset = {il, it};
+            sc.extent = {uint32_t(std::max(0, ir - il)), uint32_t(std::max(0, ib - it))};
         }
         dyn->vp.x = mx(dyn->vp.x);
         dyn->vp.y = my(dyn->vp.y);
@@ -10759,6 +11680,16 @@ private:
             LogOnce("postfx_fmt", "post-processing: the frame (format %d) cannot be filtered here: plain blit", src.nvn_format);
             return false;
         }
+        // FXAA alone into an image of the picture's own size: straight into it, one pass (no FXAA image then a blit).
+        if (c.fxaa && !c.fsr && dst.width == src.width && dst.height == src.height) {
+            const uint32_t push[1] = {PostPerceptual(src.vk_format) ? 1u : 0u};
+            if (PostPass(c.fxaa >= 2 ? kPostFxaaQuality : kPostFxaaFast, src, dst, push, 1)) {
+                if (post_frames_++ == 0)
+                    LOGI(kTag, "post-processing active: %s in one pass, %dx%d", c.fxaa >= 2 ? "FXAA quality" : "FXAA fast",
+                         src.width, src.height);
+                return true;
+            }
+        }
         Image* in = &src;
         if (c.fxaa && PostEnsureImage(post_fxaa_img_, src, src.width, src.height)) {
             const uint32_t push[1] = {PostPerceptual(src.vk_format) ? 1u : 0u};
@@ -11234,6 +12165,7 @@ private:
         std::vector<VkFramebuffer> framebuffers;    // render pass fallback: destroyed when the slot is reused
         uint64_t submits_queued = 0;                // render thread
         uint64_t draws = 0;                         // draws recorded into the submission (silent GPU fault check)
+        uint32_t marker = 0;                        // the value its last submission writes to progress_buf_ (recorder)
         bool partial = false;                       // a list's earlier part (split_submit): GPU time counted with the rest
         uint64_t seq = 0;                           // submit_seq_ of its last submission
         std::atomic<uint64_t> submits_done{0};      // recorder, after vkQueueSubmit
@@ -11336,11 +12268,13 @@ private:
             const auto now = std::chrono::steady_clock::now();
             recent_.push_back(now);
             while (!recent_.empty() && now - recent_.front() > std::chrono::minutes(10)) recent_.erase(recent_.begin());
-            dsr::platform::ShowNotice(
-                recent_.size() >= 3
-                    ? "The GPU driver keeps failing: the renderer was restarted again. Lowering the render scale, "
-                      "the FPS cap or turning off experimental GPU settings may help."
-                    : "GPU driver error: the renderer was restarted.");
+            // Shown once the new renderer has a frame on screen: a notice is drawn by Android with the GPU, and
+            // while the old renderer's work still holds the GPU it would stall the app's UI thread with it.
+            PendingNotice().store(recent_.size() >= 3
+                                      ? "The GPU driver keeps failing: the renderer was restarted again. Lowering the "
+                                        "render scale, the FPS cap or turning off experimental GPU settings may help."
+                                      : "GPU driver error: the renderer was restarted.",
+                                  std::memory_order_release);
         }
         const DrawState st = old->TakeState();
         old->Abandon();
@@ -11348,6 +12282,7 @@ private:
         VulkanBackend* n = new VulkanBackend;
         n->SetGeneration(generation_);
         n->AdoptState(st);
+        old->HandOverTableCopies(n);
         made_ = std::chrono::steady_clock::now();
         cur_.store(n, std::memory_order_release);
         return n;
