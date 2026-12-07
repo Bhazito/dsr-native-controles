@@ -310,11 +310,13 @@ public final class TouchControls extends View implements InputManager.InputDevic
     // it, the image is drawn brighter). Each image is fitted into its button, keeping its proportions; a missing
     // image falls back to the plain shape. The Dark Souls skin (by v39192503-ux, issue #33) is the default.
     static final String SKIN_DEFAULT = "dark_souls", SKIN_CLASSIC = "classic";
+    /** Built in: the "Flame Stone" pack (assets/skins/piedra_llama): its own icons for every button of the mobile layout. */
+    static final String SKIN_STONE = "piedra_llama";
     /** Built in: the vector Souls icons for the mobile layout (SoulsIcons); the dark_souls pack for the rest. The default. */
     static final String SKIN_VECTOR = "souls_vector";
     private static volatile boolean sVector = false;
     static final String[] SKIN_IMAGES = {"a", "b", "x", "y", "l", "r", "zl", "zr", "minus", "plus", "l3", "lock",
-            "dpad_up", "dpad_down", "dpad_left", "dpad_right", "stick_base", "stick_nub", "ring"};
+            "dpad_up", "dpad_down", "dpad_left", "dpad_right", "stick_base", "stick_nub", "ring", "cfg", "menu"};
     /** The images of the skin in use (name -> bitmap); empty: the plain shapes. */
     private static volatile Map<String, Bitmap> sSkin = new HashMap<>();
     private static String sSkinName = "";
@@ -331,7 +333,8 @@ public final class TouchControls extends View implements InputManager.InputDevic
         File[] dirs = skinsDir(settingsPath).listFiles();
         if (dirs == null) return out;
         for (File d : dirs) {
-            if (!d.isDirectory() || d.getName().equals(SKIN_DEFAULT) || d.getName().equals(SKIN_CLASSIC)) continue;
+            if (!d.isDirectory() || d.getName().equals(SKIN_DEFAULT) || d.getName().equals(SKIN_STONE)
+                    || d.getName().equals(SKIN_CLASSIC)) continue;
             for (String n : SKIN_IMAGES)
                 if (new File(d, n + ".png").isFile()) {
                     out.add(d.getName());
@@ -374,7 +377,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
             Map<String, Bitmap> m = new HashMap<>();
             if (!n.equals(SKIN_CLASSIC)) {
                 final String pack = n.equals(SKIN_VECTOR) ? SKIN_DEFAULT : n;  // the vector icons take the pack's other buttons
-                File dir = pack.equals(SKIN_DEFAULT) ? null : new File(skinsDir(settingsPath), pack);
+                File dir = pack.equals(SKIN_DEFAULT) || pack.equals(SKIN_STONE) ? null : new File(skinsDir(settingsPath), pack);
                 for (String base : SKIN_IMAGES)
                     for (String img : new String[] {base, base + "_lit"}) {
                         Bitmap bm = loadSkinImage(app, pack, dir, img);
@@ -429,6 +432,8 @@ public final class TouchControls extends View implements InputManager.InputDevic
             case PLUS: return "plus";
             case L3: return "l3";
             case R3: return "lock";
+            case SETTINGS: return "cfg";
+            case MENUMODE: return "menu";
             case UP: return "dpad_up";
             case DOWN: return "dpad_down";
             case LEFT: return "dpad_left";
@@ -1630,6 +1635,8 @@ public final class TouchControls extends View implements InputManager.InputDevic
             mKind[id] = K_NONE;
             releaseButtons();  // the character keeps walking
             mMenuMode = !mMenuMode;
+            mMenuDepth = 0;
+            mMenuBacks = 0;
             mMore = false;
             relayout();
             if (mMenuMode) pulse(find(PLUS));  // + opens the game's menu (leaving the mode sends nothing)
@@ -1678,6 +1685,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
             mKind[id] = K_BUTTON;
             mOn[id] = b;
             b.pressCount++;
+            if (mMenuMode && !mEditing) menuStep(b.bit);
         } else if (mStickPointer < 0 && sDynStick && x < getWidth() * 0.5f) {  // dynamic: the stick starts here
             final float m = mStickRadius;
             mStickBaseX = Math.max(m, Math.min(getWidth() - m, x));
@@ -1704,6 +1712,43 @@ public final class TouchControls extends View implements InputManager.InputDevic
         } else {
             mKind[id] = K_NONE;
         }
+    }
+
+    // ---- menu mode: leaves by itself when the game's menu is left --------------------------------------------------
+    // The game gives no "menu open" signal, so the steps are counted: B goes one level in (equipment list, item
+    // list), A goes one back, and A at the first level (or + again) closes the game's menu, so the controls return
+    // to how they were. Three A in a row always close it (the menus are three levels deep at most).
+    private static final int MENU_MAX_DEPTH = 3;
+    private int mMenuDepth, mMenuBacks;
+
+    private void menuStep(int bit) {
+        if (bit == B) {
+            mMenuDepth = Math.min(MENU_MAX_DEPTH, mMenuDepth + 1);
+            mMenuBacks = 0;
+        } else if (bit == A) {
+            mMenuBacks++;
+            if (mMenuDepth > 0 && mMenuBacks < MENU_MAX_DEPTH) {
+                mMenuDepth--;
+                return;
+            }
+            leaveMenuSoon();
+        } else if (bit == PLUS) {
+            leaveMenuSoon();
+        } else {
+            mMenuBacks = 0;
+        }
+    }
+
+    /** The press that closes the game's menu is sent first; the normal controls come back a moment later. */
+    private void leaveMenuSoon() {
+        mHandler.postDelayed(() -> {
+            if (!mMenuMode) return;
+            releaseButtons();
+            mMenuMode = false;
+            mMore = false;
+            relayout();
+            invalidate();
+        }, 180);
     }
 
     private boolean onStick(float x, float y) {
@@ -2042,9 +2087,13 @@ public final class TouchControls extends View implements InputManager.InputDevic
             // The vector Souls icons (SoulsIcons) draw the mobile layout's actions; every other button (the menu mode's
             // d-pad, A / B / X / Y, shoulders, - / +, the classic layout) takes its picture from the skin pack.
             final boolean menuVec = mMenuMode && !mEditing && sVector && menuIconName(b.bit) != null;
+            // The Port's own buttons (cfg, menu) use the pack's pictures when it has them (Flame Stone); the menu
+            // button shows the text X while the menu mode is on.
+            final String sn = b.bit == MENUMODE && mMenuMode ? "" : skinName(b.bit);
+            final boolean packOwn = (b.bit == SETTINGS || b.bit == MENUMODE) && skin.containsKey(sn);
             final boolean vec = menuVec || (sMobile && hasSkin(b) && (sVector ? !mMenuMode
-                    : (b.bit == SETTINGS || (b.bit == MENUMODE && !mMenuMode))));
-            if (!sel && !vec && drawSkin(c, skin, skinName(b.bit), on, b.cx, b.cy, b.w, b.round ? b.w : b.h, 255)) {
+                    : ((b.bit == SETTINGS || (b.bit == MENUMODE && !mMenuMode)) && !packOwn)));
+            if (!sel && !vec && drawSkin(c, skin, sn, on, b.cx, b.cy, b.w, b.round ? b.w : b.h, 255)) {
                 if (mMenuMode) menuCaption(c, b);
                 continue;
             }
