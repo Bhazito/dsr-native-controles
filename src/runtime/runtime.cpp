@@ -1,5 +1,6 @@
 #include "runtime/runtime.h"
 #include "runtime/cheats.h"
+#include "runtime/mods.h"
 
 #include <cxxabi.h>
 #include <pthread.h>
@@ -67,6 +68,7 @@ bool LoadGame(const RuntimeConfig& cfg, std::string* err) {
     rt.config = cfg;
     // fast_core_limit: this thread and every game thread it starts stay off the left-out cores.
     dsr::platform::ApplyCoreLimit();
+    mods::Start(cfg.mods_dir, cfg.mods_order, cfg.mods_off);  // before the game mounts its files
     std::vector<uint8_t> file;
     const std::string exefs = cfg.game_dir + "/exefs/";
     if (!loader::ReadFile(exefs + "main", &file)) {
@@ -104,6 +106,7 @@ bool LoadGame(const RuntimeConfig& cfg, std::string* err) {
         *err = "main does not export malloc/free/aligned_alloc";
         return false;
     }
+    mods::ApplyExefs(rt.main_nso.build_id_hex);  // before our own fixes: they leave code a mod changed alone
     InstallGameHooks();
     if (!rt.config.dry_run) cheats::Start(rt.config.cheats_dir);
     return true;

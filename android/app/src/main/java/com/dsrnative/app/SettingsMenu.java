@@ -83,7 +83,7 @@ public final class SettingsMenu {
     /** "" until the cheats start, "-" if nothing to report, else the cheats turned off after a crash. */
     static native byte[] nativeCheatWarning();
 
-    static final int REQ_DRIVER = 4101, REQ_FOLDER = 4102, REQ_CHEATS = 4103;
+    static final int REQ_DRIVER = 4101, REQ_FOLDER = 4102, REQ_CHEATS = 4103, REQ_MODS = 4106;
 
     private static String sSettingsPath = "", sDriversDir = "", sRunningDriver = "system", sGameDir = "",
             sDefaultGameDir = "";
@@ -109,7 +109,7 @@ public final class SettingsMenu {
         TouchControls.sGpuDraw = "gpu".equals(v.get("touch_draw"));
         TouchControls.sHaptic = "1".equals(v.get("touch_haptic"));
         TouchControls.setHapticMs(v.get("touch_haptic_ms"));
-        TouchControls.setHapticMode(v.get("touch_haptic_mode"));
+        TouchControls.setHapticMode("both");  // the vibration method setting is gone: motor and Android's feedback
         TouchControls.sDynStick = !"0".equals(v.get("touch_stick_dynamic"));  // on unless turned off
         TouchControls.setLayout(v.get("touch_layout"));
         TouchControls.prepareSkinsDir(settingsPath);
@@ -210,13 +210,16 @@ public final class SettingsMenu {
 
     /** From GameActivity.onActivityResult: true if the result was for the menu. */
     static boolean onActivityResult(Activity activity, int requestCode, int resultCode, Intent data) {
-        if (requestCode != REQ_DRIVER && requestCode != REQ_FOLDER && requestCode != REQ_CHEATS) return false;
+        if (requestCode != REQ_DRIVER && requestCode != REQ_FOLDER && requestCode != REQ_CHEATS
+                && requestCode != REQ_MODS) return false;
         Uri uri = resultCode == Activity.RESULT_OK && data != null ? data.getData() : null;
         if (sOpen == null || uri == null) return true;
         if (requestCode == REQ_DRIVER)
             sOpen.importDriver(uri);
         else if (requestCode == REQ_CHEATS)
             sOpen.importCheats(uri);
+        else if (requestCode == REQ_MODS)
+            sOpen.importMod(uri);
         else
             sOpen.chooseGameFolder(uri);
         return true;
@@ -353,8 +356,8 @@ public final class SettingsMenu {
     private LinearLayout mBody;
     private ScrollView mScroll;
     private static final String[] TAB_KEYS = {"tab_driver", "tab_settings", "tab_graphics", "tab_touch", "tab_cheats",
-            "tab_language"};
-    private static final int TAB_GRAPHICS = 2, TAB_TOUCH = 3, TAB_CHEATS = 4, TAB_LANGUAGE = 5;
+            "tab_mods", "tab_language"};
+    private static final int TAB_GRAPHICS = 2, TAB_TOUCH = 3, TAB_CHEATS = 4, TAB_MODS = 5, TAB_LANGUAGE = 6;
     private final TextView[] mTabs = new TextView[TAB_KEYS.length];
     private TextView mHint, mClose, mQuit, mScaleLabel;
     private int mTab = 0;
@@ -502,6 +505,7 @@ public final class SettingsMenu {
             case TAB_GRAPHICS: buildGraphicsTab(); break;
             case TAB_TOUCH: buildTouchTab(); break;
             case TAB_CHEATS: buildCheatsTab(); break;
+            case TAB_MODS: buildModsTab(); break;
             default: buildLanguageTab(); break;
         }
         mScroll.scrollTo(0, 0);
@@ -512,8 +516,7 @@ public final class SettingsMenu {
     private void buildGraphicsTab() {
         section(Strings.t("sec_display"));
         choice("fps", Strings.t("fps_t"), Strings.t("fps_auto_n") + " "
-                        + Strings.t("fps_unl_n", Math.max(60, Math.min(144, GameActivity.displayMaxHz()))) + " "
-                        + Strings.t("changes_now"),
+                        + Strings.t("fps_unl_n", Math.max(60, Math.min(144, GameActivity.displayMaxHz()))),
                 new String[] {"30", "45", "60", "auto", "unlocked"},
                 new String[] {"30 fps", "45 fps", "60 fps", Strings.t("fps_auto"), Strings.t("fps_unl")}, "60");
         choice("present_mode", Strings.t("present_t"), Strings.t("changes_next"),
@@ -524,10 +527,9 @@ public final class SettingsMenu {
                 new String[] {"16:9", "auto", "4:3", "21:9"},
                 new String[] {"16:9 " + Strings.t("default_mark"), Strings.t("aspect_fill"), "4:3", "21:9"}, "16:9");
         // The game's own light adaptation works now (it never did before: 1.37 made up for it), so 1.0 is the default.
-        choice("exposure", Strings.t("bright_t"), Strings.t("changes_now"), new String[] {"1.0", "1.37"},
+        choice("exposure", Strings.t("bright_t"), null, new String[] {"1.0", "1.37"},
                 new String[] {Strings.t("bright_def"), Strings.t("bright_more")}, "1.0");
-        choice("fps_counter", Strings.t("fpscounter_t"), Strings.t("fpscounter_n") + " " + Strings.t("fpsgraph_n") + " "
-                        + Strings.t("changes_now"), new String[] {"0", "1", "2"},
+        choice("fps_counter", Strings.t("fpscounter_t"), Strings.t("fpsgraph_n"), new String[] {"0", "1", "2"},
                 new String[] {Strings.t("off"), Strings.t("fps_simple"), Strings.t("fps_detailed")}, "0");
 
         section(Strings.t("sec_hud"));
@@ -754,12 +756,12 @@ public final class SettingsMenu {
     private void buildSettingsTab() {
         section(Strings.t("sec_game"));
         toggle("skip_intro", Strings.t("skip_t"), Strings.t("skip_n"), "1", "0", "0");
-        toggle("keep_alive", Strings.t("keep_t"), Strings.t("keep_n") + " " + Strings.t("changes_now"), "1", "0", "1");
+        toggle("keep_alive", Strings.t("keep_t"), Strings.t("keep_n"), "1", "0", "1");
         toggle("detailed_logs", Strings.t("logs_t"), Strings.t("logs_n") + " " + Strings.t("changes_next"), "1", "0",
                 "0");
 
         section(Strings.t("sec_controls"));
-        toggle("face_buttons", Strings.t("swap_t"), Strings.t("swap_n") + " " + Strings.t("changes_now"),
+        toggle("face_buttons", Strings.t("swap_t"), Strings.t("swap_n"),
                 "position", "label", "label");
 
         section(Strings.t("sec_folder"));
@@ -789,6 +791,24 @@ public final class SettingsMenu {
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             ilp.topMargin = dp(8);
             mBody.addView(inst, ilp);
+            // Restart renderer: the Vulkan renderer is replaced by a new one (as after a GPU error), once the menu
+            // closes and the game runs again.
+            TextView restart = chip(Strings.t("restart_r"), false);
+            restart.setGravity(Gravity.CENTER);
+            restart.setOnClickListener(v -> {
+                try {
+                    nativeApply("restart_renderer", "1");
+                } catch (UnsatisfiedLinkError e) {
+                    android.util.Log.w("DSRNative", "settings menu: native code not ready", e);
+                    return;
+                }
+                toast(Strings.t("restart_r_done"));
+                mDialog.dismiss();
+            });
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.topMargin = dp(8);
+            mBody.addView(restart, rlp);
         }
         note(Strings.t("saved_in", sSettingsPath));
         // The build this is (the commit it was made from), small, at the very bottom.
@@ -1004,7 +1024,7 @@ public final class SettingsMenu {
 
     private void buildTouchTab() {
         section(Strings.t("sec_touch"));
-        toggle("touch_controls", Strings.t("touch_t"), Strings.t("changes_now") + " " + Strings.t("tip_swipe"), "1",
+        toggle("touch_controls", Strings.t("touch_t"), Strings.t("tip_swipe"), "1",
                 "0", "1");
         toggle("touch_gpu", Strings.t("touchgpu_t"), Strings.t("touchgpu_n") + " " + Strings.t("changes_next"), "1",
                 "0", "1");
@@ -1015,13 +1035,11 @@ public final class SettingsMenu {
         skinValues[1] = TouchControls.SKIN_CLASSIC;
         skinLabels[1] = Strings.t("skin_classic");
         for (int i = 0; i < folders.size(); i++) skinValues[2 + i] = skinLabels[2 + i] = folders.get(i);
-        choice("touch_skin", Strings.t("skin_t"), Strings.t("skin_n"), skinValues, skinLabels,
+        choice("touch_skin", Strings.t("skin_t"), null, skinValues, skinLabels,
                 TouchControls.SKIN_DEFAULT);
         percentSlider("touch_opacity", Strings.t("opacity_t"), 5, 100, 5, 70);
-        toggle("touch_stick_dynamic", Strings.t("dyn_t"), Strings.t("dyn_n"), "1", "0", "1");
+        toggle("touch_stick_dynamic", Strings.t("dyn_t"), null, "1", "0", "1");
         toggle("touch_haptic", Strings.t("haptic_t"), Strings.t("haptic_n"), "1", "0", "0");
-        choice("touch_haptic_mode", Strings.t("haptic_m"), null, new String[] {"both", "vib", "sys"},
-                new String[] {Strings.t("haptic_both"), Strings.t("haptic_motor"), Strings.t("haptic_sys")}, "both");
         choice("touch_haptic_ms", Strings.t("haptic_s"), null, new String[] {"25", "45", "80"},
                 new String[] {Strings.t("haptic_light"), Strings.t("haptic_mid"), Strings.t("haptic_strong")}, "45");
         choice("touch_camera_mode", Strings.t("cammode_t"), Strings.t("cammode_n"), new String[] {"stick", "swipe"},
@@ -1033,7 +1051,7 @@ public final class SettingsMenu {
         toggle("touch_camera_recenter", Strings.t("drift_t"), Strings.t("drift_n"), "0", "1", "1");
 
         section(Strings.t("sec_rumble"));
-        toggle("rumble", Strings.t("rumble_t"), Strings.t("rumble_n") + " " + Strings.t("changes_now"), "1", "0", "1");
+        toggle("rumble", Strings.t("rumble_t"), Strings.t("rumble_n"), "1", "0", "1");
         choice("rumble_strength", Strings.t("rumble_s"), null, new String[] {"25", "50", "75", "100"},
                 new String[] {"25%", "50%", "75%", "100%"}, "100");
 
@@ -1460,6 +1478,347 @@ public final class SettingsMenu {
     }
 
     // ---- Language tab -------------------------------------------------------------------------------------------
+
+    // ---- Mods tab -----------------------------------------------------------------------------------------------
+    // The same rules as native code (runtime/mods.cpp): a folder below mods/ holding romfs/ or exefs/ (within three
+    // levels) is a mod, named by its path. settings.txt mods_order (first wins) and mods_off, '|'-separated.
+
+    private static final class ModEntry {
+        String id;
+        File dir;
+        boolean on;
+    }
+
+    private static File modsDir() {
+        File base = new File(sSettingsPath).getParentFile();
+        return new File(base != null ? base : new File("."), "mods");
+    }
+
+    private static File[] sortedDirs(File dir) {
+        File[] kids = dir.listFiles(f -> f.isDirectory() && !f.getName().startsWith("."));
+        if (kids == null) return new File[0];
+        Arrays.sort(kids, (a, b) -> a.getName().toLowerCase(Locale.ROOT).compareTo(b.getName().toLowerCase(Locale.ROOT)));
+        return kids;
+    }
+
+    private static boolean isMod(File d) {
+        return new File(d, "romfs").isDirectory() || new File(d, "exefs").isDirectory();
+    }
+
+    private static void findMods(File dir, String id, int depth, List<ModEntry> out) {
+        if (isMod(dir)) {
+            ModEntry m = new ModEntry();
+            m.id = id;
+            m.dir = dir;
+            out.add(m);
+            return;
+        }
+        if (depth >= 3) return;
+        for (File s : sortedDirs(dir)) findMods(s, id + "/" + s.getName(), depth + 1, out);
+    }
+
+    private static List<String> splitIds(String s) {
+        List<String> out = new ArrayList<>();
+        if (s == null) return out;
+        for (String x : s.split("\\|")) {
+            x = x.trim();
+            if (!x.isEmpty()) out.add(x);
+        }
+        return out;
+    }
+
+    private List<ModEntry> scanMods() {
+        List<ModEntry> found = new ArrayList<>();
+        for (File s : sortedDirs(modsDir())) findMods(s, s.getName(), 1, found);
+        List<ModEntry> out = new ArrayList<>();
+        for (String id : splitIds(mValues.get("mods_order")))
+            for (Iterator<ModEntry> it = found.iterator(); it.hasNext(); ) {
+                ModEntry m = it.next();
+                if (m.id.equals(id)) {
+                    out.add(m);
+                    it.remove();
+                    break;
+                }
+            }
+        out.addAll(found);
+        List<String> off = splitIds(mValues.get("mods_off"));
+        for (ModEntry m : out) m.on = !off.contains(m.id);
+        return out;
+    }
+
+    private static int countFiles(File dir, int cap) {
+        File[] kids = dir.listFiles();
+        if (kids == null) return 0;
+        int n = 0;
+        for (File k : kids) {
+            if (n >= cap) break;
+            n += k.isDirectory() ? countFiles(k, cap - n) : 1;
+        }
+        return n;
+    }
+
+    private static int countPatches(File exefs) {
+        File[] kids = exefs.listFiles();
+        int n = 0;
+        if (kids != null)
+            for (File k : kids) {
+                String l = k.getName().toLowerCase(Locale.ROOT);
+                if (k.isFile() && (l.endsWith(".ips") || l.endsWith(".pchtxt"))) n++;
+            }
+        return n;
+    }
+
+    private void buildModsTab() {
+        section(Strings.t("sec_mods"));
+        File root = modsDir();
+        if (!root.isDirectory()) root.mkdirs();
+        note(Strings.t("mods_n", root.getPath()));
+        final List<ModEntry> mods = scanMods();
+        if (mods.isEmpty()) note(Strings.t("mods_none"));
+        else note(Strings.t("mods_hint"));
+        for (int i = 0; i < mods.size(); i++) modRow(mods, i);
+
+        TextView imp = chip(Strings.t("mods_import"), false);
+        imp.setGravity(Gravity.CENTER);
+        imp.setOnClickListener(v -> {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("*/*");
+            i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"application/zip", "application/x-zip-compressed",
+                    "application/octet-stream"});
+            try {
+                mA.startActivityForResult(i, REQ_MODS);
+            } catch (Exception e) {
+                popup(Strings.t("no_picker_t"), Strings.t("no_picker", root.getPath()));
+            }
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(14);
+        mBody.addView(imp, lp);
+    }
+
+    /** Saves the order (all ids, first wins) and the ones turned off. */
+    private boolean saveMods(List<ModEntry> mods) {
+        StringBuilder order = new StringBuilder(), off = new StringBuilder();
+        for (ModEntry m : mods) {
+            if (order.length() > 0) order.append('|');
+            order.append(m.id);
+            if (!m.on) {
+                if (off.length() > 0) off.append('|');
+                off.append(m.id);
+            }
+        }
+        boolean ok = writeSetting("mods_order", order.toString()) & writeSetting("mods_off", off.toString());
+        mValues.put("mods_order", order.toString());
+        mValues.put("mods_off", off.toString());
+        if (!ok) cantSave();
+        return ok;
+    }
+
+    /** One mod: name, what it holds, up / down, ON / OFF. Long press: its files, Delete. */
+    private void modRow(final List<ModEntry> mods, final int index) {
+        final ModEntry m = mods.get(index);
+        LinearLayout row = new LinearLayout(mA);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(14), dp(10), dp(10), dp(10));
+        row.setFocusable(true);
+        row.setClickable(true);
+        row.setLongClickable(true);
+        StateListDrawable bg = new StateListDrawable();
+        bg.addState(new int[] {android.R.attr.state_focused}, rounded(0xFF3A3A3A, 10, 0xFFFFFFFF));
+        bg.addState(new int[] {android.R.attr.state_pressed}, rounded(0xFF3A3A3A, 10, 0));
+        bg.addState(new int[] {}, rounded(CARD, 10, 0));
+        row.setBackground(bg);
+        LinearLayout texts = new LinearLayout(mA);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.addView(text((index + 1) + ".  " + m.id, 15, TEXT, true));
+        List<String> what = new ArrayList<>();
+        File romfs = new File(m.dir, "romfs"), exefs = new File(m.dir, "exefs");
+        if (romfs.isDirectory()) what.add(Strings.t("mods_files", countFiles(romfs, 100000)));
+        if (exefs.isDirectory()) what.add(Strings.t("mods_patches", countPatches(exefs)));
+        texts.addView(text(android.text.TextUtils.join(" · ", what), 12, DIM, false));
+        row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        // Up / down: priority (the first wins where two mods change the same file).
+        for (final int dir : new int[] {-1, 1}) {
+            TextView arrow = chip(dir < 0 ? "▲" : "▼", false);
+            arrow.setGravity(Gravity.CENTER);
+            final int to = index + dir;
+            arrow.setEnabled(to >= 0 && to < mods.size());
+            arrow.setAlpha(arrow.isEnabled() ? 1f : 0.3f);
+            arrow.setOnClickListener(v -> {
+                if (to < 0 || to >= mods.size()) return;
+                ModEntry moved = mods.remove(index);
+                mods.add(to, moved);
+                saveMods(mods);
+                showTab(TAB_MODS);
+            });
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(dp(40), ViewGroup.LayoutParams.WRAP_CONTENT);
+            alp.leftMargin = dp(6);
+            row.addView(arrow, alp);
+        }
+        final TextView state = new TextView(mA);
+        state.setTextSize(14);
+        state.setTypeface(Typeface.DEFAULT_BOLD);
+        state.setGravity(Gravity.CENTER);
+        state.setMinWidth(dp(64));
+        state.setPadding(dp(12), dp(6), dp(12), dp(6));
+        final Runnable paint = () -> {
+            state.setText(m.on ? Strings.t("on") : Strings.t("off"));
+            state.setTextColor(m.on ? 0xFF151515 : TEXT);
+            state.setBackground(rounded(m.on ? GOLD : 0xFF444444, 14, 0));
+        };
+        paint.run();
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.leftMargin = dp(10);
+        row.addView(state, slp);
+        row.setOnClickListener(v -> {
+            m.on = !m.on;
+            if (!saveMods(mods)) {
+                m.on = !m.on;
+                return;
+            }
+            paint.run();
+            toast(Strings.t("changes_next"));
+        });
+        row.setOnLongClickListener(v -> {
+            modDialog(m);
+            return true;
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(10);
+        mBody.addView(row, lp);
+    }
+
+    private static void listFiles(File dir, String rel, List<String> out, int cap) {
+        File[] kids = dir.listFiles();
+        if (kids == null) return;
+        Arrays.sort(kids);
+        for (File k : kids) {
+            if (out.size() >= cap) return;
+            String r = rel.isEmpty() ? k.getName() : rel + "/" + k.getName();
+            if (k.isDirectory()) listFiles(k, r, out, cap);
+            else out.add(r);
+        }
+    }
+
+    /** A mod's files (romfs/..., exefs/...), with Delete. */
+    private void modDialog(final ModEntry m) {
+        List<String> files = new ArrayList<>();
+        listFiles(m.dir, "", files, 201);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < Math.min(200, files.size()); i++) sb.append(files.get(i)).append('\n');
+        if (files.size() > 200) sb.append("…\n");
+        TextView t = text(sb.toString().trim(), 13, TEXT, false);
+        t.setTypeface(Typeface.MONOSPACE);
+        t.setTextIsSelectable(true);
+        t.setPadding(dp(20), dp(8), dp(20), dp(8));
+        ScrollView sv = new ScrollView(mA);
+        sv.addView(t);
+        AlertDialog d = new AlertDialog.Builder(mA, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(m.id)
+                .setView(sv)
+                .setPositiveButton(Strings.t("ok"), null)
+                .setNegativeButton(Strings.t("mods_delete"), (dlg, w) -> confirmDeleteMod(m))
+                .create();
+        GameActivity.showImmersive(d);
+    }
+
+    private void confirmDeleteMod(final ModEntry m) {
+        AlertDialog d = new AlertDialog.Builder(mA, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(Strings.t("mods_delete"))
+                .setMessage(Strings.t("mods_delete_q", m.id))
+                .setPositiveButton(Strings.t("mods_delete"), (dlg, w) -> {
+                    deleteTree(m.dir);
+                    // Folders left empty above it (load/<title id>/...) go too, up to mods/.
+                    File root = modsDir(), p = m.dir.getParentFile();
+                    while (p != null && !p.equals(root)) {
+                        String[] left = p.list();
+                        if (left == null || left.length > 0 || !p.delete()) break;
+                        p = p.getParentFile();
+                    }
+                    toast(Strings.t("mods_deleted", m.id));
+                    if (mTab == TAB_MODS) showTab(TAB_MODS);
+                })
+                .setNegativeButton(Strings.t("cancel"), null)
+                .create();
+        GameActivity.showImmersive(d);
+    }
+
+    private static void deleteTree(File f) {
+        File[] kids = f.listFiles();
+        if (kids != null)
+            for (File k : kids) deleteTree(k);
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
+    }
+
+    /** Unpacks a picked .zip into mods/<its name>/ (on a background thread). */
+    private void importMod(final Uri uri) {
+        String name = "mod";
+        try (Cursor c = mA.getContentResolver().query(uri, new String[] {OpenableColumns.DISPLAY_NAME}, null, null,
+                null)) {
+            if (c != null && c.moveToFirst() && c.getString(0) != null) name = c.getString(0);
+        } catch (Exception ignored) {
+        }
+        if (name.toLowerCase(Locale.ROOT).endsWith(".zip")) name = name.substring(0, name.length() - 4);
+        name = name.replaceAll("[\\\\/:*?\"<>|]", "_").trim();
+        if (name.isEmpty() || name.startsWith(".")) name = "mod";
+        File root = modsDir();
+        root.mkdirs();
+        File dest = new File(root, name);
+        for (int n = 2; dest.exists(); n++) dest = new File(root, name + " (" + n + ")");
+        final File target = dest;
+        toast(Strings.t("mods_importing", target.getName()));
+        new Thread(() -> {
+            String error = null;
+            boolean isMod = false;
+            try (InputStream in = mA.getContentResolver().openInputStream(uri)) {
+                if (in == null) throw new IOException("cannot open the file");
+                String canon = target.getCanonicalPath() + File.separator;
+                try (java.util.zip.ZipInputStream z = new java.util.zip.ZipInputStream(
+                        new java.io.BufferedInputStream(in))) {
+                    java.util.zip.ZipEntry e;
+                    byte[] buf = new byte[1 << 16];
+                    int entries = 0;
+                    while ((e = z.getNextEntry()) != null) {
+                        entries++;
+                        File out = new File(target, e.getName());
+                        if (!out.getCanonicalPath().startsWith(canon)) continue;  // "../": outside the mod folder
+                        if (e.isDirectory()) {
+                            out.mkdirs();
+                            continue;
+                        }
+                        File parent = out.getParentFile();
+                        if (parent != null) parent.mkdirs();
+                        try (OutputStream o = new FileOutputStream(out)) {
+                            int n;
+                            while ((n = z.read(buf)) > 0) o.write(buf, 0, n);
+                        }
+                    }
+                    if (entries == 0) throw new IOException("not a .zip file");
+                }
+                List<ModEntry> found = new ArrayList<>();
+                findMods(target, target.getName(), 1, found);
+                isMod = !found.isEmpty();
+                if (!isMod) deleteTree(target);
+            } catch (Exception ex) {
+                error = ex.getMessage() != null ? ex.getMessage() : ex.toString();
+                deleteTree(target);
+            }
+            final String err = error;
+            final boolean ok = isMod;
+            mA.runOnUiThread(() -> {
+                if (err != null) popup(Strings.t("tab_mods"), Strings.t("mods_import_failed", err));
+                else if (!ok) popup(Strings.t("tab_mods"), Strings.t("mods_bad_zip"));
+                else toast(Strings.t("mods_imported", target.getName()));
+                if (sOpen == this && mTab == TAB_MODS) showTab(TAB_MODS);
+            });
+        }, "mod-import").start();
+    }
 
     private void buildLanguageTab() {
         section(Strings.t("tab_language"));

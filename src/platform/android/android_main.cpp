@@ -661,6 +661,10 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 const size_t b = val.find_first_not_of(" \t");
                 g_custom_game_dir = b == std::string::npos ? "" : val.substr(b);
                 while (g_custom_game_dir.size() > 1 && g_custom_game_dir.back() == '/') g_custom_game_dir.pop_back();
+            } else if (!strcmp(key, "mods_order") || !strcmp(key, "mods_off")) {
+                std::string val = strchr(line, '=') + 1;  // the whole rest of the line (mod names may hold spaces)
+                while (!val.empty() && (val.back() == '\n' || val.back() == '\r')) val.pop_back();
+                (!strcmp(key, "mods_order") ? cfg->mods_order : cfg->mods_off) = val;
             } else if (!strcmp(key, "gpu_driver")) {
                 // The whole rest of the line (file names may contain spaces).
                 std::string val = strchr(line, '=') + 1;
@@ -1345,6 +1349,9 @@ jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
             c.target_fps = c.dynamic_fps || c.unlocked_fps ? 60 : std::clamp(atoi(value.c_str()), 30, 60);
             now = true;
         }
+    } else if (key == "restart_renderer") {
+        dsr::hle::nvn::RequestRendererRestart();
+        now = true;
     } else if (key == "face_buttons") {
         g_face_by_position = value == "position";
         now = true;
@@ -1711,6 +1718,7 @@ void StartGame(android_app* app) {
         cfg.save_dir = st.base + "/save";
         cfg.cache_dir = st.base + "/cache";
         cfg.cheats_dir = st.base + "/cheats";
+        cfg.mods_dir = st.base + "/mods";
         // On a first launch the app's own folder may not exist yet (Android creates it lazily), and then nothing
         // below could be written. Create it and everything the user is expected to find in it.
         MakeDirs(st.base);

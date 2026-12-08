@@ -16,6 +16,10 @@
 
 namespace dsr::hle::nvn {
 
+// The settings menu's "Restart renderer": the Vulkan renderer is replaced by a new one before the next command
+// list, as after a lost GPU (textures and geometry load again from game memory). Android only; elsewhere nothing.
+void RequestRendererRestart();
+
 // A texture as seen at record time: its description plus the address of its storage. Images on the
 // host GPU are keyed by storage address, so two NVN texture objects over the same memory share one.
 struct TexRef {

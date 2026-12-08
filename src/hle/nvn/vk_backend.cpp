@@ -77,6 +77,11 @@ namespace dsr::hle::nvn {
 namespace {
 constexpr const char* kTag = "vulkan";
 
+// The menu's "Restart renderer" (RequestRendererRestart), taken by RecoveringBackend::Current.
+std::atomic<bool>& RestartRequested() {
+    static std::atomic<bool> r{false};
+    return r;
+}
 // A GPU-recovery notice waiting for the new renderer's first frame (RecoveringBackend::Replace).
 std::atomic<const char*>& PendingNotice() {
     static std::atomic<const char*> n{nullptr};
@@ -1745,8 +1750,12 @@ public:
     // below) takes over from the next list, loading textures and geometry from game memory again. What only the GPU
     // held (render targets) is lost: a frame or two may look wrong.
     // ======================================================================================================
-    static constexpr int kLostDriver = 1, kLostHung = 2, kLostTest = 3, kLostSilent = 4;
+    static constexpr int kLostDriver = 1, kLostHung = 2, kLostTest = 3, kLostSilent = 4, kLostUser = 5;
     bool Lost() const { return lost_.load(std::memory_order_acquire) != 0; }
+    void MarkLost(int reason) {
+        int expected = 0;
+        lost_.compare_exchange_strong(expected, reason);
+    }
     int LostReason() const { return lost_.load(std::memory_order_acquire); }
     bool InitFailed() {
         std::lock_guard<std::mutex> lk(m_);
@@ -1851,7 +1860,7 @@ public:
             return;
         }
         // A test (the device works): let the GPU finish first, as after a real loss nothing runs any more.
-        if (reason == kLostTest) vkQueueWaitIdle(queue_);
+        if (reason == kLostTest || reason == kLostUser) vkQueueWaitIdle(queue_);
         // The game may wait for values its lists write (semaphores, counters): written now, from the CPU. What the
         // GPU would have read back is not written (garbage after a loss).
         for (Slot& sl : slots_) {
@@ -12243,7 +12252,11 @@ public:
 private:
     VulkanBackend* Current() {
         VulkanBackend* b = cur_.load(std::memory_order_relaxed);
+        // The menu's "Restart renderer" (on the render thread, between two lists, like a recovery).
+        if (RestartRequested().exchange(false, std::memory_order_acq_rel) && !b->Lost())
+            b->MarkLost(VulkanBackend::kLostUser);
         if (b->Lost()) return Replace(b, b->LostReason() == VulkanBackend::kLostTest ? "test_gpu_lost"
+                                         : b->LostReason() == VulkanBackend::kLostUser ? "restart asked for in the menu"
                                          : b->LostReason() == VulkanBackend::kLostHung ? "the GPU hung"
                                          : b->LostReason() == VulkanBackend::kLostSilent
                                                ? "the GPU stopped running work (a fault the driver did not report)"
@@ -12260,7 +12273,8 @@ private:
         generation_++;
         LOGW(kTag, "GPU recovery %d: %s, restarting the renderer", generation_ - 1, why);
         // Told on screen (not for the test setting): the picture may have frozen for a few seconds.
-        if (old->LostReason() != VulkanBackend::kLostTest && old->LostReason() != 0) {
+        if (old->LostReason() != VulkanBackend::kLostTest && old->LostReason() != VulkanBackend::kLostUser &&
+            old->LostReason() != 0) {
             const auto now = std::chrono::steady_clock::now();
             recent_.push_back(now);
             while (!recent_.empty() && now - recent_.front() > std::chrono::minutes(10)) recent_.erase(recent_.begin());
@@ -12293,6 +12307,11 @@ private:
 }  // namespace
 
 Backend* CreatePlatformBackend() { return new RecoveringBackend; }
+
+void RequestRendererRestart() {
+    LOGI(kTag, "restart renderer: asked for in the menu");
+    RestartRequested().store(true, std::memory_order_release);
+}
 
 }  // namespace dsr::hle::nvn
 

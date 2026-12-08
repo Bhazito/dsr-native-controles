@@ -23,6 +23,7 @@
 #include "hle/os/os.h"
 #include "hle/os/write_watch.h"
 #include "hle/registry.h"
+#include "runtime/mods.h"
 #include "runtime/runtime.h"
 
 namespace {
@@ -79,6 +80,12 @@ uint32_t FromErrno(int e) {
     }
 }
 
+// The mount name the game gave its own files (MountRom): mods replace files there.
+std::string& RomMount() {
+    static std::string m;
+    return m;
+}
+
 // "name:/a/b" -> host path. Returns false for unknown mounts.
 bool Resolve(const char* guest, std::string* out) {
     if (!guest) return false;
@@ -87,12 +94,28 @@ bool Resolve(const char* guest, std::string* out) {
     std::string mount(guest, colon - guest);
     const char* rest = colon + 1;
     while (*rest == '/' || *rest == '\\') rest++;
-    std::lock_guard<std::mutex> lk(g_mounts_mutex);
-    auto it = g_mounts.find(mount);
-    if (it == g_mounts.end()) return false;
-    *out = it->second + "/" + rest;
+    {
+        std::lock_guard<std::mutex> lk(g_mounts_mutex);
+        auto it = g_mounts.find(mount);
+        if (it == g_mounts.end()) return false;
+        *out = it->second + "/" + rest;
+    }
     for (char& c : *out)
         if (c == '\\') c = '/';
+    // The game's own files: an enabled mod's copy first (runtime/mods.h).
+    if (mount == RomMount()) {
+        std::string mod;
+        if (dsr::mods::FindRom(rest, &mod)) *out = mod;
+    }
+    return true;
+}
+
+// A game folder path ("name:/a/b" on the game's file mount): true and the path inside it.
+bool RomRel(const char* guest, std::string* rel) {
+    if (!guest) return false;
+    const char* colon = strchr(guest, ':');
+    if (!colon || std::string(guest, colon - guest) != RomMount()) return false;
+    *rel = colon + 1;
     return true;
 }
 
@@ -360,6 +383,7 @@ HLE_FUNC(_ZN2nn2fs22QueryMountRomCacheSizeEPm, uint32_t, fs_QueryMountRomCacheSi
     return kOk;
 }
 HLE_FUNC(_ZN2nn2fs8MountRomEPKcPvm, uint32_t, fs_MountRom, (const char* name, void*, size_t)) {
+    if (name) RomMount() = name;
     return Mount(name, dsr::GetRuntime().config.game_dir);
 }
 HLE_FUNC(_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE, uint32_t, fs_EnsureSaveData, (const void*)) {
@@ -576,17 +600,47 @@ HLE_FUNC(_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc, uint32_t, fs_Get
 HLE_FUNC(_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci, uint32_t, fs_OpenDirectory,
          (void** out, const char* path, int mode)) {
     RESOLVE_OR_FAIL(path, host);
-    DIR* d = opendir(host.c_str());
-    if (!d) return FromErrno(errno);
-    auto* hd = new HostDir;
-    while (dirent* e = readdir(d)) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        struct stat st;
-        if (stat((host + "/" + e->d_name).c_str(), &st) != 0) continue;
-        bool is_dir = S_ISDIR(st.st_mode);
-        if ((is_dir && (mode & 1)) || (!is_dir && (mode & 2))) hd->entries.emplace_back(e->d_name, st);
+    // A game folder lists the enabled mods' files with its own (a mod's copy first, as when opened).
+    std::vector<std::string> dirs;
+    std::string rel;
+    if (RomRel(path, &rel)) {
+        dirs = dsr::mods::RomDirs(rel);
+        std::string base;
+        {
+            std::lock_guard<std::mutex> lk(g_mounts_mutex);
+            base = g_mounts[RomMount()];
+        }
+        std::string r = rel;
+        while (!r.empty() && (r[0] == '/' || r[0] == '\\')) r.erase(0, 1);
+        dirs.push_back(base + "/" + r);
+    } else {
+        dirs.push_back(host);
     }
-    closedir(d);
+    auto* hd = new HostDir;
+    std::set<std::string> seen;
+    bool any = false;
+    int last_errno = ENOENT;
+    for (const std::string& dir : dirs) {
+        DIR* d = opendir(dir.c_str());
+        if (!d) {
+            last_errno = errno;
+            continue;
+        }
+        any = true;
+        while (dirent* e = readdir(d)) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            if (!seen.insert(e->d_name).second) continue;
+            struct stat st;
+            if (stat((dir + "/" + e->d_name).c_str(), &st) != 0) continue;
+            bool is_dir = S_ISDIR(st.st_mode);
+            if ((is_dir && (mode & 1)) || (!is_dir && (mode & 2))) hd->entries.emplace_back(e->d_name, st);
+        }
+        closedir(d);
+    }
+    if (!any) {
+        delete hd;
+        return FromErrno(last_errno);
+    }
     *out = hd;
     return kOk;
 }

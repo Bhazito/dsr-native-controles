@@ -26,6 +26,7 @@
 #include "loader/dynamic_thunks.h"
 #include "loader/nso.h"
 #include "loader/sha256.h"
+#include "runtime/mods.h"
 
 static int g_failures = 0;
 #include "hle/nvn/astc_encode.h"
@@ -1435,6 +1436,87 @@ static void TestShaderDiskCache() {
     unlink(path);
 }
 
+// Mods: IPS / IPS32 / .pchtxt parsing, build id matching, folder scan and order.
+static void TestMods() {
+    using namespace dsr::mods;
+    const std::string bid = "5a797a3a5da6c4f3468cb7c84e4dde630000000000000000";
+    CHECK(BuildIdMatches("5A797A3A5DA6C4F3468CB7C84E4DDE63", bid));
+    CHECK(BuildIdMatches("5a797a3a5da6c4f3468cb7c84e4dde6300000000000000000000000000000000", bid));
+    CHECK(!BuildIdMatches("df3766a2aaaaaaaa", bid));
+    CHECK(!BuildIdMatches("5a797a3a", bid));  // too short to tell
+    // IPS: one record at 0x104 (image 4), one run of 3 x 0xAA at 0x200.
+    std::vector<uint8_t> ips = {'P', 'A', 'T', 'C', 'H', 0x00, 0x01, 0x04, 0x00, 0x02, 0x11, 0x22,
+                                0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x03, 0xAA, 'E', 'O', 'F'};
+    std::vector<BytePatch> p;
+    std::string err;
+    CHECK(ParseIps(ips, &p, &err));
+    CHECK(p.size() == 2 && p[0].offset == 4 && p[0].bytes == std::vector<uint8_t>({0x11, 0x22}));
+    CHECK(p[1].offset == 0x100 && p[1].bytes == std::vector<uint8_t>(3, 0xAA));
+    std::vector<uint8_t> ips32 = {'I', 'P', 'S', '3', '2', 0x00, 0x10, 0x00, 0x00, 0x00, 0x01, 0x7F,
+                                  'E', 'E', 'O', 'F'};
+    p.clear();
+    CHECK(ParseIps(ips32, &p, &err));
+    CHECK(p.size() == 1 && p[0].offset == 0x100000 - 0x100 && p[0].bytes[0] == 0x7F);
+    std::vector<uint8_t> bad = {'P', 'A', 'T', 'C', 'H', 0x00, 0x01};
+    p.clear();
+    CHECK(!ParseIps(bad, &p, &err));
+    const char* pch =
+        "@nsobid-5A797A3A5DA6C4F3468CB7C84E4DDE63\n"
+        "@flag offset_shift 0x100\n"
+        "@enabled\n"
+        "00001000 1F2003D5 // nop\n"
+        "@disabled\n"
+        "00002000 C0035FD6\n"
+        "@enabled\n"
+        "00003000 \"hi\\n\"\n"
+        "@stop\n"
+        "00004000 00\n";
+    p.clear();
+    CHECK(ParsePchtxt(pch, bid, &p, &err));
+    CHECK(p.size() == 2);
+    CHECK(p[0].offset == 0x1000 && p[0].bytes == std::vector<uint8_t>({0x1F, 0x20, 0x03, 0xD5}));
+    CHECK(p[1].offset == 0x3000 && p[1].bytes == std::vector<uint8_t>({'h', 'i', '\n'}));
+    p.clear();
+    CHECK(ParsePchtxt(pch, "df3766a2" + std::string(56, '1'), &p, &err) && p.empty());  // another build
+    // Scan: folder layouts and order.
+    char tmpl[] = "/tmp/dsr_mods_XXXXXX";
+    const std::string root = mkdtemp(tmpl);
+    auto mk = [&](const std::string& rel) {
+        std::string cur = root;
+        size_t b = 0;
+        while (b < rel.size()) {
+            size_t e = rel.find('/', b);
+            if (e == std::string::npos) e = rel.size();
+            cur += "/" + rel.substr(b, e - b);
+            mkdir(cur.c_str(), 0775);
+            b = e + 1;
+        }
+    };
+    mk("B Dub/romfs/movww");
+    mk("A Fix/exefs");
+    mk("load/01004AB00A260800/C/romfs");
+    mk("Zip/Inner/romfs");
+    mk("empty/nothing");
+    std::vector<Mod> m = Scan(root, "Zip/Inner|B Dub", "A Fix");
+    CHECK(m.size() == 4);
+    CHECK(m[0].id == "Zip/Inner" && m[1].id == "B Dub" && m[2].id == "A Fix" &&
+          m[3].id == "load/01004AB00A260800/C");
+    CHECK(m[0].enabled && !m[2].enabled);
+    FILE* f = fopen((root + "/B Dub/romfs/movww/frpg_title.mp4").c_str(), "wb");
+    CHECK(f != nullptr);
+    if (f) fclose(f);
+    Start(root, "", "");
+    std::string host;
+    CHECK(FindRom("/movww/frpg_title.mp4", &host) && host == root + "/B Dub/romfs/movww/frpg_title.mp4");
+    CHECK(FindRom("MOVWW\\FRPG_TITLE.MP4", &host));  // case-insensitive fallback
+    CHECK(!FindRom("movww/frpg_opening.mp4", &host));
+    CHECK(RomDirs("movww").size() == 1);
+    Start("", "", "");
+    CHECK(!FindRom("movww/frpg_title.mp4", &host));
+    std::string cmd = "rm -rf '" + root + "'";
+    CHECK(system(cmd.c_str()) == 0);
+}
+
 int main() {
     struct T { const char* name; void (*fn)(); } tests[] = {
         {"lz4", TestLz4},
@@ -1457,6 +1539,7 @@ int main() {
         {"bc_decode_rows", TestBcDecodeRows},
         {"tex_disk_cache", TestTexDiskCache},
         {"cheats", TestCheats},
+        {"mods", TestMods},
 #if defined(__aarch64__)
         {"abi_arm64", TestAbi},
 #endif

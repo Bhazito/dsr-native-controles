@@ -15,6 +15,8 @@ struct RuntimeConfig {
     std::string save_dir;     // writable directory for save data
     std::string cache_dir;    // writable directory for caches (shaders etc.)
     std::string cheats_dir;   // cheat files (<build id>.txt, runtime/cheats.h); empty = no cheats
+    std::string mods_dir;     // mods (runtime/mods.h); empty = no mods
+    std::string mods_order, mods_off;  // settings.txt: mod ids first-wins / turned off, '|'-separated
     bool dry_run = false;     // map + relocate + bind only, never execute guest code
     bool abort_on_unimplemented = false;
     bool docked = false;      // nn::oe::GetOperationMode: false = handheld (720p), true = console

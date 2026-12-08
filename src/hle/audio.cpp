@@ -40,13 +40,15 @@ struct GuestBuffer {
     void* reserved;
 };
 
-// nn::audio::AudioOutParameter
+// nn::audio::AudioOutParameter as this game's SDK has it: 8 bytes. (Later SDKs add a 4-byte magic after it; writing
+// that overflowed the game's 8-byte block and, in the movie player, the saved register next to it: issue #141, a
+// movie whose audio track comes before its video crashed.)
 struct AudioOutParameter {
     int32_t sample_rate;
     uint16_t channel_count;
     uint16_t reserved;
-    uint32_t magic;
 };
+static_assert(sizeof(AudioOutParameter) == 8, "AudioOutParameter layout");
 
 class AudioOut {
 public:
@@ -597,7 +599,6 @@ HLE_FUNC(_ZN2nn5audio27InitializeAudioOutParameterEPNS0_17AudioOutParameterE, vo
     p->sample_rate = kSampleRate;
     p->channel_count = kChannels;
     p->reserved = 0;
-    p->magic = 0x1234abcd;
 }
 // AudioOut* is the game's object; its first 8 bytes hold our host pointer. SystemEvent* (nn::os::SystemEvent
 // class) begins with a SystemEventType.
