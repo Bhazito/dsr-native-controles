@@ -1679,6 +1679,10 @@ public:
         // sharp_hud: a frame whose HUD did not go into its sharp image (none drawn, or dropped) is enlarged into it
         // now (recorded here: the command buffer above is where this frame's presentation goes).
         if (sharp && !SharpActive(*game_frame)) SharpEnlarge(*game_frame, *sharp);
+        if (fxaa_in_place_ && game_frame && !fxaa_done_ && game_frame->width == sharp_rw_ &&
+            game_frame->height == sharp_rh_)
+            FxaaInPlace(*game_frame);  // no HUD this frame (or none recognised): the whole frame
+        fxaa_done_ = false;
         SharpFrameEnd();
         PresentJob pj;
         if (src) {
@@ -3226,9 +3230,20 @@ private:
                 sharp_w_ = std::min(4096, int(std::lround(double(target_h) * rw / rh)) & ~1);
                 sharp_full_h_ = sharp_h_;  // adaptive_output steps down from here
                 sharp_full_w_ = sharp_w_;
-                LOGI(kTag, "sharp_hud: the game renders at %dx%d, its HUD, menus and text are drawn at %dx%d%s%s",
-                     rw, rh, sharp_w_, sharp_h_, rc.fxaa ? (rc.fxaa >= 2 ? ", FXAA quality" : ", FXAA fast") : "",
-                     rc.fsr ? ", FSR 1" : "");
+                if (sharp_w_ == rw && sharp_h_ == rh && !rc.fsr && !rc.adaptive_output) {
+                    // FXAA alone at the game's own size: no second image at all. FXAA runs in place on the game's
+                    // frame when its HUD starts (or at presentation), every draw stays in the game's images. A second
+                    // image split the frame: effects drawn after a 2D effect taken for the HUD went into one copy
+                    // and the other was shown (bonfire rest screen, fire, fog walls missing or wrong).
+                    fxaa_in_place_ = true;
+                    sharp_w_ = sharp_h_ = sharp_full_w_ = sharp_full_h_ = 0;
+                    LOGI(kTag, "FXAA %s in place on the game's %dx%d frame, before its HUD",
+                         rc.fxaa >= 2 ? "quality" : "fast", rw, rh);
+                } else {
+                    LOGI(kTag, "sharp_hud: the game renders at %dx%d, its HUD, menus and text are drawn at %dx%d%s%s",
+                         rw, rh, sharp_w_, sharp_h_, rc.fxaa ? (rc.fxaa >= 2 ? ", FXAA quality" : ", FXAA fast") : "",
+                         rc.fsr ? ", FSR 1" : "");
+                }
             } else {
                 LOGI(kTag, "sharp_hud: off, the render size (%dx%d) is already as sharp as the screen allows (%d lines)", rw,
                      rh, target_h);
@@ -6100,6 +6115,7 @@ private:
 
     void CopyImage(Image& src, const CopyRegion& sr, Image& dst, const CopyRegion& dr, int flags) {
         if (IsDepthFormat(src.nvn_format) != IsDepthFormat(dst.nvn_format)) return;
+        if (&src != &dst && SharpActive(src) && !SharpActive(dst)) SharpResolveBack(src);  // the copy reads src as drawn
         SharpWritten(&dst);
         auto clampw = [](int v, int def) { return v > 0 ? v : def; };
         int sw = clampw(sr.width, src.width), sh = clampw(sr.height, src.height);
@@ -7506,13 +7522,39 @@ private:
         // (DynamicState below). A draw that needs the image's depth / stencil buffer (render size) cannot: the image
         // then goes on at its own size this frame (its sharp image is dropped).
         Image* sharp_src = nullptr;
+        // When the HUD may start in a render-size image: after the last draw that needed its depth / stencil buffer
+        // in the previous frame, if a draw like that came after the HUD had started there (a 2D effect taken for
+        // the HUD: fire, fog walls, the bonfire rest screen draw some). Learnt again every frame.
+        bool hud_may_start = true;
+        if ((sharp_w_ || fxaa_in_place_) && !colors.empty() && colors[0] && colors[0]->width == sharp_rw_ &&
+            colors[0]->height == sharp_rh_) {
+            HudStart& hs = hud_start_[colors[0]->serial];
+            hs.seen = true;
+            hs.draws++;
+            if (depth && (st_.depth.depth_test || st_.depth.depth_write || st_.depth.stencil_test)) {
+                hs.last_depth = hs.draws;
+                if (hs.started) hs.conflict = true;
+            }
+            hud_may_start = !hs.prev_conflict || hs.draws > hs.prev_last_depth;
+        }
+        // FXAA in place (fxaa_in_place_): at the first HUD draw into a frame-size image, once a frame.
+        if (fxaa_in_place_ && !fxaa_done_ && hud_may_start && !colors.empty() && colors[0] &&
+            colors[0]->width == sharp_rw_ && colors[0]->height == sharp_rh_ && colors[0]->type == VK_IMAGE_TYPE_2D &&
+            (st_.color.blend_enable & 1) &&
+            !(depth && (st_.depth.depth_test || st_.depth.depth_write || st_.depth.stencil_test))) {
+            float sx, sy;
+            if (Projection2D(&sx, &sy) && std::fabs(sx - 2.0f / 1280.0f) < 1e-6f && std::fabs(sy + 2.0f / 720.0f) < 1e-6f) {
+                hud_start_[colors[0]->serial].started = true;
+                FxaaInPlace(*colors[0]);
+            }
+        }
         if (!adaptive_low_ && sharp_w_ && !colors.empty() && colors[0] && colors[0]->width == sharp_rw_ &&
             colors[0]->height == sharp_rh_ && colors[0]->type == VK_IMAGE_TYPE_2D) {
             bool only = true;
             for (size_t i = 1; i < colors.size(); i++) only = only && !colors[i];
             const bool active = SharpActive(*colors[0]) != nullptr;
             const char* why = active ? "in use" : nullptr;
-            if (!why && only && (st_.color.blend_enable & 1)) {
+            if (!why && only && (st_.color.blend_enable & 1) && hud_may_start) {
                 float sx, sy;
                 if (Projection2D(&sx, &sy) && std::fabs(sx - 2.0f / 1280.0f) < 1e-6f && std::fabs(sy + 2.0f / 720.0f) < 1e-6f)
                     why = "a HUD draw";
@@ -7528,15 +7570,18 @@ private:
             const bool needs_depth = depth && (st_.depth.depth_test || st_.depth.depth_write || st_.depth.stencil_test);
             if (why && (!only || needs_depth)) {
                 if (active) {
-                    SharpWritten(colors[0]);
+                    // What went into the sharp image so far comes back into the game's image (shrunk), so nothing
+                    // drawn there is lost; the image goes on at its own size this frame.
+                    SharpResolveBack(*colors[0]);
                     sharp_dropped_++;
-                    LogOnce("sharp_drop", "sharp_hud: a draw into image %llu after its HUD started needs %s: it goes on at "
-                            "its own size this frame", (unsigned long long)colors[0]->serial,
+                    LogOnce("sharp_drop", "sharp_hud: a draw into image %llu after its HUD started needs %s: the sharp "
+                            "image is copied back and the frame goes on at its own size", (unsigned long long)colors[0]->serial,
                             only ? "the depth / stencil buffer" : "more render targets");
                 }
             } else if (why) {
                 // The final copy overwrites its target: what is there is only enlarged, without FXAA / FSR.
                 if (Image* sh = SharpStart(*colors[0], why[2] == 'H')) {
+                    hud_start_[colors[0]->serial].started = true;
                     if (!active && sharp_diag_ < 16 &&
                         sharp_diag_keys_.insert(std::to_string(colors[0]->serial) + why).second) {
                         sharp_diag_++;
@@ -9869,9 +9914,10 @@ private:
         stat_lists_ = list_counter_;
         if (sharp_w_)
             LOGI(kTag, "sharp_hud: last 10 s: %llu draws into the sharp image, %llu frames enlarged again after a clear / "
-                 "copy, %llu frames shown without (a later draw needed the frame's depth buffer)",
-                 (unsigned long long)sharp_draws_, (unsigned long long)sharp_restarts_, (unsigned long long)sharp_dropped_);
-        sharp_draws_ = sharp_restarts_ = sharp_dropped_ = 0;
+                 "copy, %llu copied back for a draw needing the depth buffer, %llu copied back in all",
+                 (unsigned long long)sharp_draws_, (unsigned long long)sharp_restarts_, (unsigned long long)sharp_dropped_,
+                 (unsigned long long)sharp_resolved_);
+        sharp_draws_ = sharp_restarts_ = sharp_dropped_ = sharp_resolved_ = 0;
         if (dsr::hud::Active()) {
             LOGI(kTag, "hud layout: last 10 s: %llu draws moved (zones tl %llu, tr %llu, bl %llu, br %llu, bc %llu seen); "
                  "%llu markers on the 3D world (lock-on, enemy bars) left in place (%llu kept at the HUD's scale)",
@@ -11832,10 +11878,83 @@ private:
         sl.occ_keys.clear();
     }
 
-    // A new frame: no sharp image in use.
+    // A new frame: no sharp image in use; what the HUD start learnt this frame becomes the previous frame's.
     void SharpFrameEnd() {
         for (auto& [serial, e] : sharp_imgs_) e.active = e.started = false;
+        for (auto it = hud_start_.begin(); it != hud_start_.end();) {
+            HudStart& h = it->second;
+            if (!h.seen) {
+                it = hud_start_.erase(it);
+                continue;
+            }
+            if (h.conflict && !h.prev_conflict && hud_late_logged_ < 4) {
+                hud_late_logged_++;
+                LOGI(kTag, "HUD start: a draw into image %llu needed its depth buffer after the HUD seemed to start "
+                     "(draw %u of %u): the HUD now starts after it", (unsigned long long)it->first, h.last_depth, h.draws);
+            }
+            h.prev_last_depth = h.last_depth;
+            h.prev_conflict = h.conflict;
+            h.last_depth = h.draws = 0;
+            h.seen = h.started = h.conflict = false;
+            ++it;
+        }
     }
+    struct HudStart {
+        uint32_t draws = 0, last_depth = 0, prev_last_depth = 0;
+        bool seen = false, started = false, conflict = false, prev_conflict = false;
+    };
+    std::unordered_map<uint64_t, HudStart> hud_start_;  // render-size images, by serial
+    int hud_late_logged_ = 0;
+    bool fxaa_in_place_ = false;  // FXAA alone at the game's size: in place, no sharp image (see the setup)
+    bool fxaa_done_ = false;      // FXAA ran in place this frame
+    // FXAA on `img` itself: copied into a scratch image, filtered back into it.
+    void FxaaInPlace(Image& img) {
+        fxaa_done_ = true;
+        const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+        if (!c.fxaa || !PostFxUsable(img)) {
+            LogOnce("fxaa_inplace_fmt", "FXAA: the frame (format %d) cannot be filtered here", img.nvn_format);
+            return;
+        }
+        EndRendering();
+        if (!PostEnsureImage(post_fxaa_img_, img, img.width, img.height)) return;
+        Transition(img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        Transition(post_fxaa_img_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageCopy r{};
+        r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.extent = {uint32_t(img.width), uint32_t(img.height), 1};
+        Rec([r, si = img.image, di = post_fxaa_img_.image](VkCommandBuffer cb) {
+            vkCmdCopyImage(cb, si, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, di, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+        });
+        barriers_ += 2;
+        const uint32_t push[1] = {PostPerceptual(img.vk_format) ? 1u : 0u};
+        if (PostPass(c.fxaa >= 2 ? kPostFxaaQuality : kPostFxaaFast, post_fxaa_img_, img, push, 1) && post_frames_++ == 0)
+            LOGI(kTag, "post-processing active: %s in place, %dx%d", c.fxaa >= 2 ? "FXAA quality" : "FXAA fast", img.width,
+                 img.height);
+    }
+    // The sharp image of `orig`, in use: shrunk back into `orig` and no longer in use this frame (a draw or a copy
+    // needs `orig` as drawn so far).
+    void SharpResolveBack(Image& orig) {
+        Image* sh = SharpActive(orig);
+        if (!sh) return;
+        EndRendering();
+        Transition(*sh, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        Transition(orig, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageBlit b{};
+        b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        b.srcOffsets[1] = {sh->width, sh->height, 1};
+        b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        b.dstOffsets[1] = {orig.width, orig.height, 1};
+        Rec([b, si = sh->image, di = orig.image](VkCommandBuffer cb) {
+            vkCmdBlitImage(cb, si, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, di, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
+                           VK_FILTER_LINEAR);
+        });
+        barriers_ += 2;
+        orig.written = true;
+        sharp_resolved_++;
+        SharpWritten(&orig);
+    }
+    uint64_t sharp_resolved_ = 0;
     // post: the 3D picture is being enlarged (the HUD is about to be drawn on it, or none was): FXAA and FSR 1 apply.
     void SharpEnlarge(Image& src, Image& dst, bool post = true) {
         EndRendering();  // a blit or a pass cannot be recorded inside the open render pass

@@ -140,11 +140,6 @@ struct RuntimeConfig {
     // than an encode) instead of BC1 re-encoded as ETC2 and BC3 decoded to RGBA8 (4x the GPU memory). BC3 blocks
     // whose alpha varies are encoded. Takes BC1 / BC3 before bc_astc's encoder. 0 = as before.
     bool bc1_astc = true;
-    // stall_kick: a loading screen 10 s without progress (light frames, issue #134) wakes once every game thread
-    // asleep on a condition variable. OFF: the game does not tolerate it. FaceGenMan::Thread woken with nothing
-    // queued takes a job that is not there (SIGSEGV at main+0x755c40, Realme RMX2051 log 12-03 13:39:07, 10 s into
-    // the intro: the game closed on every launch). Kept for tests only.
-    bool stall_kick = false;
     int astc_block = 4;
     // mali_bc (experimental, Mali GPUs only; the BC texture support of the malisx2 driver, which samples BC1-7 on
     // Mali-G52 / G57 / G610): 0 = BC textures are used as they are when the driver reports them (else converted as

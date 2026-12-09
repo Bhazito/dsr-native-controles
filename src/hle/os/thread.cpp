@@ -501,35 +501,6 @@ static std::string WaitObjectState(const char* kind, uintptr_t obj, double block
     return out;
 }
 
-int KickConditionVariableSleepers(int64_t min_blocked_ns) {
-    struct Sleeper {
-        std::string name;
-        uintptr_t obj;
-        double blocked_s;
-    };
-    std::vector<Sleeper> list;
-    const int64_t now = NowNs();
-    {
-        std::lock_guard<std::mutex> lk(g_threads_mutex);
-        for (auto& [g, ht] : g_threads) {
-            const int64_t since = ht->blocked_since.load(std::memory_order_relaxed);
-            const char* kind = ht->wait_kind.load(std::memory_order_relaxed);
-            const uintptr_t obj = ht->wait_obj.load(std::memory_order_relaxed);
-            if (since && obj && kind && !std::strcmp(kind, "WaitConditionVariable") && now - since >= min_blocked_ns)
-                list.push_back({ht->name, obj, (now - since) / 1e9});
-        }
-    }
-    std::vector<uintptr_t> done;
-    for (const Sleeper& sl : list) {
-        LOGW(kTag, "  waking '%s' (asleep %.1f s on condition variable 0x%lx)", sl.name.c_str(), sl.blocked_s,
-             (unsigned long)sl.obj);
-        if (std::find(done.begin(), done.end(), sl.obj) != done.end()) continue;
-        done.push_back(sl.obj);
-        CondVar::Broadcast(AtomicAt<uint32_t>(reinterpret_cast<void*>(sl.obj), 4));
-    }
-    return int(list.size());
-}
-
 void DumpGuestThreads(const char* why) {
     const int64_t now = NowNs();
     std::vector<HostThread*> threads;

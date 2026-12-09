@@ -19,7 +19,6 @@
 #include <mutex>
 #include <map>
 
-#include "hle/game_steps.h"
 #include "hle/input.h"
 #include "common/log.h"
 #include "common/profiler.h"
@@ -1337,7 +1336,6 @@ void InstallGameHooks() {
             LOGW("hooks", "dynamic buffer size not changed (%s)", err.c_str());
     }
     InstallSwipeCamera(rt, b);
-    hle::game::InstallAreaResProbe();
     const Hook hooks[] = {
         {b.log, reinterpret_cast<void*>(&EngineLog), "engine log"},
         {b.vlog, reinterpret_cast<void*>(&EngineLogV), "engine vlog"},

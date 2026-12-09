@@ -28,7 +28,6 @@
 #include "hle/nvn/shader_dump.h"
 #include "hle/nvn/nvn_types.h"
 #include "hle/fs.h"
-#include "hle/game_steps.h"
 #include "hle/os/os.h"
 
 namespace dsr::hle::nvn {
@@ -308,18 +307,7 @@ struct ShaderData {
     uint64_t address;
     const void* control;
 };
-// Stalled loads (issue #134): the game's main thread kept running a shader-bundle load (.vpo / .fpo programs,
-// main+0x1bb83c in the Thor's version) while the loading screen never ended. Counted per 10 s: whether the same
-// programs are made again and again (a load that is retried) or new ones (a load that is slow).
-std::atomic<uint64_t> g_set_shaders{0}, g_set_shaders_again{0};
-std::mutex g_set_shaders_mutex;
-std::unordered_map<uint64_t, uint32_t> g_set_shaders_seen;  // code address -> times set
 bool ProgramSetShaders(void* program, int count, const ShaderData* stages) {
-    g_set_shaders.fetch_add(1, std::memory_order_relaxed);
-    if (stages && count > 0) {
-        std::lock_guard<std::mutex> lk(g_set_shaders_mutex);
-        if (g_set_shaders_seen[stages[0].address]++) g_set_shaders_again.fetch_add(1, std::memory_order_relaxed);
-    }
     for (int i = 0; i < count && stages; i++) {
         uint64_t a = stages[i].address;
         size_t n = BufferBytesFrom(a);
@@ -610,76 +598,6 @@ void QueuePresentTexture(void* queue, void* window, int index) {
         ft_n++;
         if (ms > 2.0 * 1000.0 / fps) ft_hitches++;
         step_sum += dsr::GameFrameTime();  // set by the game's frame limiter (60 fps mode)
-
-        // Diagnostics (a loading screen that never ends, G68 log: 90 s after a death with the loader threads idle):
-        // once the game has drawn the world (a frame of 300+ draws), 12 s of light frames (under 200 draws: loading
-        // screens, the title screen) log what every game thread is waiting in; again every 30 s while it lasts (4
-        // times at most), until a frame of 200+ draws. A few log lines; nothing is measured on the way.
-        static uint64_t last_draws = 0;
-        static bool world_seen = false;
-        static double light_s = 0, next_dump_s = 25;
-        static int dumps = 0;
-        const uint64_t draws = Stats().draws, frame_draws = draws - last_draws;
-        last_draws = draws;
-        if (frame_draws >= 300) world_seen = true;
-        // The first load from the title screen counts too (Thor 19:07 log: a first load stalled with the loaders
-        // idle and nothing logged, the world never drawn): before any world frame, after 25 s of light frames.
-        // The stall experiment (issue #134, stall_kick): after 10 s of light frames, every game thread asleep on a
-        // condition variable for 5 s or more is woken once. If a lost wake-up held the loading screen, loading goes
-        // on: the first frame of 200+ draws after it is logged with the time since the kick.
-        // Counted per screen: the title screen (7 draws a frame) is light too, and idling there must not use up the
-        // kick before Continue; a change of 20+ draws a frame starts the count again (3 kicks at most a light spell).
-        static bool kicked = false;
-        static double kick_at_s = -1, screen_s = 0;
-        static uint64_t screen_draws = 0;
-        static int kicks = 0;
-        if (frame_draws >= 200) {
-            if (kick_at_s >= 0)
-                LOGW(kTag, "stall experiment: a frame of %llu draws %.1f s after waking the condition variable sleepers "
-                           "(the loading screen moved on)",
-                     (unsigned long long)frame_draws, light_s - kick_at_s);
-            kick_at_s = -1;
-            kicked = false;
-            kicks = 0;
-            screen_s = 0;
-            light_s = 0;
-            next_dump_s = world_seen ? 12 : 25;
-            dumps = 0;
-        } else {
-            light_s += std::min(ms, 100.0) / 1000.0;  // a pause or a stall counts as one frame
-            if (frame_draws + 20 < screen_draws || frame_draws > screen_draws + 20) {
-                screen_draws = frame_draws;
-                screen_s = 0;
-                kicked = false;
-            }
-            screen_s += std::min(ms, 100.0) / 1000.0;
-            if (!kicked && kicks < 3 && screen_s >= 10.0 && dsr::GetRuntime().config.stall_kick) {
-                kicked = true;
-                kicks++;
-                kick_at_s = light_s;
-                LOGW(kTag, "stall experiment: 10 s on a light screen (%llu draws a frame): waking the threads asleep on condition "
-                           "variables for 5 s or more",
-                     (unsigned long long)frame_draws);
-                const int n = os::KickConditionVariableSleepers(5'000'000'000ll);
-                LOGW(kTag, "stall experiment: woke %d threads", n);
-            }
-            if (light_s >= next_dump_s && dumps < 4) {
-                dumps++;
-                next_dump_s += 30;
-                char why[96];
-                std::snprintf(why, sizeof why, "%.0f s of light frames (%llu draws): a loading screen?", light_s,
-                              (unsigned long long)frame_draws);
-                os::DumpGuestThreads(why);
-                dsr::hle::fs::LogRecentFileActivity();
-                // Which step of the game's map-loading state machine the loading screen sits in (issue #134). On a
-                // thread of its own: the first search reads the game's code and heap for seconds (a 4.4 s frame on
-                // the Thor, 12-04 17:33:46, when it ran here).
-                std::thread([] { dsr::hle::game::LogLoadingSteps(); }).detach();
-                // What the game's main thread loops on meanwhile (its code polls something that never comes:
-                // issue #134, Thor 19:07): its call chains, for reading the game's code at those addresses.
-                dsr::profiler::RequestChains("MainThread", why);
-            }
-        }
     }
     static bool caller_logged = false;
     if (!caller_logged) {
@@ -732,25 +650,6 @@ void QueuePresentTexture(void* queue, void* window, int index) {
                  wait_present, wait_sync, dsr::FrameRateNow(), dsr::GetRuntime().config.dynamic_fps ? " (auto)" : "");
         ft_sum = ft_max = step_sum = 0;
         ft_n = ft_hitches = 0;
-        if (const uint64_t sets = g_set_shaders.exchange(0)) {
-            const uint64_t again = g_set_shaders_again.exchange(0);
-            std::string most;
-            {
-                std::lock_guard<std::mutex> lk(g_set_shaders_mutex);
-                std::vector<std::pair<uint32_t, uint64_t>> v;
-                for (auto& [a, c] : g_set_shaders_seen)
-                    if (c > 1) v.push_back({c, a});
-                std::sort(v.rbegin(), v.rend());
-                for (size_t i = 0; i < v.size() && i < 4; i++) {
-                    char b[64];
-                    snprintf(b, sizeof(b), "%s@%llx x%u", i ? ", " : "", (unsigned long long)v[i].second, v[i].first);
-                    most += b;
-                }
-            }
-            LOGI(kTag, "shader programs set (nvnProgramSetShaders): %llu in the last 10 s, %llu of them with code set "
-                 "before%s%s", (unsigned long long)sets, (unsigned long long)again, most.empty() ? "" : "; most often: ",
-                 most.c_str());
-        }
         GpuStats s = Stats();
         double f = double(std::max<uint64_t>(1, n - frames_at_report));
         LOGI(kTag,
