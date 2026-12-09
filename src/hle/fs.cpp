@@ -168,15 +168,7 @@ const char* BaseName(const std::string& p) {
     const size_t s = p.find_last_of('/');
     return s == std::string::npos ? p.c_str() : p.c_str() + s + 1;
 }
-// Save loop diagnostics: the calls on the save mount around the 20th to 22nd save commit are logged one by one
-// (the game saved ~28 times a second).
-std::atomic<int> g_commits{0};
-bool TraceSave(const std::string& path) {
-    const int c = g_commits.load(std::memory_order_relaxed);
-    if (c < 20 || c >= 23) return false;
-    const std::string& dir = dsr::GetRuntime().config.save_dir;
-    return path.compare(0, dir.size(), dir) == 0;
-}
+std::atomic<int> g_commits{0};  // save commits (the 10 s report)
 // Save writes: the game rewrites its save slot many times a second. A write of exactly the bytes the last
 // write to the same place left there changes nothing and is skipped (no write, no flush: the flash is spared);
 // changed writes are counted and the first few logged with where they differ (what makes the game save).
@@ -227,47 +219,10 @@ struct FsTimer {
     const char* detail;
     size_t bytes;
     int64_t t0 = FsNow();
-    // Save trace (see TraceSave): the call, its offset and result.
-    const char* op = nullptr;
-    const char* guest = nullptr;  // the game's path, when the call has one
-    const void* frame = nullptr;  // the HLE function's frame record: the game's call chain starts there
-    int64_t off = -1;
-    uint32_t rc = 0;
     FsTimer(FsKind k, uintptr_t ret, const char* d = nullptr, size_t b = 0) : kind(k), caller(ret), detail(d), bytes(b) {}
-    void Trace(const char* name, const std::string& path, int64_t offset = -1) {
-        if (TraceSave(path)) {
-            op = name;
-            off = offset;
-        }
-    }
-    uint32_t Ret(uint32_t r) {
-        rc = r;
-        return r;
-    }
+    uint32_t Ret(uint32_t r) { return r; }
     ~FsTimer() {
         const int64_t t1 = FsNow(), ns = t1 - t0;
-        if (op) {
-            const uintptr_t base = dsr::GetRuntime().main.base();
-            const char* who = dsr::hle::os::CurrentThreadName();
-            LOGI(kTag, "save trace: %s %s %s offset %lld, %zu bytes -> 0x%x (%.2f ms, from main+0x%lx)%s%s%s",
-                 who ? who : "host", op, detail ? detail : "", (long long)off, bytes, rc, ns / 1e6,
-                 (unsigned long)(caller - base), guest ? " ('" : "", guest ? guest : "", guest ? "')" : "");
-            // The game's call chain (frame records: [fp] = the caller's fp, [fp + 8] = the return address).
-            const auto& m = dsr::GetRuntime().main;
-            std::string chain;
-            uintptr_t fp = frame ? *static_cast<const uintptr_t*>(frame) : 0;
-            for (int i = 0; i < 14 && fp && !(fp & 15); i++) {
-                const uintptr_t* rec = reinterpret_cast<const uintptr_t*>(fp);
-                const uintptr_t lr = rec[1], next = rec[0];
-                if (!m.Contains(lr)) break;
-                char b[24];
-                snprintf(b, sizeof(b), "%smain+0x%lx", chain.empty() ? "" : " < ", (unsigned long)(lr - base));
-                chain += b;
-                if (next <= fp || next - fp > (1u << 20)) break;
-                fp = next;
-            }
-            if (!chain.empty()) LOGI(kTag, "save trace:   called through %s", chain.c_str());
-        }
         FsStat& st = g_fs_stats[kind];
         st.calls.fetch_add(1, std::memory_order_relaxed);
         st.ns.fetch_add(uint64_t(ns), std::memory_order_relaxed);
@@ -287,9 +242,7 @@ struct FsTimer {
         }
     }
 };
-#define FS_TIMED(...)              \
-    FsTimer fs_timer_(__VA_ARGS__); \
-    fs_timer_.frame = __builtin_frame_address(0)
+#define FS_TIMED(...) FsTimer fs_timer_(__VA_ARGS__)
 #define FS_CALLER reinterpret_cast<uintptr_t>(__builtin_return_address(0))
 
 void FsReport() {
@@ -400,7 +353,6 @@ HLE_FUNC(_ZN2nn2fs7UnmountEPKc, void, fs_Unmount, (const char* name)) {
 HLE_FUNC(_ZN2nn2fs14CommitSaveDataEPKc, uint32_t, fs_CommitSaveData, (const char*)) {
     FS_TIMED(kFsCommit, FS_CALLER);
     NoteRecent("save commit", "save:");
-    fs_timer_.Trace("CommitSaveData", dsr::GetRuntime().config.save_dir);
     g_commits.fetch_add(1, std::memory_order_relaxed);
     std::set<std::string> files, dirs;
     {
@@ -421,7 +373,6 @@ HLE_FUNC(_ZN2nn2fs12SetAllocatorEPFPvmEPFvS1_mE, void, fs_SetAllocator, (const v
 HLE_FUNC(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci, uint32_t, fs_OpenFile, (void** out, const char* path, int mode)) {
     RESOLVE_OR_FAIL(path, host);
     FS_TIMED(kFsOpen, FS_CALLER, BaseName(host));
-    fs_timer_.Trace((mode & kWrite) ? "OpenFile (write)" : "OpenFile", host);
     int flags = (mode & kWrite) ? ((mode & kRead) ? O_RDWR : O_WRONLY) : O_RDONLY;
     int fd = open(host.c_str(), flags | O_CLOEXEC);
     if (fd < 0) {
@@ -475,7 +426,6 @@ static uint32_t ReadImpl(size_t* out, HostFile* f, int64_t off, void* buf, size_
 HLE_FUNC(_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm, uint32_t, fs_ReadFile,
          (HostFile * f, int64_t off, void* buf, size_t size)) {
     FS_TIMED(kFsRead, FS_CALLER, BaseName(f->path), size);
-    fs_timer_.Trace("ReadFile", f->path, off);
     size_t n = 0;
     uint32_t r = ReadImpl(&n, f, off, buf, size, true);
     if (r == kOk && n != size) return fs_timer_.Ret(kOutOfRange);
@@ -484,13 +434,11 @@ HLE_FUNC(_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm, uint32_t, fs_ReadFile,
 HLE_FUNC(_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm, uint32_t, fs_ReadFileOut,
          (size_t * out, HostFile* f, int64_t off, void* buf, size_t size)) {
     FS_TIMED(kFsRead, FS_CALLER, BaseName(f->path), size);
-    fs_timer_.Trace("ReadFile", f->path, off);
     return fs_timer_.Ret(ReadImpl(out, f, off, buf, size, false));
 }
 HLE_FUNC(_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE, uint32_t, fs_WriteFile,
          (HostFile * f, int64_t off, const void* buf, size_t size, const int* option)) {
     FS_TIMED(kFsWrite, FS_CALLER, BaseName(f->path), size);
-    fs_timer_.Trace((option && (*option & 1)) ? "WriteFile (flush)" : "WriteFile", f->path, off);
     if (SaveWriteUnchanged(f->path, off, buf, size)) return fs_timer_.Ret(kOk);  // already on disk
     f->dirty = true;
     if (!(f->mode & kAllowAppend)) {
@@ -511,7 +459,6 @@ HLE_FUNC(_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE, uint32_
 }
 HLE_FUNC(_ZN2nn2fs9FlushFileENS0_10FileHandleE, uint32_t, fs_FlushFile, (HostFile * f)) {
     FS_TIMED(kFsFlush, FS_CALLER, BaseName(f->path));
-    fs_timer_.Trace("FlushFile", f->path);
     fsync(f->fd);
     return fs_timer_.Ret(kOk);
 }
@@ -523,7 +470,6 @@ HLE_FUNC(_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE, uint32_t, fs_GetFileSize, (
 }
 HLE_FUNC(_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl, uint32_t, fs_SetFileSize, (HostFile * f, int64_t size)) {
     FS_TIMED(kFsMeta, FS_CALLER, BaseName(f->path));
-    fs_timer_.Trace("SetFileSize", f->path, size);
     ForgetSaveCopies();
     f->dirty = true;
     return fs_timer_.Ret(ftruncate(f->fd, size) == 0 ? kOk : FromErrno(errno));
@@ -531,7 +477,6 @@ HLE_FUNC(_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl, uint32_t, fs_SetFileSize, (H
 HLE_FUNC(_ZN2nn2fs10CreateFileEPKcl, uint32_t, fs_CreateFile, (const char* path, int64_t size)) {
     RESOLVE_OR_FAIL(path, host);
     FS_TIMED(kFsMeta, FS_CALLER, BaseName(host));
-    fs_timer_.Trace("CreateFile", host);
     ForgetSaveCopies();
     MarkDirtyFile(host);
     MarkDirtyDir(host);
@@ -544,7 +489,6 @@ HLE_FUNC(_ZN2nn2fs10CreateFileEPKcl, uint32_t, fs_CreateFile, (const char* path,
 HLE_FUNC(_ZN2nn2fs10DeleteFileEPKc, uint32_t, fs_DeleteFile, (const char* path)) {
     RESOLVE_OR_FAIL(path, host);
     FS_TIMED(kFsMeta, FS_CALLER, BaseName(host));
-    fs_timer_.Trace("DeleteFile", host);
     ForgetSaveCopies();
     MarkDirtyDir(host);
     return fs_timer_.Ret(unlink(host.c_str()) == 0 ? kOk : FromErrno(errno));
@@ -553,7 +497,6 @@ HLE_FUNC(_ZN2nn2fs10RenameFileEPKcS2_, uint32_t, fs_RenameFile, (const char* fro
     RESOLVE_OR_FAIL(from, a);
     RESOLVE_OR_FAIL(to, b);
     FS_TIMED(kFsMeta, FS_CALLER, BaseName(b));
-    fs_timer_.Trace("RenameFile", b);
     ForgetSaveCopies();
     MarkDirtyDir(a);
     MarkDirtyDir(b);
@@ -566,14 +509,12 @@ HLE_FUNC(_ZN2nn2fs10RenameFileEPKcS2_, uint32_t, fs_RenameFile, (const char* fro
 HLE_FUNC(_ZN2nn2fs15CreateDirectoryEPKc, uint32_t, fs_CreateDirectory, (const char* path)) {
     RESOLVE_OR_FAIL(path, host);
     FS_TIMED(kFsMeta, FS_CALLER, BaseName(host));
-    fs_timer_.Trace("CreateDirectory", host);
     MarkDirtyDir(host);
     return fs_timer_.Ret(mkdir(host.c_str(), 0775) == 0 ? kOk : FromErrno(errno));
 }
 HLE_FUNC(_ZN2nn2fs15DeleteDirectoryEPKc, uint32_t, fs_DeleteDirectory, (const char* path)) {
     RESOLVE_OR_FAIL(path, host);
     FS_TIMED(kFsMeta, FS_CALLER, BaseName(host));
-    fs_timer_.Trace("DeleteDirectory", host);
     ForgetSaveCopies();
     MarkDirtyDir(host);
     return fs_timer_.Ret(rmdir(host.c_str()) == 0 ? kOk : FromErrno(errno));
@@ -581,7 +522,6 @@ HLE_FUNC(_ZN2nn2fs15DeleteDirectoryEPKc, uint32_t, fs_DeleteDirectory, (const ch
 HLE_FUNC(_ZN2nn2fs26DeleteDirectoryRecursivelyEPKc, uint32_t, fs_DeleteDirectoryRecursively, (const char* path)) {
     RESOLVE_OR_FAIL(path, host);
     FS_TIMED(kFsMeta, FS_CALLER, BaseName(host));
-    fs_timer_.Trace("DeleteDirectoryRecursively", host);
     ForgetSaveCopies();
     MarkDirtyDir(host);
     return fs_timer_.Ret(RemoveTree(host) == 0 ? kOk : FromErrno(errno));
@@ -590,8 +530,6 @@ HLE_FUNC(_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc, uint32_t, fs_Get
          (int* out, const char* path)) {
     RESOLVE_OR_FAIL(path, host);
     FS_TIMED(kFsMeta, FS_CALLER, BaseName(host));
-    fs_timer_.Trace("GetEntryType", host);
-    fs_timer_.guest = path;
     struct stat st;
     if (stat(host.c_str(), &st) != 0) return fs_timer_.Ret(FromErrno(errno));
     *out = S_ISDIR(st.st_mode) ? 0 : 1;

@@ -51,7 +51,6 @@ void* FindSdkData(const std::string& name, uint64_t size_hint) {
         auto& copy = SdkDataCopies()[name];
         copy.assign(rt.sdk_nso.image.begin() + s.value, rt.sdk_nso.image.begin() + s.value + size);
         copy.resize(std::max<size_t>(copy.size(), 16));
-        LOGD(kTag, "data import %s copied from sdk (%llu bytes)", name.c_str(), (unsigned long long)size);
         return copy.data();
     }
     return nullptr;

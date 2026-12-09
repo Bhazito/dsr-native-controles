@@ -363,14 +363,6 @@ bool ProgramSetShaders(void* program, int count, const ShaderData* stages) {
                     memcpy(&coff, c + 0x700, 4);
                     if (csize && csize <= 0x10000 && coff >= n && coff < 0x100000 && GuestRangeValid(a + coff, csize))
                         sc->constants.assign(p + coff, p + coff + csize);
-                    static int logged = 0;
-                    if (csize && logged < 6) {
-                        logged++;
-                        float f[2] = {};
-                        if (sc->constants.size() >= 8) memcpy(f, sc->constants.data(), 8);
-                        LOGI("nvn.null", "shader constants: %u bytes at +0x%x%s (%g, %g, ...)", csize, coff,
-                             sc->constants.empty() ? " NOT READABLE" : "", f[0], f[1]);
-                    }
                 }
             }
             uint64_t h = 1469598103934665603ull;
@@ -457,12 +449,6 @@ bool TexInitialize(void* tex, const void* b) {
         uint8_t* dst = reinterpret_cast<uint8_t*>(PoolBase(t.pool) + uint64_t(t.offset));
         const size_t n = ComputeLayout(t).total;
         if (dst && dst != t.packaged_data) memcpy(dst, t.packaged_data, n);
-        static std::atomic<int> logged{0};
-        if (logged.fetch_add(1) < 6)
-            LOGI(kTag, "packaged texture %dx%dx%d format %d levels %d: %zu bytes, layout %02x %02x %02x %02x %02x %02x %02x %02x",
-                 t.width, t.height, t.depth, t.format, t.levels, n, t.packaged_layout[0], t.packaged_layout[1],
-                 t.packaged_layout[2], t.packaged_layout[3], t.packaged_layout[4], t.packaged_layout[5],
-                 t.packaged_layout[6], t.packaged_layout[7]);
     }
     t.packaged_data = nullptr;
     g_textures.Get(tex) = t;

@@ -728,7 +728,6 @@ public:
                     if (capture_active_) CaptureEndOfPass();
                     st_.num_rt = c.num_rt;
                     st_.rts = c.rts ? *c.rts : std::vector<TexRef>{};
-                    LogTargets(st_.rts, st_.num_rt);
                     for (size_t i = 0; i < st_.rts.size(); i++)
                         if (st_.rts[i].valid && IsWatchedTexture(st_.rts[i].addr) && watch_logs_++ < 40)
                             LOGI(kTag, "face texture diagnostics: @%llx set as render target %zu (list %llu)",
@@ -835,9 +834,6 @@ public:
                 }
                 case CmdType::BindProgram: {
                     const auto* code = static_cast<const ShaderCode*>(c.obj.get());
-                    if (program_binds_logged_.size() < 12 &&
-                        program_binds_logged_.insert(c.index * 16 + (code ? code->stage + 1 : 0)).second)
-                        LOGI(kTag, "program bind: stage bits 0x%x, program stage %d", c.index, code ? code->stage : -1);
                     for (int s = 0; s < 2; s++) {
                         if (!(c.index & (1 << s))) continue;
                         const ShaderCode* want = (code && code->stage == s) ? code : nullptr;
@@ -871,7 +867,6 @@ public:
                     for (size_t i = 0; i < v.size(); i++) {
                         const size_t idx = size_t(c.index) + i;
                         if (idx < 18) st_.uniforms[c.stage][idx] = v[i];
-                        LogUniformBind(c.stage, int(idx), v[i]);
                     }
                     break;
                 }
@@ -3518,9 +3513,6 @@ private:
         return true;
     }
     VkDescriptorPool MakeDescriptorPool() {
-        LOGI(kTag, "uniform buffers: up to %u with dynamic offsets per pipeline layout, alignment %llu, range %u",
-             props_.limits.maxDescriptorSetUniformBuffersDynamic,
-             (unsigned long long)props_.limits.minUniformBufferOffsetAlignment, props_.limits.maxUniformBufferRange);
         VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16384},
                                         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16384},
                                         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024},
@@ -4356,9 +4348,7 @@ private:
         const bool mutable_fmt = img.twin != VK_FORMAT_UNDEFINED && (!lean_images_ || mutable_addrs_.count(t.addr));
         if (!AllocImage(img, storage, mutable_fmt, &img.image, &img.memory)) return nullptr;
         img.serial = ++image_serial_;
-        if (images_created_++ < 48)
-            LOGI(kTag, "image %dx%d%s NVN format %d (target %d, %d levels, %d layers) -> Vulkan format %d", img.width,
-                 img.height, img.depth > 1 ? "x3D" : "", img.nvn_format, img.target, img.levels, img.layers, vf);
+        images_created_++;
         img.uid = ++image_uids_;
         return &(images_[t.addr] = img);
     }
@@ -4918,18 +4908,6 @@ private:
         });
         img.written = true;
         uploads_++;
-        if (img.width == 256 && img.height == 1 && fi.bytes_per_block == 16 && GuestRangeValid(t.addr, 4096)) {
-            // Diagnostics (brightness): the final pass's colour lookup table.
-            const float* lut = reinterpret_cast<const float*>(t.addr);
-            static int logged = 0;
-            if (logged++ < 40)
-                LOGI(kTag, "lookup table 256x1 @%llx uploaded: [0] %.4f %.4f %.4f | [64] %.4f | [128] %.4f | [255] %.4f %.4f %.4f",
-                     (unsigned long long)t.addr, lut[0], lut[1], lut[2], lut[64 * 4], lut[128 * 4], lut[255 * 4],
-                     lut[255 * 4 + 1], lut[255 * 4 + 2]);
-        }
-        if (uploads_ <= 24)
-            LOGI(kTag, "uploaded texture %dx%d format %d (%d levels, %d layers, %zu bytes)", img.width, img.height,
-                 img.nvn_format, img.levels, img.layers, needed);
     }
 
     // The Vulkan format a view with NVN format `view_nvn` uses on `img` (UNDEFINED: the image's own).
@@ -5716,17 +5694,6 @@ private:
                                  layout.linear, 0, 0, 0, uint32_t(rb.row), uint32_t(rb.rows), 1, sl.ptr + rb.off, rb.row,
                                  rb.row * rb.rows);
                 rt_writebacks_++;
-                if (rb.tex.format == 10 && rb.row * rb.rows <= 4096) {  // R32F luminance / exposure (diagnostics)
-                    static std::chrono::steady_clock::time_point last;
-                    static std::set<uint64_t> seen;
-                    const auto now = std::chrono::steady_clock::now();
-                    if (seen.insert(rb.dst).second || now - last > std::chrono::seconds(10)) {
-                        last = now;
-                        const float* f = reinterpret_cast<const float*>(sl.ptr + rb.off);
-                        LOGI(kTag, "written back %zux%zu R32F @%llx: texel 0 = %.4f, texel 1 = %.4f",
-                             rb.row / 4, rb.rows, (unsigned long long)rb.dst, f[0], f[1]);
-                    }
-                }
                 continue;
             }
             const size_t span = rb.dst_image_stride * (rb.depth - 1) + rb.dst_stride * (rb.rows - 1) + rb.row;
@@ -8089,7 +8056,6 @@ private:
 
         Phase(5);
         // ---- queue the draw: the recorder thread builds its descriptor sets and records it --------------------
-        LogOneShotDraw(p, colors, depth);
         first_draw_ = {&p, fs, modes, depth != nullptr, shader_depth_test};
         const bool rendering_ok = EnsureRendering(colors, depth, &extent);
         first_draw_ = {};
@@ -8793,25 +8759,6 @@ private:
     // (it appears a frame or two later), not for something drawn once into a texture the game keeps (the player's
     // face is drawn into its texture when a character loads: skipped, the texture kept garbage). A draw into a
     // target that was not drawn into in the last 2 lists waits for its pipeline.
-    // Diagnostics (face texture): draws into small colour targets (up to 256x256) not drawn in the last 2 lists
-    // are logged (the first 60 targets). (They were also written back to game memory after the list, for frame
-    // captures. Those targets' memory is often reused for streamed textures: a write-back landing after that
-    // overwrote textures of the new area. Only the 64x64 exposure targets are written back now.)
-    std::unordered_set<uint64_t> one_shot_logged_;
-    void LogOneShotDraw(const DrawParams& p, const std::vector<Image*>& colors, const Image* depth) {
-        for (size_t i = 0; i < colors.size(); i++) {
-            Image* c = colors[i];
-            if (!c || c->attached_list + 2 >= list_counter_ || size_t(c->width) * c->height > 256 * 256) continue;
-            if (one_shot_logged_.size() >= 60 || !one_shot_logged_.insert(c->addr ^ list_counter_ << 40).second) continue;
-            const uint64_t vsh = st_.program[0] ? st_.program[0]->hash : 0, fsh = st_.program[1] ? st_.program[1]->hash : 0;
-            LOGI(kTag, "draw into a texture not drawn recently: rt%zu fmt %d %dx%d @%llx (%s) | vs %016llx fs %016llx | "
-                 "%s count %u, %u instances | blend %u mask %08x | depth %s, test %d write %d | %d targets",
-                 i, c->nvn_format, c->width, c->height, (unsigned long long)c->addr, c->written ? "drawn before" : "new",
-                 (unsigned long long)vsh, (unsigned long long)fsh, p.index_type >= 0 ? "indexed" : "arrays", p.count,
-                 p.instances, st_.color.blend_enable, st_.channel.mask, depth ? "yes" : "no", st_.depth.depth_test,
-                 st_.depth.depth_write, st_.num_rt);
-        }
-    }
     VkPipeline WaitForOneShot(const std::vector<Image*>& colors, const Image* depth) {
         bool one_shot = false;
         for (const Image* c : colors)
@@ -9031,10 +8978,6 @@ private:
             pipelines_[key] = pipeline;
             if (pipeline) pipelines_fast_.Insert(fk.h, pipeline);
         }
-        if (pipeline && pipelines_.size() <= 8)
-            LOGI(kTag, "pipeline %zu: %zu attributes, %zu targets, depth format %d, topology %d, blend %s",
-                 pipelines_.size(), vin.attributes.size(), color_formats.size(), int(depth_format), int(topology),
-                 (st_.color.blend_enable & 1) ? "on" : "off");
         return pipeline;
     }
 
@@ -9738,13 +9681,6 @@ private:
             LOGW(kTag, "%s shader reads c[%u] but nothing is bound there (zeros used)", stage ? "pixel" : "vertex", n);
     }
 
-    void LogUniformBind(int stage, int index, const BufferRange& r) {
-        const uint64_t bit = 1ull << ((stage & 1) * 32 + (index & 31));  // called for every bind: no strings
-        if (ubo_binds_seen_ & bit) return;
-        ubo_binds_seen_ |= bit;
-        LOGI(kTag, "uniform buffer bound: stage %d index %d (%llu bytes)", stage, index, (unsigned long long)r.size);
-    }
-    uint64_t ubo_binds_seen_ = 0;
 
     void ReportDraws() {
         auto now = std::chrono::steady_clock::now();
@@ -10133,30 +10069,6 @@ private:
         fast_draws_ = 0;
         exec_ms_ = wait_ms_ = 0;
         upload_bytes_ = upload_hits_ = 0;
-    }
-
-    void LogTargets(const std::vector<TexRef>& rts, int num_rt) {
-        if (target_sets_logged_ >= 24 || list_counter_ > 2000) return;
-        uint64_t key = 1469598103934665603ull;
-        bool any = false;
-        for (size_t i = 0; i < rts.size(); i++) {
-            const TexRef& t = rts[i];
-            if (!t.valid) continue;
-            any = true;
-            key = (key ^ (t.addr + uint64_t(t.tex.format) * 7919 + i)) * 1099511628211ull;
-        }
-        if (!any || !logged_targets_.insert(key).second) return;
-        std::string desc;
-        for (size_t i = 0; i < rts.size(); i++) {
-            const TexRef& t = rts[i];
-            if (!t.valid) continue;
-            char buf[64];
-            snprintf(buf, sizeof(buf), "%s%s%dx%d fmt %d", desc.empty() ? "" : ", ",
-                     int(i) == num_rt ? "depth " : "", t.tex.width, t.tex.height, t.tex.format);
-            desc += buf;
-        }
-        target_sets_logged_++;
-        LOGI(kTag, "render targets: %s", desc.c_str());
     }
 
     template <typename... A>
@@ -12220,11 +12132,11 @@ private:
     uint64_t presented_ = 0, drawn_ = 0, list_counter_ = 0, reuploads_ = 0;
     uint64_t image_serial_ = 0;
     int swapchains_created_ = 0, images_created_ = 0, clear_colors_logged_ = 0,
-        target_sets_logged_ = 0, shaders_translated_ = 0, shader_failures_logged_ = 0, uploads_ = 0, flushes_ = 0,
+        shaders_translated_ = 0, shader_failures_logged_ = 0, uploads_ = 0, flushes_ = 0,
         b2t_logged_ = 0, constants_logged_ = 0, handles_logged_ = 0;
     bool logged_first_image_ = false;
     std::map<std::string, uint64_t> skipped_;
-    std::set<int> unknown_formats_, program_binds_logged_;
+    std::set<int> unknown_formats_;
     std::map<int, Image*> fallbacks_;
     std::set<uint64_t> logged_clears_, logged_targets_;
     std::set<std::string> logged_once_, missing_ubo_logged_, ubo_binds_logged_;

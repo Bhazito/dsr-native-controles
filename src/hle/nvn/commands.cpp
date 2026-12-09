@@ -491,11 +491,6 @@ void SetSamplerPool(void* cb, const void* pool) {
     c.type = CmdType::SetSamplerPool;
     c.src_addr = reinterpret_cast<uint64_t>(pool);
     Append(cb, std::move(c));
-    static std::mutex m;
-    static std::unordered_map<const void*, int> seen;
-    std::lock_guard<std::mutex> lk(m);
-    if (seen.size() < 16 && seen.emplace(pool, 0).second)
-        LOGI(kTag, "command buffer %p binds sampler pool %p (%zu pools bound so far)", cb, pool, seen.size());
 }
 void BindTexture(void* cb, int stage, int index, uint64_t handle) {
     BindOne(cb, CmdType::BindTextures, ResolveHandle(cb, handle), stage, index);
@@ -542,9 +537,6 @@ void SetScissors(void* cb, int first, int n, const int* v) {
 void SetDepthRange(void* cb, float n, float f) { SetF(cb, CmdType::SetDepthRange, n, f); }
 // Depth bias (polygon offset), as glPolygonOffsetClamp: used by the game's shadow map passes.
 void SetPolygonOffsetClamp(void* cb, float factor, float units, float clamp) {
-    static std::atomic<int> logged{0};
-    if (logged.fetch_add(1) < 4)
-        LOGI("nvn", "polygon offset: factor %g, units %g, clamp %g", factor, units, clamp);
     SetF(cb, CmdType::SetPolygonOffset, factor, units, clamp);
 }
 void SetAlphaRef(void* cb, float ref) { SetF(cb, CmdType::SetAlphaRef, ref); }
@@ -850,9 +842,6 @@ int SyncWait(const void* sync, uint64_t timeout_ns) {
         auto it = g_sync_targets.find(sync);
         if (it != g_sync_targets.end()) target = it->second;
     }
-    static std::atomic<int> logged{0};
-    if (logged < 6 && logged++ < 6)
-        LOGI(kTag, "nvnSyncWait(%p): %s", sync, !target ? "no pending work" : Queue().Completed() >= target ? "already done" : "waits");
     if (!target || Queue().Completed() >= target) return 0;
     DSR_NOTE_WAIT("nvnSyncWait", sync);
     os::BlockedScope blocked;

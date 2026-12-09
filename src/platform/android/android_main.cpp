@@ -1930,14 +1930,8 @@ int32_t OnInput(android_app* app, AInputEvent* ev) {
             ((src & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD || (src & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK ||
              (src & AINPUT_SOURCE_DPAD) == AINPUT_SOURCE_DPAD))
             HideTouchControlsForController(app);
-        static int logged = 0;
         const int32_t code = AKeyEvent_getKeyCode(ev);
         uint64_t b = KeyToButton(code);
-        if (logged < 40 && AKeyEvent_getAction(ev) == AKEY_EVENT_ACTION_DOWN) {
-            logged++;
-            LOGI(kTag, "input: key %d down (source 0x%x) -> %s", code, AInputEvent_getSource(ev),
-                 b ? "mapped" : "not mapped");
-        }
         if (!b) return 0;
         if (AKeyEvent_getAction(ev) == AKEY_EVENT_ACTION_DOWN)
             g_pad.buttons |= b;

@@ -258,7 +258,6 @@ private:
     };
     bool Smooth() const { return pacing_; }  // the pacer thread runs (it also copes with the stream going away)
     void Released(int n) {
-        TraceReleases(n);
         if (event_) dsr::hle::os::SignalSystemEvent(event_);
     }
     void Pace() {
@@ -317,23 +316,6 @@ private:
             if (n) Released(n);
         }
 #endif
-    }
-    // Diagnostics (movie stutter): intervals between the first releases of each stream, logged once.
-    std::chrono::steady_clock::time_point trace_last_{};
-    std::string trace_;
-    int traced_ = 0;
-    void TraceReleases(int n) {
-        if (traced_ >= 120) return;
-        const auto now = std::chrono::steady_clock::now();
-        if (traced_ > 0) {
-            char b[24];
-            snprintf(b, sizeof(b), " %.0f%s", std::chrono::duration<double, std::milli>(now - trace_last_).count(),
-                     n > 1 ? ("x" + std::to_string(n)).c_str() : "");
-            trace_ += b;
-        }
-        trace_last_ = now;
-        if (++traced_ == 120)
-            LOGI(kTag, "audio out (%d ch) buffer releases, ms apart (xN: N at once):%s", channels_, trace_.c_str());
     }
 
     // The game may open the output with 1, 2 or 6 (5.1: FL FR FC LFE BL BR) channels; the host stream is
