@@ -134,6 +134,22 @@ public final class FpsCounter {
         }
     }
 
+    /** The activity is going away (the game keeps running): the next activity's configure() adds the counter again. */
+    static void activityDestroyed(Activity activity) {
+        sHandler.removeCallbacks(sTick);
+        sHandler.removeCallbacks(sGraphTick);
+        if (sRoot != null) {
+            try {
+                activity.getWindowManager().removeViewImmediate(sRoot);
+            } catch (Exception ignored) {
+                // the window is already gone
+            }
+        }
+        sRoot = null;
+        sView = null;
+        sGraph = null;
+    }
+
     private static void remove(Activity activity) {
         sHandler.removeCallbacks(sTick);
         sHandler.removeCallbacks(sGraphTick);

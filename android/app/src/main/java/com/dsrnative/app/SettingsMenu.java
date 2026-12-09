@@ -194,6 +194,19 @@ public final class SettingsMenu {
         }, 1500));
     }
 
+    /** The activity is going away (the game keeps running): an open menu goes with it and the game is released. */
+    static void activityDestroyed(Activity activity) {
+        final SettingsMenu m = sOpen;
+        if (m == null || m.mA != activity) return;
+        sOpen = null;
+        try {
+            if (m.mDialog != null) m.mDialog.dismiss();
+        } catch (Exception ignored) {
+            // the window is already gone
+        }
+        nativeMenuOpen(false);
+    }
+
     /** Called by native code when - and + have been held for a second. */
     public static void show(final Activity activity) {
         activity.runOnUiThread(() -> {
@@ -583,9 +596,6 @@ public final class SettingsMenu {
                 "0");
 
         section(Strings.t("sec_gpu"));
-        choice("skip_hidden", Strings.t("hidden_t"), Strings.t("hidden_n") + " " + Strings.t("changes_next"),
-                new String[] {"0", "1", "2"},
-                new String[] {Strings.t("off"), Strings.t("hidden_gentle"), Strings.t("hidden_aggr")}, "0");
         toggle("texture_mip_skip", Strings.t("mip_t"), Strings.t("mip_n") + " " + Strings.t("changes_next"), "1", "0",
                 "0");
         choice("geo_cache_mb", Strings.t("geo_t"), Strings.t("geo_n") + " " + Strings.t("changes_next"),
@@ -617,6 +627,10 @@ public final class SettingsMenu {
                 new String[] {"4", "6", "8"}, new String[] {Strings.t("astcb_4"), Strings.t("astcb_6"), Strings.t("astcb_8")}, "4");
         toggle("mali_barriers", Strings.t("malib_t"), Strings.t("malib_n") + " " + Strings.t("changes_next"), "1", "0",
                 "0");
+        // Skip hidden objects: from Mali captures (PR #47); on Adreno its checks cost more than they saved (2026-12-08).
+        choice("skip_hidden", Strings.t("hidden_t"), Strings.t("hidden_n") + " " + Strings.t("changes_next"),
+                new String[] {"0", "1", "2"},
+                new String[] {Strings.t("off"), Strings.t("hidden_gentle"), Strings.t("hidden_aggr")}, "0");
         choice("skip_prepass", Strings.t("prepass_t"), Strings.t("prepass_n") + " " + Strings.t("prepass_alpha_n") + " "
                 + Strings.t("changes_next"), new String[] {"0", "2", "1"},
                 new String[] {Strings.t("off"), Strings.t("prepass_alpha"), Strings.t("prepass_all")}, "0");

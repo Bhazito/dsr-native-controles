@@ -3060,6 +3060,19 @@ private:
         LOGI(kTag, "GPU: %s, Vulkan %u.%u.%u, driver 0x%x (%u.%u)", props_.deviceName, VK_VERSION_MAJOR(props_.apiVersion),
              VK_VERSION_MINOR(props_.apiVersion), VK_VERSION_PATCH(props_.apiVersion), props_.driverVersion,
              VK_VERSION_MAJOR(props_.driverVersion), VK_VERSION_MINOR(props_.driverVersion));
+        // Adreno (OnePlus 6T, Adreno 630, 2026-12-08): skip_hidden cost about 2.5 ms of GPU time a frame (its checks;
+        // the depth-only pass took 8-14 ms with them, 2-5 ms without) and left almost nothing out while moving;
+        // skip_prepass saved 1-2 ms at most (the colour pass then shades the overdraw the pre-pass rejected). Both are
+        // off by default and meant for Mali: said in the log when they are on here.
+        if (props_.vendorID == 0x5143) {
+            const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+            if (c.skip_hidden)
+                LOGI(kTag, "skip_hidden is on: on Adreno its checks can cost more GPU time than they save (off is "
+                     "usually faster here)");
+            if (c.skip_prepass)
+                LOGI(kTag, "skip_prepass is on: on Adreno it saves little (the depth pre-pass helps the colour pass "
+                     "here)");
+        }
         // mali_bc (Mali only, experimental; the BC support of the malisx2 driver): 0 = native BC when the driver
         // reports it (malisx2 does on Mali-G52 / G57 / G610), 1 = the same after a test of every BC format (then BC
         // textures are used as they are), 2 = never native BC on Mali: converted to ASTC / ETC2 / decoded.
@@ -6237,6 +6250,27 @@ private:
     // The game's tone-mapping pixel shader (its code hash): its exposure constant is scaled by the `exposure`
     // setting.
     static constexpr uint64_t kToneMapShaderHash = 0x9ea3c1ced6b87f4cull;
+    // The bloom bright pass (reads the previous frame's 320x180 downsample, keeps what is above a threshold).
+    static constexpr uint64_t kBrightPassShaderHash = 0xf503d9c09783ac14ull;
+    void LogPostFxConstants(bool tone_map, uint32_t n, const uint8_t* src, size_t size, float exposure) {
+        const size_t first = tone_map ? 48 : 0, end = std::min<size_t>(size / 16, tone_map ? 64 : 32);
+        std::string line;
+        char d[112];
+        for (size_t v = first; v < end; v++) {
+            float f[4];
+            memcpy(f, src + v * 16, sizeof(f));
+            snprintf(d, sizeof(d), " [%zu] %g %g %g %g", v, f[0], f[1], f[2], f[3]);
+            line += d;
+        }
+        LOGI(kTag, "capture %s (pass %u): fs c%u (%zu B):%s", tone_map ? "tone map" : "bloom bright pass", capture_pass_, n,
+             size, line.empty() ? " none" : line.c_str());
+        if (tone_map && n == 3 && size >= 56 * 16 + 12) {
+            float e;
+            memcpy(&e, src + 56 * 16 + 8, sizeof(e));
+            LOGI(kTag, "capture tone map: exposure %g from the game (c3[56].z), exposure setting %.2f, %g used", e,
+                 exposure, e * exposure);
+        }
+    }
     uint64_t readbacks_done_ = 0, readbacks_recorded_ = 0, rt_writebacks_ = 0, reports_done_ = 0;
     // Small render targets (luminance / exposure textures) are copied back to game memory after each list, in
     // the texture's own layout: on Switch the CPU can read what the GPU rendered straight from memory, and the
@@ -7495,16 +7529,49 @@ private:
         // ---- skip_hidden (experimental; from PR #47): world draws that covered no pixel lately are left out ----------
         uint64_t occ_key = 0;
         bool occ_query = false;
-        if (dsr::GetRuntime().config.skip_hidden && !capture_active_ && OccCandidate(p, colors, depth, shader_depth_test) &&
-            OccKey(p, vin, uint32_t(depth->width), &occ_key)) {
-            occ_judged_++;
-            if (!colors.empty() && colors[0] && occ_cam_frame_ != occ_frame_) OccCamera();
-            const int act = OccDecide(occ_key);
-            if (act == 2) {
-                occ_skipped_++;
-                return;
+        if (dsr::GetRuntime().config.skip_hidden && !capture_active_ && OccCandidate(p, colors, depth, shader_depth_test)) {
+            if (occ_twin_frame_ != occ_frame_) {
+                occ_twin_skipped_.clear();
+                occ_twin_frame_ = occ_frame_;
             }
-            occ_query = act == 1;
+            bool any_color = false;
+            for (Image* c : colors) any_color |= c != nullptr;
+            const bool colour_writes = any_color && (st_.channel.mask & 0xF) != 0;
+            const uint64_t twin = PrepassKey(p, depth->addr);
+            if (!colour_writes) {
+                // One check per object: a depth-only (pre-pass) draw gets no query of its own. It follows the last
+                // decision for its colour twin (same mesh, same depth buffer): left out when that one would be. Its
+                // checks cost most on Adreno (the depth-only pass took 8-14 ms with them, 2-5 ms without).
+                occ_judged_++;
+                // The camera, from the first world draw (the pre-pass comes before the colour pass; not a square
+                // shadow map, whose camera is the light's).
+                if (depth->width != depth->height && occ_cam_frame_ != occ_frame_) OccCamera();
+                const auto it = occ_twin_.find(twin);
+                if (it != occ_twin_.end() && OccDecide(it->second, true) == 2) {
+                    if (occ_twin_skipped_.size() < 8192) occ_twin_skipped_.insert(twin);
+                    occ_skipped_++;
+                    occ_twin_left_++;
+                    return;
+                }
+            } else if (OccKey(p, vin, uint32_t(depth->width), &occ_key)) {
+                occ_judged_++;
+                if (!colors.empty() && colors[0] && occ_cam_frame_ != occ_frame_) OccCamera();
+                if (occ_twin_.size() > 40000) occ_twin_.clear();
+                occ_twin_[twin] = occ_key;
+                const int act = OccDecide(occ_key, false);
+                if (act == 2) {
+                    occ_skipped_++;
+                    return;
+                }
+                occ_query = act == 1;
+                // Its depth-only twin was left out this frame but this draw is not (a result came in between): it
+                // writes the depth itself, as the pre-pass would have.
+                if (occ_twin_skipped_.count(twin) && !st_.depth.depth_write) {
+                    st_.depth.depth_write = true;  // restored when this draw is done (ForceDepthWrite)
+                    force_depth_write.p = &st_.depth.depth_write;
+                    occ_twin_wrote_++;
+                }
+            }
         }
 
         Begin();
@@ -7849,6 +7916,12 @@ private:
                         }
                     }
                     if (off != VK_WHOLE_SIZE) bi = {stream_, off, padded};
+                    // Frame captures (brightness reports, #138: Crystal Cave too bright): the tone-mapping pass's
+                    // constants around its exposure (fs c3[48..63]) and the bloom bright pass's constants, as vec4s,
+                    // each in a line of its own, plus the exposure the game set and the one used.
+                    if (capture_active_ && stage == 1 && n >= kCbufBase &&
+                        (code.hash == kToneMapShaderHash || code.hash == kBrightPassShaderHash))
+                        LogPostFxConstants(code.hash == kToneMapShaderHash, n, src, size, exposure);
                 } else {
                     MissingUniform(stage, n);
                 }
@@ -9948,12 +10021,16 @@ private:
         prepass_skipped_ = prepass_converted_ = prepass_unmatched_ = prepass_kept_ = 0;
         if (dsr::GetRuntime().config.skip_hidden)
             LOGI(kTag, "skip_hidden %s: %llu draws judged, %llu left out, %llu drawn with a visibility query (%llu of them "
-                 "hidden ones while the camera moved), %llu kept until their retest's result, %llu came back into view, "
-                 "%zu draws tracked (last 10 s)", dsr::GetRuntime().config.skip_hidden == 1 ? "gentle" : "aggressive",
+                 "hidden ones while the camera turned fast), %llu kept until their retest's result, %llu came back into view, "
+                 "%zu draws tracked; %llu left out while the camera moved slowly, %llu depth-only twins left out with "
+                 "theirs, %llu colour draws writing the depth for a left-out twin (last 10 s)",
+                 dsr::GetRuntime().config.skip_hidden == 1 ? "gentle" : "aggressive",
                  (unsigned long long)occ_judged_, (unsigned long long)occ_skipped_, (unsigned long long)occ_queried_,
                  (unsigned long long)occ_moving_frames_, (unsigned long long)occ_kept_, (unsigned long long)occ_woke_,
-                 occ_state_.size());
+                 occ_state_.size(), (unsigned long long)occ_slow_left_, (unsigned long long)occ_twin_left_,
+                 (unsigned long long)occ_twin_wrote_);
         occ_judged_ = occ_skipped_ = occ_queried_ = occ_woke_ = occ_moving_frames_ = occ_kept_ = 0;
+        occ_slow_left_ = occ_twin_left_ = occ_twin_wrote_ = 0;
         prehash_used_ = prehash_inline_ = 0;
         if (geo_buf_) {
             LOGI(kTag, "geometry cache: %llu reused, %llu copied (%.1f MB), %llu volatile (streamed); segment %d of %d "
@@ -11788,16 +11865,27 @@ private:
         *out = h;
         return true;
     }
-    // skip_hidden 1 (gentle, the default): what popped in while the camera turns was geometry at the screen's edges,
+    // skip_hidden 1 (gentle): what popped in while the camera turns was geometry at the screen's edges,
     // hidden only because it was off screen, whose retest came 3 frames later and its result 2 more. Now:
-    // - while the camera moves (its matrix, the first 64 bytes of a world draw's vertex constants, changed this
-    //   frame or in the last kOccStillFrames frames) nothing is left out: every draw is drawn, with a query;
+    // - while the camera turns fast (its matrix, the first 64 bytes of a world draw's vertex constants, changed by
+    //   more than kOccFastTurn this frame or in the last kOccStillFrames frames) nothing is left out: every draw is
+    //   drawn, with a query. Slower movement still leaves hidden draws out, retested every kOccSlowRetest frames
+    //   (it used to count as moving too: in play almost nothing was left out, OnePlus 6T logs);
     // - a draw needs kOccGentleTests empty results in a row (not 2) before it is left out;
     // - a retested draw stays drawn (without a query) until its result is in, so it never blinks in for a frame.
     // skip_hidden 2 (aggressive) is the first version: more saving, more pop-in.
     static constexpr uint8_t kOccGentleTests = 4;
     static constexpr uint32_t kOccGentleRetest = 4;
     static constexpr uint32_t kOccStillFrames = 8;
+    static constexpr float kOccFastTurn = 0.03f;
+    static constexpr uint32_t kOccSlowRetest = 2;
+    uint32_t occ_moved_frame_ = ~0u - 1000;  // frame the camera last moved at all
+    uint64_t occ_slow_left_ = 0, occ_twin_left_ = 0, occ_twin_wrote_ = 0;
+    // One check per object: pre-pass key (PrepassKey: mesh + depth buffer) -> the colour draw's key; the depth-only
+    // twins left out this frame.
+    std::unordered_map<uint64_t, uint64_t> occ_twin_;
+    std::unordered_set<uint64_t> occ_twin_skipped_;
+    uint32_t occ_twin_frame_ = ~0u;
     float occ_cam_[16] = {};
     uint32_t occ_cam_frame_ = ~0u;  // frame of the last camera sample
     uint32_t occ_still_ = 0;        // frames the camera has not moved
@@ -11809,38 +11897,58 @@ private:
         if (!c3.address || c3.size < 64 || !GuestRangeValid(c3.address, 64)) return;
         float m[16];
         memcpy(m, reinterpret_cast<const void*>(c3.address), sizeof(m));
-        bool moved = false;
-        for (int i = 0; i < 16 && !moved; i++) {
-            const float d = std::fabs(m[i] - occ_cam_[i]);
-            moved = !(d <= 1e-4f * std::max(1.0f, std::fabs(m[i])));  // (NaN counts as moved)
+        // How far it moved: the largest change of an element, relative to its size (at least 1). Above kOccFastTurn
+        // (about 1.7 degrees of turn a frame, 50 a second at 30 fps) it counts as a fast turn, when geometry comes in
+        // at the screen's edges: nothing is left out then. Slower movement still leaves hidden draws out.
+        float change = 0.0f;
+        for (int i = 0; i < 16; i++) {
+            const float d = std::fabs(m[i] - occ_cam_[i]) / std::max(1.0f, std::fabs(m[i]));
+            change = d == d ? std::max(change, d) : 1.0f;  // (NaN counts as a fast turn)
         }
         memcpy(occ_cam_, m, sizeof(m));
-        if (moved) occ_still_ = 0;
+        if (change > 1e-4f) occ_moved_frame_ = occ_frame_;
+        if (change > kOccFastTurn) occ_still_ = 0;
     }
-    // 0: draw, 1: draw with a query, 2: leave out.
-    int OccDecide(uint64_t key) {
-        if (occ_state_.size() > 40000) occ_state_.clear();  // keys that never repeat: start over
-        OccState& s = occ_state_[key];
-        s.last_seen = occ_frame_;
+    // 0: draw, 1: draw with a query, 2: leave out. `peek`: what it would be, with nothing changed (depth-only twins).
+    int OccDecide(uint64_t key, bool peek) {
+        if (!peek && occ_state_.size() > 40000) occ_state_.clear();  // keys that never repeat: start over
+        OccState* sp;
+        if (peek) {
+            const auto it = occ_state_.find(key);
+            if (it == occ_state_.end()) return 1;
+            sp = &it->second;
+        } else {
+            sp = &occ_state_[key];
+            sp->last_seen = occ_frame_;
+        }
+        OccState& s = *sp;
         const bool gentle = dsr::GetRuntime().config.skip_hidden == 1;
         if (s.hidden >= (gentle ? kOccGentleTests : kOccHiddenTests)) {
             if (s.last_test == occ_frame_) return 1;  // every draw of this key on its retest frame
-            if (gentle && occ_still_ < kOccStillFrames) {  // the camera moves: drawn, and tested again
+            if (gentle && occ_still_ < kOccStillFrames) {  // the camera turns fast: drawn, and tested again
+                if (peek) return 1;
                 s.last_test = occ_frame_;
                 s.test_seq = submit_seq_ + 1;
                 occ_moving_frames_++;
                 return 1;
             }
             if (gentle && s.test_seq > completed_seq_) {  // its retest's result is not in yet: stays drawn
-                occ_kept_++;
+                if (!peek) occ_kept_++;
                 return 0;
             }
-            // Retests staggered by key, so the hidden geometry does not all come back on the same frame.
-            const uint32_t retest = gentle ? kOccGentleRetest : kOccRetest;
+            // Retests staggered by key, so the hidden geometry does not all come back on the same frame. While the
+            // camera moves slowly (gentle), hidden draws are still left out, retested every kOccSlowRetest frames.
+            const bool slow = gentle && occ_frame_ - occ_moved_frame_ < kOccStillFrames;
+            const uint32_t retest = slow ? kOccSlowRetest : gentle ? kOccGentleRetest : kOccRetest;
             const uint32_t since = occ_frame_ - s.last_test;
-            if (since < retest || (occ_frame_ + uint32_t(key >> 7)) % retest != 0) return 2;
+            if (since < retest || (occ_frame_ + uint32_t(key >> 7)) % retest != 0) {
+                if (!peek && slow) occ_slow_left_++;
+                return 2;
+            }
+            if (peek) return 1;
             s.test_seq = submit_seq_ + 1;
         }
+        if (peek) return 1;
         s.last_test = occ_frame_;
         return 1;
     }

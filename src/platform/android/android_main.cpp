@@ -35,6 +35,7 @@
 #include <string>
 #include <cstdlib>
 #include <cstdio>
+#include <mutex>
 #include <thread>
 #include <chrono>
 
@@ -180,6 +181,21 @@ void StartLogcatMirror(int fd) {
 }
 
 android_app* g_app_for_files = nullptr;
+
+// The current activity (global ref), for threads that outlive one: Android can destroy the activity and create a
+// new one while the game keeps running, and the old android_app (and its activity) are gone then. Null between
+// activities. Readers take a local ref under the lock (CurrentActivity) and delete it when done.
+std::mutex g_activity_mu;
+jobject g_activity = nullptr;
+void SetCurrentActivity(JNIEnv* env, jobject activity) {
+    std::lock_guard<std::mutex> lock(g_activity_mu);
+    if (g_activity) env->DeleteGlobalRef(g_activity);
+    g_activity = activity ? env->NewGlobalRef(activity) : nullptr;
+}
+jobject CurrentActivity(JNIEnv* env) {
+    std::lock_guard<std::mutex> lock(g_activity_mu);
+    return g_activity ? env->NewLocalRef(g_activity) : nullptr;
+}
 
 }  // namespace
 extern "C" JNIEXPORT void JNICALL Java_com_dsrnative_app_TextInput_onResult(JNIEnv* env, jclass, jstring text,
@@ -1258,7 +1274,7 @@ void StartTouchControls(android_app* app) {
         LOGW(kTag, "touch controls: could not register natives");
         return;
     }
-    g_touch_cls = static_cast<jclass>(env->NewGlobalRef(cls));
+    if (!g_touch_cls) g_touch_cls = static_cast<jclass>(env->NewGlobalRef(cls));
     jmethodID attach = env->GetStaticMethodID(cls, "attach", "(Landroid/app/Activity;FFZ)V");
     if (attach)
         env->CallStaticVoidMethod(cls, attach, activity, jfloat(g_touch.opacity), jfloat(g_touch.camera_speed),
@@ -1275,7 +1291,6 @@ void StartTouchControls(android_app* app) {
 // steady rumble does not stop between updates). The `rumble` and `rumble_strength` settings apply here.
 void StartRumble(android_app* app) {
     static bool started = false;
-    if (started) return;
     JNIEnv* env = GlueEnv(app);
     if (!env) return;
     jobject activity = app->activity->clazz;
@@ -1300,6 +1315,7 @@ void StartRumble(android_app* app) {
         env->ExceptionClear();
         return;
     }
+    if (started) return;  // a new activity: attached to it, the thread already runs
     started = true;
     auto gcls = static_cast<jclass>(env->NewGlobalRef(cls));
     JavaVM* vm = app->activity->vm;
@@ -1482,11 +1498,24 @@ jbyteArray JNICALL CheatText(JNIEnv* env, jclass, jint i) {
 
 jclass g_menu_cls = nullptr;  // global ref
 
-// Opens the menu when - and + (controller or on-screen) are held together for a second.
-void MenuWatcher(android_app* app) {
+// SettingsMenu.show(the current activity); nothing between activities.
+void ShowMenu(JNIEnv* env, jmethodID show) {
+    jobject activity = CurrentActivity(env);
+    if (!activity) return;
+    env->CallStaticVoidMethod(g_menu_cls, show, activity);
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+    }
+    env->DeleteLocalRef(activity);
+}
+
+// Opens the menu when - and + (controller or on-screen) are held together for a second. Runs for the whole game,
+// across activities: it never touches the android_app it was started from (gone when the activity is recreated).
+void MenuWatcher(JavaVM* vm) {
     pthread_setname_np(pthread_self(), "dsr-menu");
     JNIEnv* env = nullptr;
-    if (app->activity->vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return;
+    if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return;
     const jmethodID show = env->GetStaticMethodID(g_menu_cls, "show", "(Landroid/app/Activity;)V");
     if (!show || env->ExceptionCheck()) {
         env->ExceptionClear();
@@ -1499,13 +1528,7 @@ void MenuWatcher(android_app* app) {
     bool held = false, fired = false;
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(40));
-        if (g_menu_request.exchange(false) && !g_menu_open) {
-            env->CallStaticVoidMethod(g_menu_cls, show, app->activity->clazz);
-            if (env->ExceptionCheck()) {
-                env->ExceptionDescribe();
-                env->ExceptionClear();
-            }
-        }
+        if (g_menu_request.exchange(false) && !g_menu_open) ShowMenu(env, show);
         const bool now_held = ((g_pad_buttons.load() | g_touch_buttons.load()) & both) == both;
         if (!now_held) {
             held = fired = false;
@@ -1518,11 +1541,7 @@ void MenuWatcher(android_app* app) {
         if (!fired && !g_menu_open && clock::now() - since >= std::chrono::milliseconds(1000)) {
             fired = true;
             LOGI(kTag, "- and + held for a second: opening the settings menu");
-            env->CallStaticVoidMethod(g_menu_cls, show, app->activity->clazz);
-            if (env->ExceptionCheck()) {
-                env->ExceptionDescribe();
-                env->ExceptionClear();
-            }
+            ShowMenu(env, show);
         }
     }
 }
@@ -1567,7 +1586,8 @@ void StartSettingsMenu(android_app* app, const std::string& base, const dsr::Run
         LOGW(kTag, "settings menu: could not register natives");
         return;
     }
-    g_menu_cls = static_cast<jclass>(env->NewGlobalRef(cls));
+    const bool first = !g_menu_cls;
+    if (first) g_menu_cls = static_cast<jclass>(env->NewGlobalRef(cls));
     jmethodID configure = env->GetStaticMethodID(
         cls, "configure",
         "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
@@ -1585,7 +1605,8 @@ void StartSettingsMenu(android_app* app, const std::string& base, const dsr::Run
         env->ExceptionClear();
         return;
     }
-    std::thread(MenuWatcher, app).detach();
+    if (!first) return;  // a new activity: configured for it, the watcher already runs
+    std::thread(MenuWatcher, app->activity->vm).detach();
     LOGI(kTag, "settings menu ready: hold - and + for a second to open it");
 }
 
@@ -2051,6 +2072,17 @@ void android_main(android_app* app) {
     LogDeviceInfo();
     app->onAppCmd = OnCmd;
     app->onInputEvent = OnInput;
+    // A new glue thread for every activity: the JNI environment kept from an earlier one is not valid here.
+    g_glue_env = nullptr;
+    if (JNIEnv* env = GlueEnv(app)) SetCurrentActivity(env, app->activity->clazz);
+    // Android destroyed the activity and created this one while the game kept running (time on the home screen):
+    // the touch controls, vibration and settings menu were the old activity's. Attached to this one again.
+    if (g_game_started) {
+        LOGI(kTag, "new activity while the game runs: touch controls, vibration and settings menu attached to it");
+        StartTouchControls(app);
+        StartRumble(app);
+        StartSettingsMenu(app, g_start.base, g_start.cfg);
+    }
     while (!app->destroyRequested) {
         int events;
         android_poll_source* source;
@@ -2067,7 +2099,12 @@ void android_main(android_app* app) {
             StartGame(app);
         }
     }
-    if (g_glue_env) app->activity->vm->DetachCurrentThread();  // attached for the touch controls
+    if (g_glue_env) {
+        SetCurrentActivity(g_glue_env, nullptr);
+        g_app_for_files = nullptr;  // this android_app goes with the activity
+        app->activity->vm->DetachCurrentThread();  // attached for the touch controls
+        g_glue_env = nullptr;
+    }
     LOGI(kTag, "activity destroyed (android_main returning)");
 }
 
