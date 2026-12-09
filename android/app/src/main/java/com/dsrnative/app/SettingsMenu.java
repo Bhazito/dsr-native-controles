@@ -1226,6 +1226,121 @@ public final class SettingsMenu {
         return b == null ? "" : new String(b, UTF8);
     }
 
+    // ---- built-in cheats (runtime/builtin_cheats.cpp): switches and one-off actions on the player's own data ----
+    private static boolean sSaveBackedUp;
+
+    /** The first cheat used since the app started: the save folder is copied to save_backup_<date> first. */
+    private void backupSaveOnce() {
+        if (sSaveBackedUp) return;
+        sSaveBackedUp = true;
+        File base = new File(sSettingsPath).getParentFile();
+        if (base == null) return;
+        File save = new File(base, "save");
+        if (!save.isDirectory()) return;
+        String stamp = new java.text.SimpleDateFormat("yyyyMMdd_HHmmss", Locale.ROOT).format(new java.util.Date());
+        File dest = new File(base, "save_backup_" + stamp);
+        try {
+            copyTree(save, dest);
+            toast(Strings.t("builtin_backup", dest.getName()));
+        } catch (IOException e) {
+            android.util.Log.w("DSRNative", "cheats: save backup failed", e);
+            popup(Strings.t("sec_builtin"), Strings.t("builtin_backup_failed", e.getMessage()));
+        }
+    }
+
+    private static void copyTree(File from, File to) throws IOException {
+        if (from.isDirectory()) {
+            if (!to.isDirectory() && !to.mkdirs()) throw new IOException("cannot create " + to);
+            File[] kids = from.listFiles();
+            if (kids != null)
+                for (File k : kids) copyTree(k, new File(to, k.getName()));
+            return;
+        }
+        try (InputStream in = new java.io.FileInputStream(from); OutputStream out = new FileOutputStream(to)) {
+            byte[] buf = new byte[1 << 16];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        }
+    }
+
+    private static final String[][] BUILTIN = {
+        {"cheat_inf_hp", "bc_hp_t", "bc_hp_n"},
+        {"cheat_inf_stamina", "bc_sp_t", null},
+        {"cheat_items_kept", "bc_items_t", "bc_items_n"},
+        {"cheat_inf_spells", "bc_spells_t", null},
+        {"cheat_durability", "bc_dur_t", null},
+        {"cheat_humanity99", "bc_hum_t", null},
+        {"cheat_keep_souls", "bc_souls_t", "bc_souls_n"},
+    };
+
+    private boolean builtinSupported() {
+        try {
+            return nativeApply("builtin_cheats", "");
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    private void builtinAction(String key, String value) {
+        backupSaveOnce();
+        try {
+            nativeApply(key, value);
+        } catch (Throwable e) {
+            android.util.Log.w("DSRNative", "cheats: nativeApply failed", e);
+            return;
+        }
+        toast(Strings.t("bc_done"));
+    }
+
+    private void buildBuiltinCheats() {
+        section(Strings.t("sec_builtin"));
+        if (!builtinSupported()) {
+            note(Strings.t("builtin_unsupported"));
+            return;
+        }
+        note(Strings.t("builtin_n"));
+        for (String[] b : BUILTIN)
+            toggle(b[0], Strings.t(b[1]), b[2] != null ? Strings.t(b[2]) : null, "1", "0", "0");
+        final String[][] actions = {{"bc_99_t", "cheat_items99", "1"}, {"bc_addsouls_t", "cheat_add_souls", "100000"}};
+        for (final String[] a : actions) {
+            TextView c = chip(Strings.t(a[0]), false);
+            c.setGravity(Gravity.CENTER);
+            c.setOnClickListener(v -> builtinAction(a[1], a[2]));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(8);
+            mBody.addView(c, lp);
+        }
+        TextView hum = chip(Strings.t("bc_sethum_t"), false);
+        hum.setGravity(Gravity.CENTER);
+        hum.setOnClickListener(v -> {
+            final android.widget.EditText in = new android.widget.EditText(mA);
+            in.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+            in.setHint("0 - 99");
+            in.setText("10");
+            in.setSelectAllOnFocus(true);
+            AlertDialog d = new AlertDialog.Builder(mA, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle(Strings.t("bc_sethum_t"))
+                    .setView(in)
+                    .setPositiveButton(Strings.t("ok"), (dlg, w) -> {
+                        int n;
+                        try {
+                            n = Integer.parseInt(in.getText().toString().trim());
+                        } catch (NumberFormatException e) {
+                            return;
+                        }
+                        builtinAction("cheat_set_humanity", Integer.toString(Math.max(0, Math.min(99, n))));
+                    })
+                    .setNegativeButton(Strings.t("cancel"), null)
+                    .create();
+            GameActivity.showImmersive(d);
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(8);
+        mBody.addView(hum, lp);
+    }
+
     private void buildCheatsTab() {
         section(Strings.t("sec_cheats"));
         String list;
@@ -1238,6 +1353,8 @@ public final class SettingsMenu {
             note(Strings.t("cheats_nogame"));
             return;
         }
+        buildBuiltinCheats();
+        section(Strings.t("sec_cheats_files"));
         String[] lines = list.split("\n");
         String[] head = lines[0].split("\t", -1);
         final String file = head.length > 2 ? head[2] : "";
@@ -2424,6 +2541,7 @@ public final class SettingsMenu {
 
     private void applyChoice(String key, String title, String value) {
         if (key.equals("performance_mode")) performanceScale("1".equals(value));
+        if (key.startsWith("cheat_") && "1".equals(value)) backupSaveOnce();
         boolean now = false;
         try {
             now = nativeApply(key, value);

@@ -22,6 +22,7 @@
 #include "common/profiler.h"
 #include "hle/nvn.h"
 #include "hle/nvn/backend.h"
+#include "runtime/builtin_cheats.h"
 #include "runtime/runtime.h"
 #include "hle/nvn/layout.h"
 #include "hle/nvn/state.h"
@@ -598,6 +599,8 @@ void QueuePresentTexture(void* queue, void* window, int index) {
         ft_n++;
         if (ms > 2.0 * 1000.0 / fps) ft_hitches++;
         step_sum += dsr::GameFrameTime();  // set by the game's frame limiter (60 fps mode)
+        // Built-in cheats run from the game's frame limiter; without that hook (game_hooks off), once a frame here.
+        if (!dsr::FrameRateAdjustable()) dsr::cheats::builtin::Tick();
     }
     static bool caller_logged = false;
     if (!caller_logged) {

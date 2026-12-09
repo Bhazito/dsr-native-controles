@@ -47,6 +47,7 @@
 #include "hle/nvn/backend.h"
 #include "hle/nvn/hud_layout.h"
 #include "hle/video.h"
+#include "runtime/builtin_cheats.h"
 #include "runtime/runtime.h"
 #include "runtime/cheats.h"
 
@@ -660,6 +661,9 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 const size_t b = val.find_first_not_of(" \t");
                 g_custom_game_dir = b == std::string::npos ? "" : val.substr(b);
                 while (g_custom_game_dir.size() > 1 && g_custom_game_dir.back() == '/') g_custom_game_dir.pop_back();
+            } else if (!strncmp(key, "cheat_", 6)) {
+                for (int t = 0; t < dsr::cheats::builtin::kToggles; t++)
+                    if (!strcmp(key, dsr::cheats::builtin::kKeys[t])) dsr::cheats::builtin::Set(t, atoi(value) != 0);
             } else if (!strcmp(key, "mods_order") || !strcmp(key, "mods_off")) {
                 std::string val = strchr(line, '=') + 1;  // the whole rest of the line (mod names may hold spaces)
                 while (!val.empty() && (val.back() == '\n' || val.back() == '\r')) val.pop_back();
@@ -1348,6 +1352,23 @@ jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
             c.target_fps = c.dynamic_fps || c.unlocked_fps ? 60 : std::clamp(atoi(value.c_str()), 30, 60);
             now = true;
         }
+    } else if (key == "builtin_cheats") {
+        now = dsr::cheats::builtin::Supported();  // the menu asks whether to show them
+    } else if (key == "cheat_items99") {
+        dsr::cheats::builtin::ItemsTo99();
+        now = true;
+    } else if (key == "cheat_add_souls") {
+        dsr::cheats::builtin::AddSouls(std::clamp(atoi(value.c_str()), 0, 10000000));
+        now = true;
+    } else if (key == "cheat_set_humanity") {
+        dsr::cheats::builtin::SetHumanity(atoi(value.c_str()));
+        now = true;
+    } else if (!key.compare(0, 6, "cheat_")) {
+        for (int t = 0; t < dsr::cheats::builtin::kToggles; t++)
+            if (key == dsr::cheats::builtin::kKeys[t]) {
+                dsr::cheats::builtin::Set(t, atoi(value.c_str()) != 0);
+                now = true;
+            }
     } else if (key == "restart_renderer") {
         dsr::hle::nvn::RequestRendererRestart();
         now = true;

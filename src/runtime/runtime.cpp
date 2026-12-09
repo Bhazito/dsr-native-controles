@@ -1,4 +1,5 @@
 #include "runtime/runtime.h"
+#include "runtime/builtin_cheats.h"
 #include "runtime/cheats.h"
 #include "runtime/mods.h"
 
@@ -107,6 +108,7 @@ bool LoadGame(const RuntimeConfig& cfg, std::string* err) {
     }
     mods::ApplyExefs(rt.main_nso.build_id_hex);  // before our own fixes: they leave code a mod changed alone
     InstallGameHooks();
+    cheats::builtin::Init();
     if (!rt.config.dry_run) cheats::Start(rt.config.cheats_dir);
     return true;
 }

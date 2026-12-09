@@ -26,6 +26,7 @@
 #include "hle/os/os.h"
 #include <atomic>
 
+#include "runtime/builtin_cheats.h"
 #include "runtime/runtime.h"
 
 namespace dsr {
@@ -802,6 +803,7 @@ void DynamicStep(double work_ms) {
 // tick (1.0.0: this+0x310). Then the game's time step is set to the period that actually passed, and the
 // frame-skip state (1.0.0: this+0x31d/0x31e/0x320) is kept clear.
 void FrameLimiter(uint8_t* self, int /*fps*/) {
+    cheats::builtin::Tick();  // the game's main thread, once a frame
     const Runtime& rt = GetRuntime();
     const GameBuild& b = *g_build;
     if (b.limiter_global ? *reinterpret_cast<const int32_t*>(rt.main.base() + b.limiter_global) != 0
