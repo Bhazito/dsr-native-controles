@@ -20,6 +20,11 @@ namespace dsr::hle::nvn {
 // list, as after a lost GPU (textures and geometry load again from game memory). Android only; elsewhere nothing.
 void RequestRendererRestart();
 
+// Controls > Controller > Button icons: `patch` (tools/button_icons: the chosen set's BC3 blocks at their offsets)
+// is laid over the game's icon atlas (font DSFont24_1000, 684x684 BC3, 10 levels) when it is uploaded; empty: the
+// game's own icons. Images already made from it are uploaded again. Android only.
+void SetButtonIcons(std::vector<uint8_t> patch);
+
 // A texture as seen at record time: its description plus the address of its storage. Images on the
 // host GPU are keyed by storage address, so two NVN texture objects over the same memory share one.
 struct TexRef {

@@ -437,6 +437,32 @@ void LogDeviceInfo() {
 
 bool g_touch_gpu_setting = true;  // settings touch_gpu (read by the touch controls before the game's config is set)
 bool g_face_by_position = false;  // `face_buttons` setting (see KeyToButton)
+std::string g_button_icons = "default";  // `button_icons` setting: default, playstation or x360
+AAssetManager* g_assets = nullptr;       // the app's assets (button icon sets)
+
+// Controls > Controller > Button icons: the chosen set's patch (APK assets/button_icons, made by
+// tools/button_icons/convert.py: the set's icons only), in its face_buttons variant, goes to the renderer, which lays
+// it over the game's own atlas; "default": the game's own icons.
+void ApplyButtonIcons() {
+    if (g_button_icons != "playstation" && g_button_icons != "x360") {
+        dsr::hle::nvn::SetButtonIcons({});
+        return;
+    }
+    const std::string asset =
+        "button_icons/" + g_button_icons + (g_face_by_position ? "_position.dsri" : "_label.dsri");
+    AAsset* a = g_assets ? AAssetManager_open(g_assets, asset.c_str(), AASSET_MODE_BUFFER) : nullptr;
+    if (!a) {
+        LOGW(kTag, "button icons: %s missing from the app: the game's own icons", asset.c_str());
+        dsr::hle::nvn::SetButtonIcons({});
+        return;
+    }
+    std::vector<uint8_t> blob(size_t(AAsset_getLength64(a)));
+    const bool ok = AAsset_read(a, blob.data(), blob.size()) == int(blob.size());
+    AAsset_close(a);
+    if (!ok) blob.clear();
+    LOGI(kTag, "button icons: %s (%s, %zu bytes)", g_button_icons.c_str(), asset.c_str(), blob.size());
+    dsr::hle::nvn::SetButtonIcons(std::move(blob));
+}
 // Touch controls settings (see TOUCH_HELP).
 struct TouchSettings {
     bool enabled = true;
@@ -698,6 +724,8 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "face_buttons")) {
                 g_face_by_position = !strcmp(value, "position");
                 have_face_buttons = true;
+            } else if (!strcmp(key, "button_icons")) {
+                g_button_icons = value;
             } else if (!strcmp(key, "mailbox_pacing")) {
                 cfg->mailbox_pacing = v != 0;
             } else if (!strcmp(key, "split_submit")) {
@@ -1392,6 +1420,11 @@ jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
         now = true;
     } else if (key == "face_buttons") {
         g_face_by_position = value == "position";
+        ApplyButtonIcons();  // the icon set's variant follows it
+        now = true;
+    } else if (key == "button_icons") {
+        g_button_icons = value;
+        ApplyButtonIcons();
         now = true;
     } else if (key == "touch_camera_invert") {
         g_touch.camera_invert = atoi(value.c_str()) != 0;
@@ -1775,6 +1808,8 @@ void StartGame(android_app* app) {
         mkdir(cfg.cheats_dir.c_str(), 0775);
         cfg.display_hz = CallActivityStaticInt(app, "displayMaxHz", 60);
         LoadSettings(st.base + "/settings.txt", &cfg);
+        g_assets = app->activity->assetManager;
+        ApplyButtonIcons();
         g_settings_file = st.base + "/settings.txt";
         dsr::platform::SetSaveSetting([](const char* key, const char* value) {
             return !g_settings_file.empty() && SaveSetting(g_settings_file, key, value);
@@ -2282,6 +2317,7 @@ void android_main(android_app* app) {
     // A new glue thread for every activity: the JNI environment kept from an earlier one is not valid here.
     g_glue_env = nullptr;
     if (JNIEnv* env = GlueEnv(app)) SetCurrentActivity(env, app->activity->clazz);
+    if (app->activity->assetManager) g_assets = app->activity->assetManager;
     // Android destroyed the activity and created this one while the game kept running (time on the home screen):
     // the touch controls, vibration and settings menu were the old activity's. Attached to this one again.
     if (g_game_started) {

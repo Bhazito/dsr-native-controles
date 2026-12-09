@@ -77,6 +77,24 @@ namespace dsr::hle::nvn {
 namespace {
 constexpr const char* kTag = "vulkan";
 
+// Button icons (SetButtonIcons): the atlas to upload in place of the game's, and a generation that changes with it.
+std::mutex g_icons_mu;
+std::shared_ptr<const std::vector<uint8_t>> g_icons;
+std::atomic<uint32_t> g_icons_gen{1};
+// The game's icon atlas (font DSFont24_1000): its size and content (FNV-1a over 8-byte words of all its levels).
+constexpr int kIconAtlasSize = 684, kIconAtlasLevels = 10, kIconAtlasFormat = 68;
+constexpr size_t kIconAtlasBytes = 948224;
+constexpr uint64_t kIconAtlasHash = 0x204b918729b47578ull;
+uint64_t WordHash(const uint8_t* p, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i += 8) {
+        uint64_t v = 0;
+        memcpy(&v, p + i, std::min<size_t>(8, n - i));
+        h = (h ^ v) * 1099511628211ull;
+    }
+    return h;
+}
+
 // The menu's "Restart renderer" (RequestRendererRestart), taken by RecoveringBackend::Current.
 std::atomic<bool>& RestartRequested() {
     static std::atomic<bool> r{false};
@@ -525,6 +543,8 @@ struct Image {
     VkFormatFeatureFlags features = 0;
     bool written = false;  // has the GPU (or an upload) put anything in it
     bool uploaded = false;
+    bool icon_atlas = false;   // the game's button-icon atlas (SetButtonIcons)
+    uint32_t icon_gen = 0;     // g_icons_gen when it was last uploaded
     // Contents came from game memory (not rendered by the GPU): re-uploaded when the game rewrites the
     // memory. Checked via a sparse hash: after an unchanged check the next one comes twice as many command
     // lists later (up to kMaxCheckInterval); a change, or an explicit MarkTextureDirty, resets that.
@@ -4110,6 +4130,11 @@ private:
         }
         if (!img) return nullptr;
         if (upload && TakeFrame(*img, t)) return img;
+        if (upload && img->icon_atlas && img->uploaded && img->icon_gen != g_icons_gen.load(std::memory_order_relaxed)) {
+            MsTimer tm(lw_.upload_ms);
+            Upload(*img, t);  // Button icons changed: the other set (or the game's own)
+            return img;
+        }
         if (upload && !img->written && !img->uploaded) {
             MsTimer tm(lw_.upload_ms);
             Upload(*img, t);
@@ -4889,6 +4914,44 @@ private:
         if (StreamRemaining() < needed + 1024) Flush();
         std::vector<VkBufferImageCopy> regions;
         const uint8_t* base = reinterpret_cast<const uint8_t*>(t.addr);
+        // Button icons: the game's icon atlas, recognised by its size and content, comes from the chosen set.
+        if (t.tex.format == kIconAtlasFormat && t.tex.width == kIconAtlasSize && t.tex.height == kIconAtlasSize &&
+            t.tex.levels == kIconAtlasLevels && layout.total == kIconAtlasBytes && !layout.linear) {
+            if (!img.icon_atlas && WordHash(base, layout.total) == kIconAtlasHash) {
+                img.icon_atlas = true;
+                LOGI(kTag, "button icons: the game's icon atlas @%llx", (unsigned long long)t.addr);
+            }
+            if (img.icon_atlas) {
+                std::shared_ptr<const std::vector<uint8_t>> icons;
+                {
+                    std::lock_guard<std::mutex> lock(g_icons_mu);
+                    icons = g_icons;
+                }
+                img.icon_gen = g_icons_gen.load(std::memory_order_relaxed);
+                // The set is a patch (tools/button_icons): "DSRI", version, the atlas hash it is for, the entry
+                // count, then (offset, 16-byte BC3 block) each, laid over the game's own atlas from game memory.
+                uint32_t version = 0, count = 0;
+                uint64_t for_hash = 0;
+                if (icons && icons->size() >= 20 && !memcmp(icons->data(), "DSRI", 4)) {
+                    memcpy(&version, icons->data() + 4, 4);
+                    memcpy(&for_hash, icons->data() + 8, 8);
+                    memcpy(&count, icons->data() + 16, 4);
+                }
+                if (version == 1 && for_hash == kIconAtlasHash && icons->size() >= 20 + size_t(count) * 20) {
+                    icons_buf_.assign(base, base + kIconAtlasBytes);  // read by FinishUploads later in this list
+                    const uint8_t* e = icons->data() + 20;
+                    for (uint32_t i = 0; i < count; i++, e += 20) {
+                        uint32_t off;
+                        memcpy(&off, e, 4);
+                        if (off + 16 <= kIconAtlasBytes) memcpy(icons_buf_.data() + off, e + 4, 16);
+                    }
+                    base = icons_buf_.data();
+                } else if (icons) {
+                    LogOnce("icons_bad", "button icons: the set does not fit this atlas (version %u): the game's own",
+                            version);
+                }
+            }
+        }
         if (img.bc != BcKind::None) {  // room for every level's deswizzled blocks (converted after the loop)
             size_t scratch = 0;
             for (int layer = 0; layer < img.layers; layer++)
@@ -6341,6 +6404,7 @@ private:
     std::unordered_set<uint64_t> copy_kinds_;  // copies logged (CopyImage)
     int copies_clipped_ = 0;
     uint64_t image_uids_ = 0, stale_writebacks_ = 0;
+    std::vector<uint8_t> icons_buf_;  // the game's icon atlas with the chosen set laid over it (Upload)
     // The game's exposure (tone map fs c3[56].z) seen in the last 10 s, and write-back texels made finite.
     float exposure_last_ = 0, exposure_min_ = 0, exposure_max_ = 0;
     uint64_t exposure_seen_ = 0, exposure_bad_ = 0, writeback_sanitized_ = 0;
@@ -12574,6 +12638,16 @@ Backend* CreatePlatformBackend() { return new RecoveringBackend; }
 void RequestRendererRestart() {
     LOGI(kTag, "restart renderer: asked for in the menu");
     RestartRequested().store(true, std::memory_order_release);
+}
+
+void SetButtonIcons(std::vector<uint8_t> blob) {
+    std::shared_ptr<const std::vector<uint8_t>> icons;
+    if (!blob.empty()) icons = std::make_shared<const std::vector<uint8_t>>(std::move(blob));
+    {
+        std::lock_guard<std::mutex> lock(g_icons_mu);
+        g_icons = std::move(icons);
+    }
+    g_icons_gen.fetch_add(1, std::memory_order_relaxed);
 }
 
 }  // namespace dsr::hle::nvn

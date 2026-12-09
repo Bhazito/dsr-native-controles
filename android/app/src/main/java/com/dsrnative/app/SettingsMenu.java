@@ -1041,6 +1041,9 @@ public final class SettingsMenu {
         section(Strings.t("sec_controls"));
         toggle("face_buttons", Strings.t("swap_t"), Strings.t("swap_n"),
                 "position", "label", "label");
+        choice("button_icons", Strings.t("icons_t"), Strings.t("icons_n") + "\n" + Strings.t("icons_credit"),
+                new String[] {"default", "playstation", "x360"},
+                new String[] {Strings.t("icons_default"), "PlayStation", "Xbox 360"}, "default");
         TextView remap = chip(Strings.t("remap_open"), false);
         remap.setGravity(Gravity.CENTER);
         remap.setOnClickListener(v -> RemapPage.show(mA));
