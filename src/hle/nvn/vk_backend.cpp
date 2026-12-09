@@ -1278,10 +1278,22 @@ public:
     uint64_t prof_presented_ = 0;
     bool prof_frame_start_ = false;  // no list since the last Present
     std::chrono::steady_clock::time_point prof_next_{};
+    // The biggest draw of each interval (vertices x instances): which shaders an expensive pass runs (#147: one draw
+    // into a 96x72 depth target took 14.8 ms of a 53.6 ms frame on a Mali-G57 MC1).
+    struct ProfBig {
+        uint64_t verts = 0, vs = 0, fs = 0;
+        uint32_t count = 0, instances = 0;
+        bool indexed = false;
+    };
+    ProfBig prof_big_[kProfMax];
+    // The presentation work recorded on the recorder (PresentSlot: the blit to the screen, the touch controls):
+    // two timestamps it writes itself (kProfNone: not this frame).
+    static constexpr uint32_t kProfNone = ~0u;
     void ProfStamp(std::string label) {
         if (prof_state_ != kProfRecording || prof_count_ >= kProfMax) return;
         prof_label_[prof_count_] = std::move(label);
         prof_draws_[prof_count_] = drawn_;
+        prof_big_[prof_count_] = ProfBig{};
         Rec([pool = prof_pool_, i = prof_count_](VkCommandBuffer cb) {
             vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, i);
         });
@@ -1342,11 +1354,23 @@ public:
     void ProfPresentStart() {
         ProfStamp("present: enlarge, FXAA / FSR, sharp HUD");  // after BeginCommands (Present's own buffer)
     }
-    void ProfPresentEnd() {
-        if (prof_state_ != kProfRecording) return;
+    // Returns the first of the two timestamps PresentSlot writes (around the blit to the screen and the touch
+    // controls), or kProfNone.
+    uint32_t ProfPresentEnd() {
+        if (prof_state_ != kProfRecording) return kProfNone;
         ProfStamp("");
+        uint32_t first = kProfNone;
+        if (prof_count_ + 2 <= kProfMax) {
+            first = prof_count_;
+            prof_label_[first] = "present: blit to the screen, touch controls";
+            prof_draws_[first] = prof_draws_[first + 1] = drawn_;
+            prof_big_[first] = prof_big_[first + 1] = ProfBig{};
+            prof_label_[first + 1] = "";
+            prof_count_ += 2;
+        }
         prof_state_ = kProfPending;
         prof_presented_ = presented_;
+        return first;
     }
     // A few frames later: reads the timestamps (no waiting) and logs the frame's GPU time by pass.
     void ProfCollect() {
@@ -1360,9 +1384,10 @@ public:
         prof_next_ = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         if (r != VK_SUCCESS) return;
         struct Agg {
-            double ms = 0;
+            double ms = 0, top_ms = -1;
             uint32_t passes = 0;
             uint64_t draws = 0;
+            ProfBig big;  // the biggest draw of this label's slowest interval
         };
         std::map<std::string, Agg> by;
         double total = 0;
@@ -1374,6 +1399,10 @@ public:
             a.ms += ms;
             a.passes++;
             a.draws += prof_draws_[i + 1] - prof_draws_[i];
+            if (ms > a.top_ms && prof_big_[i].verts) {
+                a.top_ms = ms;
+                a.big = prof_big_[i];
+            }
             total += ms;
             if (prof_label_[i] != "between passes") passes++;
         }
@@ -1390,6 +1419,20 @@ public:
         for (size_t i = 0; i < v.size() && i < 14; i++) line += v[i].second;
         LOGI(kTag, "GPU time by pass (one frame: %.1f ms, %u passes%s):%s", total, passes,
              prof_count_ >= kProfMax ? ", cut short" : "", line.c_str());
+        // The shaders of the costliest passes: each one's biggest draw (in its slowest interval).
+        std::vector<std::pair<double, std::string>> bigs;
+        for (auto& [label, a] : by) {
+            if (!a.big.verts || a.ms < 0.5) continue;
+            char d[240];
+            snprintf(d, sizeof(d), " %s (%.2f ms): vs %016llx fs %016llx, %s %u%s;", label.c_str(), a.ms,
+                     (unsigned long long)a.big.vs, (unsigned long long)a.big.fs, a.big.indexed ? "indexed" : "arrays",
+                     a.big.count, a.big.instances > 1 ? (" x" + std::to_string(a.big.instances) + " instances").c_str() : "");
+            bigs.push_back({a.ms, d});
+        }
+        std::sort(bigs.rbegin(), bigs.rend());
+        std::string bl;
+        for (size_t i = 0; i < bigs.size() && i < 6; i++) bl += bigs[i].second;
+        if (!bl.empty()) LOGI(kTag, "GPU time by pass, biggest draw of each costly pass:%s", bl.c_str());
     }
 
     void CaptureEndOfPass() {
@@ -1703,7 +1746,8 @@ public:
             }
         }
         barriers_ += 2;
-        ProfPresentEnd();
+        pj.prof_first = ProfPresentEnd();
+        pj.prof_pool = prof_pool_;
         prof_frame_start_ = true;
         Slot& sl = slots_[slot_];
         sl.partial = false;
@@ -2054,6 +2098,8 @@ private:
         uint64_t seq = 0;                                  // the slot's submission (its GPU time)
         int64_t frame_start = 0, game_present = 0, render_present = 0;  // steady ns (late-frame diagnostics)
         int64_t frame_slot = 0;  // the refresh the frame limiter paced the frame on (0: not on the grid)
+        VkQueryPool prof_pool = VK_NULL_HANDLE;  // GPU time by pass: timestamps prof_first, +1 (kProfNone: none)
+        uint32_t prof_first = ~0u;
     };
     int64_t note_frame_start_ = 0, note_game_present_ = 0, note_frame_slot_ = 0;
     void NoteGamePresent(int64_t frame_start_ns, int64_t present_ns, int64_t frame_slot_ns) override {
@@ -2892,6 +2938,11 @@ private:
     }
     bool DisplayFed() const { return display_fed_at_ && SteadyNs() - display_fed_at_ < 300'000'000; }
     void PresentSlot(int i, const PresentJob& pj) {
+        const bool prof = pj.prof_pool && pj.prof_first != kProfNone;
+        if (prof) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pj.prof_pool, pj.prof_first);
+        auto prof_end = [&] {
+            if (prof) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pj.prof_pool, pj.prof_first + 1);
+        };
         uint32_t idx = 0;
         const auto ta = std::chrono::steady_clock::now();
         VkResult r = vkAcquireNextImageKHR(device_, swapchain_, 1000000000ull, acquire_sem_, VK_NULL_HANDLE, &idx);
@@ -2904,6 +2955,7 @@ private:
                 static std::atomic<bool> logged{false};
                 if (!logged.exchange(true)) LOGW(kTag, "vkAcquireNextImageKHR failed: %d", r);
             }
+            prof_end();
             SubmitSlot(i, VK_NULL_HANDLE, VK_NULL_HANDLE);  // nothing to show; the slot's fence still signals
             return;
         }
@@ -2952,6 +3004,7 @@ private:
         const VkImageLayout sc_layout = check ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         // The touch controls on top (their render pass leaves the image ready to present).
         if (!TouchDraw(idx, sc, sc_layout)) CmdImageBarrier(cmd_, sc, sc_layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        prof_end();
         MailboxHold();
         SubmitSlot(i, acquire_sem_, render_sem_);
         {
@@ -5718,6 +5771,14 @@ private:
                 const TextureLayout layout = ComputeLayout(rb.tex);
                 if (layout.levels.empty() || !GuestRangeValid(rb.dst, layout.levels[0].offset + layout.levels[0].size))
                     continue;
+                if (const size_t fixed = SanitizeFloatTexels(sl.ptr + rb.off, rb.row * rb.rows, rb.vk_format)) {
+                    writeback_sanitized_ += fixed;
+                    if (writeback_sanitize_logged_.size() < 32 && writeback_sanitize_logged_.insert(rb.dst).second)
+                        LOGW(kTag, "auto-exposure write-back: %zu of %zu texels were NaN, infinite or past +-65504 in a "
+                             "%zux%zu image (Vulkan format %d) @%llx: made finite before the game reads them (#149)",
+                             fixed, rb.row * rb.rows / std::max<size_t>(1, rb.texel_bytes), rb.row / std::max<size_t>(1, rb.texel_bytes),
+                             rb.rows, int(rb.vk_format), (unsigned long long)rb.dst);
+                }
                 WriteLevelRegion(reinterpret_cast<uint8_t*>(rb.dst) + layout.levels[0].offset, layout.levels[0],
                                  layout.linear, 0, 0, 0, uint32_t(rb.row), uint32_t(rb.rows), 1, sl.ptr + rb.off, rb.row,
                                  rb.row * rb.rows);
@@ -6280,6 +6341,49 @@ private:
     std::unordered_set<uint64_t> copy_kinds_;  // copies logged (CopyImage)
     int copies_clipped_ = 0;
     uint64_t image_uids_ = 0, stale_writebacks_ = 0;
+    // The game's exposure (tone map fs c3[56].z) seen in the last 10 s, and write-back texels made finite.
+    float exposure_last_ = 0, exposure_min_ = 0, exposure_max_ = 0;
+    uint64_t exposure_seen_ = 0, exposure_bad_ = 0, writeback_sanitized_ = 0;
+    std::unordered_set<uint64_t> writeback_sanitize_logged_;
+    // Float write-backs (luminance / exposure targets, #149): a NaN or infinity copied into game memory can latch in
+    // the game's auto-exposure state (kept through resting and area loads: the world stays nearly black until a
+    // restart). Non-finite texels become 0 (NaN) or +-65504 (infinity), and values past +-65504 are clamped there.
+    // Returns how many texels were changed.
+    static size_t SanitizeFloatTexels(uint8_t* data, size_t bytes, VkFormat f) {
+        auto fix32 = [](float& v) {
+            if (std::isfinite(v) && v <= 65504.0f && v >= -65504.0f) return false;
+            v = std::isnan(v) ? 0.0f : (v > 0 ? 65504.0f : -65504.0f);
+            return true;
+        };
+        size_t n = 0;
+        switch (f) {
+            case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32B32A32_SFLOAT:
+                for (size_t i = 0; i + 4 <= bytes; i += 4) {
+                    float v;
+                    memcpy(&v, data + i, 4);
+                    if (fix32(v)) {
+                        memcpy(data + i, &v, 4);
+                        n++;
+                    }
+                }
+                break;
+            case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R16G16B16A16_SFLOAT:
+                for (size_t i = 0; i + 2 <= bytes; i += 2) {
+                    uint16_t h;
+                    memcpy(&h, data + i, 2);
+                    if ((h & 0x7C00) == 0x7C00) {  // infinity or NaN: exponent all ones
+                        const bool nan = (h & 0x3FF) != 0;
+                        h = nan ? 0 : uint16_t((h & 0x8000) | 0x7BFF);  // 0, or +-65504
+                        memcpy(data + i, &h, 2);
+                        n++;
+                    }
+                }
+                break;
+            default:
+                break;
+        }
+        return n;
+    }
     void WriteBackSmallTargets() {
         if (small_rts_.empty()) return;
         for (Image* img : small_rts_) {
@@ -6305,6 +6409,8 @@ private:
             rb.texture = true;
             rb.tex = img->tex;
             rb.image_uid = img->uid;
+            rb.vk_format = img->vk_format;
+            rb.texel_bytes = fi.bytes_per_block;
             slots_[slot_].readbacks.push_back(rb);
         }
         small_rts_.clear();
@@ -7530,47 +7636,27 @@ private:
         uint64_t occ_key = 0;
         bool occ_query = false;
         if (dsr::GetRuntime().config.skip_hidden && !capture_active_ && OccCandidate(p, colors, depth, shader_depth_test)) {
-            if (occ_twin_frame_ != occ_frame_) {
-                occ_twin_skipped_.clear();
-                occ_twin_frame_ = occ_frame_;
-            }
             bool any_color = false;
             for (Image* c : colors) any_color |= c != nullptr;
             const bool colour_writes = any_color && (st_.channel.mask & 0xF) != 0;
-            const uint64_t twin = PrepassKey(p, depth->addr);
             if (!colour_writes) {
-                // One check per object: a depth-only (pre-pass) draw gets no query of its own. It follows the last
-                // decision for its colour twin (same mesh, same depth buffer): left out when that one would be. Its
-                // checks cost most on Adreno (the depth-only pass took 8-14 ms with them, 2-5 ms without).
-                occ_judged_++;
+                // Depth-only (pre-pass) draws get no query and are always drawn: one check per object (their
+                // checks cost most on Adreno: the depth-only pass took 8-14 ms with them, 2-5 ms without). Leaving
+                // them out with their colour twin flickered (bb6d8a6, log dsr_20261208_235425): when the colour
+                // draw went ahead after all (a result arriving between the passes, or two meshes sharing index
+                // data), its depth was missing for what came before it and for the depth copies effects read.
                 // The camera, from the first world draw (the pre-pass comes before the colour pass; not a square
                 // shadow map, whose camera is the light's).
                 if (depth->width != depth->height && occ_cam_frame_ != occ_frame_) OccCamera();
-                const auto it = occ_twin_.find(twin);
-                if (it != occ_twin_.end() && OccDecide(it->second, true) == 2) {
-                    if (occ_twin_skipped_.size() < 8192) occ_twin_skipped_.insert(twin);
-                    occ_skipped_++;
-                    occ_twin_left_++;
-                    return;
-                }
             } else if (OccKey(p, vin, uint32_t(depth->width), &occ_key)) {
                 occ_judged_++;
                 if (!colors.empty() && colors[0] && occ_cam_frame_ != occ_frame_) OccCamera();
-                if (occ_twin_.size() > 40000) occ_twin_.clear();
-                occ_twin_[twin] = occ_key;
                 const int act = OccDecide(occ_key, false);
                 if (act == 2) {
                     occ_skipped_++;
                     return;
                 }
                 occ_query = act == 1;
-                // Its depth-only twin was left out this frame but this draw is not (a result came in between): it
-                // writes the depth itself, as the pre-pass would have.
-                if (occ_twin_skipped_.count(twin) && !st_.depth.depth_write) {
-                    st_.depth.depth_write = true;  // restored when this draw is done (ForceDepthWrite)
-                    force_depth_write.p = &st_.depth.depth_write;
-                    occ_twin_wrote_++;
-                }
             }
         }
 
@@ -7896,6 +7982,20 @@ private:
                     const float exposure = dsr::GetRuntime().config.exposure;
                     const bool scale_exposure = exposure != 1.0f && stage == 1 && n == 3 &&
                                                 code.hash == kToneMapShaderHash && size >= 56 * 16 + 12;
+                    // The game's own exposure, for the 10 s stats line (#149: the world going nearly black until a
+                    // restart, the auto exposure collapsed?).
+                    if (stage == 1 && n == 3 && code.hash == kToneMapShaderHash && size >= 56 * 16 + 12) {
+                        float ge;
+                        memcpy(&ge, reinterpret_cast<const uint8_t*>(src) + 56 * 16 + 8, 4);
+                        if (!std::isfinite(ge)) {
+                            exposure_bad_++;
+                        } else {
+                            if (exposure_seen_ == 0 || ge < exposure_min_) exposure_min_ = ge;
+                            if (exposure_seen_ == 0 || ge > exposure_max_) exposure_max_ = ge;
+                            exposure_seen_++;
+                        }
+                        exposure_last_ = ge;
+                    }
                     if (scale_exposure) {
                         off = StreamAlloc(padded, ubo_align);
                         if (off != VK_WHOLE_SIZE) {
@@ -8484,6 +8584,19 @@ private:
         }
         drawn_++;
         pass_draws_++;
+        if (prof_state_ == kProfRecording && prof_count_ > 0) {
+            // GPU time by pass: the interval's biggest draw (vertices x instances), named in the log line.
+            const uint32_t k = prof_count_ - 1;
+            const uint64_t verts = uint64_t(std::max(0, p.count)) * uint64_t(std::max(1, p.instances));
+            if (verts >= prof_big_[k].verts) {
+                prof_big_[k].verts = verts;
+                prof_big_[k].count = uint32_t(std::max(0, p.count));
+                prof_big_[k].instances = uint32_t(std::max(1, p.instances));
+                prof_big_[k].vs = st_.program[0] ? st_.program[0]->hash : 0;
+                prof_big_[k].fs = st_.program[1] ? st_.program[1]->hash : 0;
+                prof_big_[k].indexed = p.index_type >= 0;
+            }
+        }
         if (st_.program[1]) {
             pass_fs_hash_ = st_.program[1]->hash;
             pass_fs_addr_ = st_.program[1]->address;
@@ -10022,15 +10135,13 @@ private:
         if (dsr::GetRuntime().config.skip_hidden)
             LOGI(kTag, "skip_hidden %s: %llu draws judged, %llu left out, %llu drawn with a visibility query (%llu of them "
                  "hidden ones while the camera turned fast), %llu kept until their retest's result, %llu came back into view, "
-                 "%zu draws tracked; %llu left out while the camera moved slowly, %llu depth-only twins left out with "
-                 "theirs, %llu colour draws writing the depth for a left-out twin (last 10 s)",
+                 "%zu draws tracked; %llu left out while the camera moved slowly (depth-only draws always drawn) (last 10 s)",
                  dsr::GetRuntime().config.skip_hidden == 1 ? "gentle" : "aggressive",
                  (unsigned long long)occ_judged_, (unsigned long long)occ_skipped_, (unsigned long long)occ_queried_,
                  (unsigned long long)occ_moving_frames_, (unsigned long long)occ_kept_, (unsigned long long)occ_woke_,
-                 occ_state_.size(), (unsigned long long)occ_slow_left_, (unsigned long long)occ_twin_left_,
-                 (unsigned long long)occ_twin_wrote_);
+                 occ_state_.size(), (unsigned long long)occ_slow_left_);
         occ_judged_ = occ_skipped_ = occ_queried_ = occ_woke_ = occ_moving_frames_ = occ_kept_ = 0;
-        occ_slow_left_ = occ_twin_left_ = occ_twin_wrote_ = 0;
+        occ_slow_left_ = 0;
         prehash_used_ = prehash_inline_ = 0;
         if (geo_buf_) {
             LOGI(kTag, "geometry cache: %llu reused, %llu copied (%.1f MB), %llu volatile (streamed); segment %d of %d "
@@ -10148,6 +10259,15 @@ private:
                  "written: %llu", (unsigned long long)rt_writebacks_, (unsigned long long)stale_writebacks_,
                  (unsigned long long)reports_done_);
             rt_writebacks_ = reports_done_ = stale_writebacks_ = 0;
+        }
+        if (exposure_seen_ || exposure_bad_) {
+            const float setting = dsr::GetRuntime().config.exposure;
+            LOGI(kTag, "exposure (tone map, last 10 s): the game set %g (min %g, max %g; %llu not finite), exposure setting "
+                 "%.2f, %g used; auto-exposure texels made finite before the game read them: %llu",
+                 exposure_last_, exposure_seen_ ? exposure_min_ : 0.0f, exposure_seen_ ? exposure_max_ : 0.0f,
+                 (unsigned long long)exposure_bad_, setting, exposure_last_ * setting,
+                 (unsigned long long)writeback_sanitized_);
+            exposure_seen_ = exposure_bad_ = writeback_sanitized_ = 0;
         }
         LOGI(kTag, "descriptor sets: %llu reused from earlier frames, %zu kept, %llu resets", (unsigned long long)persist_hits_,
              persist_cache_.size(), (unsigned long long)persist_resets_);
@@ -11705,7 +11825,14 @@ private:
         j.h = uint32_t(dst.height);
         j.push_size = push_words * 4;
         memcpy(j.push, push, push_words * 4);
+        // GPU time by pass: FXAA / FSR get an interval of their own (they run mid-frame, where the HUD starts).
+        static const char* const kPostNames[kPostKinds] = {"post: FXAA fast", "post: FXAA quality", "post: FSR 1 EASU",
+                                                           "post: FSR 1 RCAS"};
+        char plabel[96];
+        snprintf(plabel, sizeof(plabel), "%s %dx%d", kPostNames[kind], dst.width, dst.height);
+        ProfStamp(plabel);
         Rec([this, j](VkCommandBuffer cb) { RecordPostPass(cb, j); });
+        ProfStamp("between passes");
         dst.written = true;
         // The next user of `dst` either samples it (a layout change: Transition's barrier) or draws into it in the same
         // layout (the HUD), which needs a barrier first (BeginRendering).
@@ -11880,12 +12007,7 @@ private:
     static constexpr float kOccFastTurn = 0.03f;
     static constexpr uint32_t kOccSlowRetest = 2;
     uint32_t occ_moved_frame_ = ~0u - 1000;  // frame the camera last moved at all
-    uint64_t occ_slow_left_ = 0, occ_twin_left_ = 0, occ_twin_wrote_ = 0;
-    // One check per object: pre-pass key (PrepassKey: mesh + depth buffer) -> the colour draw's key; the depth-only
-    // twins left out this frame.
-    std::unordered_map<uint64_t, uint64_t> occ_twin_;
-    std::unordered_set<uint64_t> occ_twin_skipped_;
-    uint32_t occ_twin_frame_ = ~0u;
+    uint64_t occ_slow_left_ = 0;
     float occ_cam_[16] = {};
     uint32_t occ_cam_frame_ = ~0u;  // frame of the last camera sample
     uint32_t occ_still_ = 0;        // frames the camera has not moved
@@ -12293,6 +12415,8 @@ private:
         int report = -1;       // 0: write the 32-bit `value`; 1: write a counter report {counter, timestamp}
         uint32_t value = 0;
         uint64_t image_uid = 0;  // texture write-backs: the image read (Image::uid)
+        VkFormat vk_format = VK_FORMAT_UNDEFINED;  // texture write-backs: the image's format (float sanitising)
+        size_t texel_bytes = 0;
     };
     struct Slot {
         VkCommandBuffer cmd = VK_NULL_HANDLE;

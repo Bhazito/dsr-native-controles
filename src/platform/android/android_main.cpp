@@ -35,7 +35,9 @@
 #include <string>
 #include <cstdlib>
 #include <cstdio>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <thread>
 #include <chrono>
 
@@ -1546,6 +1548,8 @@ void MenuWatcher(JavaVM* vm) {
     }
 }
 
+void JNICALL ControllerProfile(JNIEnv* env, jclass, jint device, jstring jprofile);  // controllers, below
+
 // Loads SettingsMenu, tells it where things are and starts the watcher (app glue thread, at game start).
 void StartSettingsMenu(android_app* app, const std::string& base, const dsr::RuntimeConfig& cfg) {
     JNIEnv* env = GlueEnv(app);
@@ -1580,6 +1584,8 @@ void StartSettingsMenu(android_app* app, const std::string& base, const dsr::Run
         {const_cast<char*>("nativeCheatDelete"), const_cast<char*>("(I)Z"), reinterpret_cast<void*>(&CheatDelete)},
         {const_cast<char*>("nativeCheatText"), const_cast<char*>("(I)[B"), reinterpret_cast<void*>(&CheatText)},
         {const_cast<char*>("nativeCheatWarning"), const_cast<char*>("()[B"), reinterpret_cast<void*>(&CheatWarning)},
+        {const_cast<char*>("nativeControllerProfile"), const_cast<char*>("(ILjava/lang/String;)V"),
+         reinterpret_cast<void*>(&ControllerProfile)},
     };
     if (env->RegisterNatives(cls, methods, int(std::size(methods))) != JNI_OK || env->ExceptionCheck()) {
         env->ExceptionClear();
@@ -1874,6 +1880,189 @@ void StartGame(android_app* app) {
     }).detach();
 }
 
+// ---- controllers: each one's axis layout (#148) and the player's remapping -----------------------------------------
+// SettingsMenu (Java) sends a profile for each controller when it connects or changes (Controllers.java): its name, ids,
+// axes with their ranges, and the remapping saved for it (Controls > Controller > Remap buttons). Read here per input
+// event by the device that sent it.
+struct PadProfile {
+    std::string name;
+    int32_t rs_x = AMOTION_EVENT_AXIS_Z, rs_y = AMOTION_EVENT_AXIS_RZ;  // the right stick
+    int32_t lt = -1, rt = -1;        // trigger axes (-1: LTRIGGER or BRAKE, RTRIGGER or GAS, as before)
+    float lt_mid = 0.5f, rt_mid = 0.5f;  // pressed past the middle of the trigger's own range (rest at 0 or -1)
+    std::unordered_map<int32_t, uint64_t> keys;  // remapped: Android key code -> Switch button
+    uint64_t remapped = 0;                       // Switch buttons with a remapped source (their default keys off)
+    struct AxisButton {
+        int32_t axis;
+        float mid;
+        uint64_t button;
+    };
+    std::vector<AxisButton> axis_buttons;  // remapped: an axis past its middle -> a Switch button
+};
+std::mutex g_pads_mu;
+std::unordered_map<int32_t, std::shared_ptr<const PadProfile>> g_pads;
+
+std::shared_ptr<const PadProfile> PadFor(int32_t device) {
+    std::lock_guard<std::mutex> lock(g_pads_mu);
+    const auto it = g_pads.find(device);
+    return it == g_pads.end() ? nullptr : it->second;
+}
+
+uint64_t SwitchButtonByName(const std::string& n) {
+    using namespace dsr::input;
+    static const struct {
+        const char* name;
+        uint64_t bit;
+    } kNames[] = {{"A", kA},         {"B", kB},         {"X", kX},       {"Y", kY},         {"L", kL},
+                  {"R", kR},         {"ZL", kZL},       {"ZR", kZR},     {"LS", kStickL},   {"RS", kStickR},
+                  {"PLUS", kPlus},   {"MINUS", kMinus}, {"UP", kUp},     {"DOWN", kDown},   {"LEFT", kLeft},
+                  {"RIGHT", kRight}};
+    for (const auto& e : kNames)
+        if (n == e.name) return e.bit;
+    return 0;
+}
+
+// The right stick's partner axis: Z with RZ, RX with RY.
+int32_t PartnerAxis(int32_t x) {
+    switch (x) {
+        case AMOTION_EVENT_AXIS_Z: return AMOTION_EVENT_AXIS_RZ;
+        case AMOTION_EVENT_AXIS_RX: return AMOTION_EVENT_AXIS_RY;
+        case AMOTION_EVENT_AXIS_RZ: return AMOTION_EVENT_AXIS_Z;
+        case AMOTION_EVENT_AXIS_RY: return AMOTION_EVENT_AXIS_RX;
+        default: return x + 1;
+    }
+}
+
+const char* AxisName(int32_t a) {
+    switch (a) {
+        case AMOTION_EVENT_AXIS_X: return "X";
+        case AMOTION_EVENT_AXIS_Y: return "Y";
+        case AMOTION_EVENT_AXIS_Z: return "Z";
+        case AMOTION_EVENT_AXIS_RX: return "RX";
+        case AMOTION_EVENT_AXIS_RY: return "RY";
+        case AMOTION_EVENT_AXIS_RZ: return "RZ";
+        case AMOTION_EVENT_AXIS_HAT_X: return "HAT_X";
+        case AMOTION_EVENT_AXIS_HAT_Y: return "HAT_Y";
+        case AMOTION_EVENT_AXIS_LTRIGGER: return "LTRIGGER";
+        case AMOTION_EVENT_AXIS_RTRIGGER: return "RTRIGGER";
+        case AMOTION_EVENT_AXIS_GAS: return "GAS";
+        case AMOTION_EVENT_AXIS_BRAKE: return "BRAKE";
+        default: return nullptr;
+    }
+}
+
+std::string AxisLabel(int32_t a) {
+    const char* n = AxisName(a);
+    return n ? n : "axis " + std::to_string(a);
+}
+
+// SettingsMenu.nativeControllerProfile(device id, profile): "key=value" lines (Controllers.java); empty: removed.
+void JNICALL ControllerProfile(JNIEnv* env, jclass, jint device, jstring jprofile) {
+    const char* raw = jprofile ? env->GetStringUTFChars(jprofile, nullptr) : nullptr;
+    const std::string text = raw ? raw : "";
+    if (raw) env->ReleaseStringUTFChars(jprofile, raw);
+    if (text.empty()) {
+        std::lock_guard<std::mutex> lock(g_pads_mu);
+        if (g_pads.erase(device)) LOGI(kTag, "controller %d disconnected", int(device));
+        return;
+    }
+    std::unordered_map<std::string, std::string> kv;
+    for (size_t at = 0; at < text.size();) {
+        size_t nl = text.find('\n', at);
+        if (nl == std::string::npos) nl = text.size();
+        const std::string line = text.substr(at, nl - at);
+        const size_t eq = line.find('=');
+        if (eq != std::string::npos) kv[line.substr(0, eq)] = line.substr(eq + 1);
+        at = nl + 1;
+    }
+    struct Range {
+        float min = 0, max = 0;
+    };
+    std::unordered_map<int32_t, Range> axes;
+    {
+        const std::string& a = kv["axes"];
+        for (size_t at = 0; at < a.size();) {
+            size_t comma = a.find(',', at);
+            if (comma == std::string::npos) comma = a.size();
+            int id = 0;
+            float mn = 0, mx = 0;
+            if (sscanf(a.substr(at, comma - at).c_str(), "%d:%f:%f", &id, &mn, &mx) == 3) axes[id] = {mn, mx};
+            at = comma + 1;
+        }
+    }
+    auto has = [&](int32_t a) { return axes.count(a) != 0; };
+    auto mid = [&](int32_t a) { return has(a) ? 0.5f * (axes[a].min + axes[a].max) : 0.5f; };
+    auto p = std::make_shared<PadProfile>();
+    p->name = kv["name"];
+    // The right stick: Z / RZ (most pads), or RX / RY where Android lists the pad that way ("Generic X-Box pad",
+    // PowerA wired, #148: Z / RZ are its triggers there, resting at one end of their range).
+    const bool z_pair = has(AMOTION_EVENT_AXIS_Z) && has(AMOTION_EVENT_AXIS_RZ);
+    const bool r_pair = has(AMOTION_EVENT_AXIS_RX) && has(AMOTION_EVENT_AXIS_RY);
+    const bool named_triggers = has(AMOTION_EVENT_AXIS_LTRIGGER) || has(AMOTION_EVENT_AXIS_BRAKE);
+    const bool z_one_sided = z_pair && axes[AMOTION_EVENT_AXIS_Z].min >= 0 && axes[AMOTION_EVENT_AXIS_RZ].min >= 0;
+    if (r_pair && (!z_pair || z_one_sided || !named_triggers)) {
+        p->rs_x = AMOTION_EVENT_AXIS_RX;
+        p->rs_y = AMOTION_EVENT_AXIS_RY;
+    }
+    // The triggers: LTRIGGER / RTRIGGER, else BRAKE / GAS, else Z / RZ when they are not the right stick.
+    if (has(AMOTION_EVENT_AXIS_LTRIGGER) && has(AMOTION_EVENT_AXIS_RTRIGGER)) {
+        p->lt = AMOTION_EVENT_AXIS_LTRIGGER;
+        p->rt = AMOTION_EVENT_AXIS_RTRIGGER;
+    } else if (has(AMOTION_EVENT_AXIS_BRAKE) && has(AMOTION_EVENT_AXIS_GAS)) {
+        p->lt = AMOTION_EVENT_AXIS_BRAKE;
+        p->rt = AMOTION_EVENT_AXIS_GAS;
+    } else if (z_pair && p->rs_x != AMOTION_EVENT_AXIS_Z) {
+        p->lt = AMOTION_EVENT_AXIS_Z;
+        p->rt = AMOTION_EVENT_AXIS_RZ;
+    }
+    if (p->lt >= 0) {
+        p->lt_mid = mid(p->lt);
+        p->rt_mid = mid(p->rt);
+    }
+    // The player's remapping: "A=k96,ZL=a17,RSTICK=a12,..." (k: key code, a: axis).
+    int remaps = 0;
+    {
+        const std::string& m = kv["map"];
+        for (size_t at = 0; at < m.size();) {
+            size_t comma = m.find(',', at);
+            if (comma == std::string::npos) comma = m.size();
+            const std::string e = m.substr(at, comma - at);
+            at = comma + 1;
+            const size_t eq = e.find('=');
+            if (eq == std::string::npos || eq + 2 > e.size()) continue;
+            const std::string target = e.substr(0, eq);
+            const char kind = e[eq + 1];
+            const int32_t code = int32_t(atoi(e.c_str() + eq + 2));
+            if (target == "RSTICK" && kind == 'a') {
+                p->rs_x = code;
+                p->rs_y = PartnerAxis(code);
+                if (p->lt == p->rs_x || p->lt == p->rs_y) p->lt = p->rt = -1;
+                remaps++;
+                continue;
+            }
+            const uint64_t bit = SwitchButtonByName(target);
+            if (!bit) continue;
+            p->remapped |= bit;
+            if (kind == 'k') p->keys[code] = bit;
+            else if (kind == 'a') p->axis_buttons.push_back({code, mid(code), bit});
+            remaps++;
+        }
+    }
+    std::string axis_list;
+    for (const auto& [id, r] : axes) {
+        char b[64];
+        if (const char* n = AxisName(id)) snprintf(b, sizeof(b), " %s [%g, %g]", n, r.min, r.max);
+        else snprintf(b, sizeof(b), " axis %d [%g, %g]", int(id), r.min, r.max);
+        axis_list += b;
+    }
+    LOGI(kTag, "controller %d: \"%s\" (vendor %s, product %s, descriptor %s); axes:%s", int(device), p->name.c_str(),
+         kv["vendor"].c_str(), kv["product"].c_str(), kv["desc"].c_str(), axis_list.empty() ? " none" : axis_list.c_str());
+    LOGI(kTag, "controller %d: right stick on %s / %s, triggers %s%s%s; %d remapped (Controls > Controller)", int(device),
+         AxisLabel(p->rs_x).c_str(), AxisLabel(p->rs_y).c_str(), p->lt >= 0 ? AxisLabel(p->lt).c_str() : "LTRIGGER or BRAKE",
+         " / ", p->rt >= 0 ? AxisLabel(p->rt).c_str() : "RTRIGGER or GAS", remaps);
+    std::lock_guard<std::mutex> lock(g_pads_mu);
+    g_pads[device] = std::move(p);
+}
+
 int32_t AxisToStick(float v) {
     if (std::fabs(v) < 0.08f) return 0;  // dead zone
     return int32_t(std::lround(std::fmax(-1.0f, std::fmin(1.0f, v)) * 32767.0f));
@@ -1973,6 +2162,13 @@ int32_t OnInput(android_app* app, AInputEvent* ev) {
             HideTouchControlsForController(app);
         const int32_t code = AKeyEvent_getKeyCode(ev);
         uint64_t b = KeyToButton(code);
+        if (const auto pad = PadFor(AInputEvent_getDeviceId(ev))) {
+            // The player's remapping: a remapped source wins; a key whose default button was remapped elsewhere
+            // no longer gives it.
+            const auto it = pad->keys.find(code);
+            if (it != pad->keys.end()) b = it->second;
+            else if (b & pad->remapped) b = 0;
+        }
         if (!b) return 0;
         if (AKeyEvent_getAction(ev) == AKEY_EVENT_ACTION_DOWN)
             g_pad.buttons |= b;
@@ -1990,22 +2186,33 @@ int32_t OnInput(android_app* app, AInputEvent* ev) {
                 m = std::fmax(m, std::fabs(AMotionEvent_getAxisValue(ev, axis, 0)));
             if (m > 0.5f) HideTouchControlsForController(app);  // a real push, not stick noise
         }
-        g_pad.lx = AxisToStick(AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_X, 0));
-        g_pad.ly = -AxisToStick(AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_Y, 0));
-        g_pad.rx = AxisToStick(AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_Z, 0));
-        g_pad.ry = -AxisToStick(AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_RZ, 0));
-        // Analog triggers and hat-switch d-pads.
+        const auto pad = PadFor(AInputEvent_getDeviceId(ev));
+        auto axis = [ev](int32_t a) { return AMotionEvent_getAxisValue(ev, a, 0); };
+        g_pad.lx = AxisToStick(axis(AMOTION_EVENT_AXIS_X));
+        g_pad.ly = -AxisToStick(axis(AMOTION_EVENT_AXIS_Y));
+        // The right stick: per controller (#148: RX / RY on pads Android lists as "Generic X-Box pad").
+        g_pad.rx = AxisToStick(axis(pad ? pad->rs_x : AMOTION_EVENT_AXIS_Z));
+        g_pad.ry = -AxisToStick(axis(pad ? pad->rs_y : AMOTION_EVENT_AXIS_RZ));
+        // Analog triggers (past the middle of their own range) and hat-switch d-pads.
         auto set = [](uint64_t bit, bool on) { g_pad.buttons = on ? (g_pad.buttons | bit) : (g_pad.buttons & ~bit); };
-        set(kZL, AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_LTRIGGER, 0) > 0.5f ||
-                     AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_BRAKE, 0) > 0.5f);
-        set(kZR, AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_RTRIGGER, 0) > 0.5f ||
-                     AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_GAS, 0) > 0.5f);
-        float hx = AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_HAT_X, 0);
-        float hy = AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_HAT_Y, 0);
-        set(kLeft, hx < -0.5f);
-        set(kRight, hx > 0.5f);
-        set(kUp, hy < -0.5f);
-        set(kDown, hy > 0.5f);
+        const uint64_t remapped = pad ? pad->remapped : 0;
+        if (!(remapped & kZL)) {
+            if (pad && pad->lt >= 0) set(kZL, axis(pad->lt) > pad->lt_mid);
+            else set(kZL, axis(AMOTION_EVENT_AXIS_LTRIGGER) > 0.5f || axis(AMOTION_EVENT_AXIS_BRAKE) > 0.5f);
+        }
+        if (!(remapped & kZR)) {
+            if (pad && pad->rt >= 0) set(kZR, axis(pad->rt) > pad->rt_mid);
+            else set(kZR, axis(AMOTION_EVENT_AXIS_RTRIGGER) > 0.5f || axis(AMOTION_EVENT_AXIS_GAS) > 0.5f);
+        }
+        float hx = axis(AMOTION_EVENT_AXIS_HAT_X);
+        float hy = axis(AMOTION_EVENT_AXIS_HAT_Y);
+        if (!(remapped & kLeft)) set(kLeft, hx < -0.5f);
+        if (!(remapped & kRight)) set(kRight, hx > 0.5f);
+        if (!(remapped & kUp)) set(kUp, hy < -0.5f);
+        if (!(remapped & kDown)) set(kDown, hy > 0.5f);
+        // Remapped to an axis (a trigger, or a stick pushed one way for a button): past the middle of its range.
+        if (pad)
+            for (const PadProfile::AxisButton& ab : pad->axis_buttons) set(ab.button, axis(ab.axis) > ab.mid);
         SetPad(g_pad);
         g_pad_buttons = g_pad.buttons;
         return 1;

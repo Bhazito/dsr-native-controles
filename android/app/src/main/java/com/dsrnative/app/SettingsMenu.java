@@ -82,6 +82,8 @@ public final class SettingsMenu {
     static native byte[] nativeCheatText(int index);
     /** "" until the cheats start, "-" if nothing to report, else the cheats turned off after a crash. */
     static native byte[] nativeCheatWarning();
+    /** Controllers.java: a controller's profile (name, ids, axes, remapping); "" when it is gone. */
+    static native void nativeControllerProfile(int deviceId, String profile);
 
     static final int REQ_DRIVER = 4101, REQ_FOLDER = 4102, REQ_CHEATS = 4103, REQ_MODS = 4106;
 
@@ -122,6 +124,7 @@ public final class SettingsMenu {
         }
         showFirstLaunchTip(activity);
         checkCheatWarning(activity, 0);
+        Controllers.init(activity, settingsPath);
     }
 
     /**
@@ -196,6 +199,7 @@ public final class SettingsMenu {
 
     /** The activity is going away (the game keeps running): an open menu goes with it and the game is released. */
     static void activityDestroyed(Activity activity) {
+        Controllers.activityDestroyed();
         final SettingsMenu m = sOpen;
         if (m == null || m.mA != activity) return;
         sOpen = null;
@@ -774,10 +778,6 @@ public final class SettingsMenu {
         toggle("detailed_logs", Strings.t("logs_t"), Strings.t("logs_n") + " " + Strings.t("changes_next"), "1", "0",
                 "0");
 
-        section(Strings.t("sec_controls"));
-        toggle("face_buttons", Strings.t("swap_t"), Strings.t("swap_n"),
-                "position", "label", "label");
-
         section(Strings.t("sec_folder"));
         String custom = mValues.containsKey("game_dir") ? mValues.get("game_dir") : "";
         note(Strings.t("folder_inuse", sGameDir));
@@ -1037,6 +1037,18 @@ public final class SettingsMenu {
     // ---- Controls tab (touch controls, vibration) ----------------------------------------------------------------------------------------------
 
     private void buildTouchTab() {
+        // Controller: face buttons, the icons the game shows, remapping.
+        section(Strings.t("sec_controls"));
+        toggle("face_buttons", Strings.t("swap_t"), Strings.t("swap_n"),
+                "position", "label", "label");
+        TextView remap = chip(Strings.t("remap_open"), false);
+        remap.setGravity(Gravity.CENTER);
+        remap.setOnClickListener(v -> RemapPage.show(mA));
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.topMargin = dp(8);
+        mBody.addView(remap, rlp);
+
         section(Strings.t("sec_touch"));
         toggle("touch_controls", Strings.t("touch_t"), Strings.t("tip_swipe"), "1",
                 "0", "1");
