@@ -280,6 +280,31 @@ void ShowNoticeImpl(const char* text) {
     if (attached_here) vm->DetachCurrentThread();
 }
 
+// platform::ReportAchievement: GameActivity.onAchievement records it (and shows the notification when it is new).
+int ReportAchievementImpl(int index) {
+    android_app* app = g_app_for_files;
+    if (!app) return -1;
+    JavaVM* vm = app->activity->vm;
+    JNIEnv* env = nullptr;
+    bool attached_here = false;
+    if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK || !env) {
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return -1;
+        attached_here = true;
+    }
+    int result = -1;
+    jobject activity = app->activity->clazz;
+    jclass cls = env->GetObjectClass(activity);
+    jmethodID m = env->GetMethodID(cls, "onAchievement", "(I)I");
+    if (m && !env->ExceptionCheck()) result = env->CallIntMethod(activity, m, jint(index));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        result = -1;
+    }
+    env->DeleteLocalRef(cls);
+    if (attached_here) vm->DetachCurrentThread();
+    return result;
+}
+
 int CreateUserFileImpl(const char* name, const char* mime_type) {
     if (!g_app_for_files) return -1;
     std::string why;
@@ -377,6 +402,7 @@ void SetupLogFile(android_app* app) {
     dsr::platform::SetCreateUserFile(&CreateUserFileImpl);
     dsr::platform::SetRequestText(&RequestTextImpl);
     dsr::platform::SetShowNotice(&ShowNoticeImpl);
+    dsr::platform::SetReportAchievement(&ReportAchievementImpl);
     time_t now = time(nullptr);
     tm t;
     localtime_r(&now, &t);

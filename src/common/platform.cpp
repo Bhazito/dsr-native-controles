@@ -528,6 +528,12 @@ void WaitRumble(int timeout_ms, float* left, float* right) {
     *right = v[1];
 }
 void SetShowNotice(ShowNoticeFn fn) { g_show_notice.store(fn); }
+std::atomic<ReportAchievementFn> g_report_achievement{nullptr};
+void SetReportAchievement(ReportAchievementFn fn) { g_report_achievement.store(fn); }
+int ReportAchievement(int index) {
+    ReportAchievementFn fn = g_report_achievement.load();
+    return fn ? fn(index) : -1;
+}
 std::atomic<SaveSettingFn> g_save_setting{nullptr};
 void SetSaveSetting(SaveSettingFn fn) { g_save_setting.store(fn); }
 bool SaveSetting(const char* key, const char* value) {

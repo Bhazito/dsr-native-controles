@@ -99,6 +99,7 @@ public final class SettingsMenu {
         sRunningDriver = runningDriver == null || runningDriver.isEmpty() ? "system" : runningDriver;
         sGameDir = gameDir;
         sDefaultGameDir = defaultGameDir;
+        Achievements.setDir(new File(settingsPath).getParentFile());
         Map<String, String> v = readSettings();
         // Performance mode used to set the geometry cache to 64 MB, now 96 MB: a 64 it set (the value from before it
         // is kept) becomes 96 from the next start.
@@ -373,9 +374,9 @@ public final class SettingsMenu {
     private LinearLayout mBody;
     private ScrollView mScroll;
     private static final String[] TAB_KEYS = {"tab_settings", "tab_driver", "tab_graphics", "tab_touch", "tab_cheats",
-            "tab_mods", "tab_language"};
+            "tab_mods", "tab_trophies", "tab_language"};
     private static final int TAB_SETTINGS = 0, TAB_DRIVER = 1, TAB_GRAPHICS = 2, TAB_TOUCH = 3, TAB_CHEATS = 4,
-            TAB_MODS = 5, TAB_LANGUAGE = 6;
+            TAB_MODS = 5, TAB_TROPHIES = 6, TAB_LANGUAGE = 7;
     private final TextView[] mTabs = new TextView[TAB_KEYS.length];
     private TextView mHint, mClose, mQuit, mScaleLabel;
     private int mTab = 0;
@@ -524,9 +525,84 @@ public final class SettingsMenu {
             case TAB_TOUCH: buildTouchTab(); break;
             case TAB_CHEATS: buildCheatsTab(); break;
             case TAB_MODS: buildModsTab(); break;
+            case TAB_TROPHIES: buildTrophiesTab(); break;
             default: buildLanguageTab(); break;
         }
         mScroll.scrollTo(0, 0);
+    }
+
+    // ---- Trophies tab -------------------------------------------------------------------------------------------
+
+    private static int sTestTrophy = 0;  // the test button goes through them in turn
+
+    private void buildTrophiesTab() {
+        Achievements.forgetIcons();  // icons copied in while the game runs show up
+        int got = Achievements.unlockedCount(), all = Achievements.COUNT;
+        section(Strings.t("tab_trophies"));
+        mBody.addView(text(Strings.t("trophies_count", got, all), 15, TEXT, true));
+        // Progress bar.
+        LinearLayout bar = new LinearLayout(mA);
+        bar.setBackground(rounded(0xFF333333, 4, 0));
+        View fill = new View(mA);
+        fill.setBackground(rounded(GOLD, 4, 0));
+        bar.addView(fill, new LinearLayout.LayoutParams(0, dp(8), Math.max(got, 0)));
+        View rest = new View(mA);
+        bar.addView(rest, new LinearLayout.LayoutParams(0, dp(8), Math.max(all - got, 0)));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8));
+        blp.topMargin = dp(6);
+        mBody.addView(bar, blp);
+        note(Strings.t("trophies_n"));
+        File icons = Achievements.iconsDir();
+        int found = Achievements.iconsFound();
+        if (found < 2 * all && icons != null) note(Strings.t("trophies_icons", found, 2 * all, icons.getPath()));
+
+        final TextView test = chip(Strings.t("trophies_test"), false);
+        test.setGravity(Gravity.CENTER);
+        test.setOnClickListener(v -> {
+            int i = Achievements.DISPLAY_ORDER[sTestTrophy % Achievements.DISPLAY_ORDER.length];
+            sTestTrophy++;
+            Window w = mDialog.getWindow();
+            Achievements.show(mA, i, w != null ? w.getDecorView().getWindowToken() : null);
+        });
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.topMargin = dp(8);
+        mBody.addView(test, tlp);
+
+        java.text.DateFormat when = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,
+                java.text.DateFormat.SHORT, Locale.getDefault());
+        for (int i : Achievements.DISPLAY_ORDER) {
+            boolean on = Achievements.unlocked(i);
+            LinearLayout row = new LinearLayout(mA);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(10), dp(8), dp(12), dp(8));
+            row.setFocusable(true);  // the controller scrolls the list by moving through the rows
+            StateListDrawable bg = new StateListDrawable();
+            bg.addState(new int[] {android.R.attr.state_focused}, rounded(0xFF3A3A3A, 10, 0xFFFFFFFF));
+            bg.addState(new int[] {}, rounded(CARD, 10, 0));
+            row.setBackground(bg);
+            row.addView(Achievements.iconView(mA, i, !on, dp(52)));
+            LinearLayout texts = new LinearLayout(mA);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout.LayoutParams xlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+            xlp.leftMargin = dp(12);
+            row.addView(texts, xlp);
+            texts.addView(text(Achievements.NAMES[i], 15, on ? TEXT : DIM, true));
+            TextView d = text(Achievements.DESCRIPTIONS[i], 13, DIM, false);
+            d.setPadding(0, dp(2), 0, 0);
+            texts.addView(d);
+            if (on) {
+                TextView t = text(Strings.t("trophies_on", when.format(new java.util.Date(
+                        Achievements.unlockedAt(i) * 1000L))), 12, GOLD, false);
+                t.setPadding(0, dp(2), 0, 0);
+                texts.addView(t);
+            }
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.topMargin = dp(8);
+            mBody.addView(row, rlp);
+        }
     }
 
     // ---- Graphics tab -------------------------------------------------------------------------------------------

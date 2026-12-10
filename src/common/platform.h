@@ -27,6 +27,11 @@ bool TakeText(bool* ok, std::u16string* text);
 using ShowNoticeFn = void (*)(const char* text);
 void SetShowNotice(ShowNoticeFn fn);
 void ShowNotice(const char* text);
+// Achievements: the game asked for achievement `index` (0..40). The app records it and shows its notification the
+// first time. Returns 1 when it was unlocked now, 0 when it already was, -1 when there is no app to record it.
+using ReportAchievementFn = int (*)(int index);
+void SetReportAchievement(ReportAchievementFn fn);
+int ReportAchievement(int index);
 
 // Changes one setting in the settings file (`key = value`) for the next start. False where nothing is registered.
 using SaveSettingFn = bool (*)(const char* key, const char* value);
