@@ -644,6 +644,19 @@ void ApplyFxClusterFix(Runtime& rt) {
 // found by their code: `str wzr, [x1]` / three-word forwards / `ret`, the same in every build; the request is the
 // last one. The hook logs each request (index and how often) and then does what the original did.
 namespace {
+// The achievement for each request index (the game's own order, 0..40).
+const char* const kAchievementNames[41] = {
+    "The Dark Soul", "To Link the Fire", "Dark Lord", "Knight's Honor", "Wisdom of a Sage",
+    "Bond of a Pyromancer", "Prayer of a Maiden", "Covenant: Way of White", "Covenant: Princess's Guard",
+    "Covenant: Blade of the Darkmoon", "Covenant: Warrior of Sunlight", "Covenant: Forest Hunter",
+    "Covenant: Darkwraith", "Covenant: Path of the Dragon", "Covenant: Gravelord Servant",
+    "Covenant: Chaos Servant", "Strongest Weapon", "Crystal Weapon", "Lightning Weapon", "Raw Weapon",
+    "Magic Weapon", "Enchanted Weapon", "Divine Weapon", "Occult Weapon", "Fire Weapon", "Chaos Weapon",
+    "Enkindle", "Estus Flask", "Reach Lordran", "Ring the Bell (Undead Church)",
+    "Ring the Bell (Quelaag's Domain)", "Rite of Kindling", "Art of Abysswalking", "Reach Anor Londo",
+    "Lordvessel", "Defeat Gravelord Nito", "Defeat Bed of Chaos", "Defeat the Four Kings",
+    "Defeat Seath the Scaleless", "Defeat the Dark Sun Gwyndolin", "Defeat Crossbreed Priscilla",
+};
 uintptr_t g_trophy_request = 0;  // the manager's request function (where the original forwarded)
 std::mutex g_trophy_mu;
 int g_trophy_count[64] = {};
@@ -655,7 +668,8 @@ void TrophyRequest(const uint8_t* iface, int index) {
         if (index >= 0 && index < 64) n = ++g_trophy_count[index];
     }
     if (n <= 3 || index < 0 || index >= 64)
-        LOGI("achievements", "achievement requested by the game: index %d (platform id %d)%s", index, index + 1,
+        LOGI("achievements", "achievement requested by the game: %s (index %d, platform id %d)%s",
+             index >= 0 && index < 41 ? kAchievementNames[index] : "unknown", index, index + 1,
              n > 1 ? (" again (" + std::to_string(n) + " times this session)").c_str() : "");
     const void* mgr = iface ? *reinterpret_cast<const void* const*>(iface + 8) : nullptr;
     if (mgr && g_trophy_request)
