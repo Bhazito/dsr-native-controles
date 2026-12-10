@@ -610,7 +610,7 @@ public final class SettingsMenu {
             int i = Achievements.DISPLAY_ORDER[sTestTrophy % Achievements.DISPLAY_ORDER.length];
             sTestTrophy++;
             Window w = mDialog.getWindow();
-            Achievements.show(mA, i, w != null ? w.getDecorView().getWindowToken() : null);
+            Achievements.showNow(mA, i, w != null ? w.getDecorView().getWindowToken() : null);
         });
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -636,7 +636,14 @@ public final class SettingsMenu {
             LinearLayout.LayoutParams xlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
             xlp.leftMargin = dp(12);
             row.addView(texts, xlp);
-            texts.addView(text(Achievements.NAMES[i], 15, on ? TEXT : DIM, true));
+            LinearLayout nameRow = new LinearLayout(mA);
+            nameRow.setOrientation(LinearLayout.HORIZONTAL);
+            nameRow.setGravity(Gravity.CENTER_VERTICAL);
+            View tierCup = Achievements.tierView(mA, i, !on, dp(16));
+            ((LinearLayout.LayoutParams) tierCup.getLayoutParams()).rightMargin = dp(6);
+            nameRow.addView(tierCup);
+            nameRow.addView(text(Achievements.NAMES[i], 15, on ? TEXT : DIM, true));
+            texts.addView(nameRow);
             TextView d = text(Achievements.DESCRIPTIONS[i], 13, DIM, false);
             d.setPadding(0, dp(2), 0, 0);
             texts.addView(d);

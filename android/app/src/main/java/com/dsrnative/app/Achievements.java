@@ -426,47 +426,116 @@ final class Achievements {
             v.setImageBitmap(b);
             v.setScaleType(ImageView.ScaleType.CENTER_CROP);
         } else {
-            v.setImageDrawable(new CupTile(locked ? 0xFF6E6E6E : (i == ALL_DONE ? PLATINUM : GOLD_CUP)));
+            v.setImageDrawable(new CupTile(tier(i), locked));
         }
         v.setLayoutParams(new LinearLayout.LayoutParams(sizePx, sizePx));
         return v;
     }
 
-    static final int GOLD_CUP = 0xFFD9B45A, PLATINUM = 0xFFC8D3DE;
+    /** Trophy tiers. */
+    static final int BRONZE = 0, SILVER = 1, GOLD = 2, PLATINUM = 3;
 
-    /** A small trophy cup (drawn, not an image). */
+    /** Platinum: the completion one; gold: the endings; silver: the bosses; bronze: the rest. */
+    static int tier(int i) {
+        if (i == ALL_DONE) return PLATINUM;
+        if (i == 1 || i == 2) return GOLD;
+        if (i >= 35 && i <= 40) return SILVER;
+        return BRONZE;
+    }
+
+    /** Light (top) and dark (bottom) colour of each tier's cup; platinum's are the gem's. */
+    private static final int[][] TIER_COLORS = {
+        {0xFFE8A97F, 0xFF96562F},  // bronze
+        {0xFFF0F3F6, 0xFF8A939C},  // silver
+        {0xFFF6DA8E, 0xFFB5862A},  // gold
+        {0xFFF2FBFF, 0xFF4EA9DB},  // platinum (the gem; its stand is silver)
+    };
+    private static final int[] LOCKED_COLORS = {0xFF8A8A8A, 0xFF4E4E4E};
+
+    /** A tier's trophy (drawn): a cup, or for platinum a cut gem on the cup's stand. `locked`: grey. */
     static final class Cup extends Drawable {
         private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path mPath = new Path();
+        private final int mTier;
+        private final boolean mLocked;
 
-        Cup(int color) {
-            mPaint.setColor(color);
+        Cup(int tier, boolean locked) {
+            mTier = tier;
+            mLocked = locked;
             mPaint.setStyle(Paint.Style.FILL);
+        }
+
+        private void shade(int[] c, float top, float bottom) {
+            mPaint.setShader(new android.graphics.LinearGradient(0, top, 0, bottom, c[0], c[1],
+                    android.graphics.Shader.TileMode.CLAMP));
         }
 
         @Override
         public void draw(Canvas c) {
-            float w = getBounds().width(), h = getBounds().height(), x0 = getBounds().left, y0 = getBounds().top;
-            float s = Math.min(w, h), ox = x0 + (w - s) / 2, oy = y0 + (h - s) / 2;
+            float w = getBounds().width(), h = getBounds().height();
+            float s = Math.min(w, h), ox = getBounds().left + (w - s) / 2, oy = getBounds().top + (h - s) / 2;
+            int[] cup = mLocked ? LOCKED_COLORS : TIER_COLORS[mTier == PLATINUM ? SILVER : mTier];
+            // The stand: stem and foot (every tier).
             mPath.reset();
-            // Bowl: a wide top narrowing to the stem.
-            mPath.moveTo(ox + s * 0.22f, oy + s * 0.08f);
-            mPath.lineTo(ox + s * 0.78f, oy + s * 0.08f);
-            mPath.quadTo(ox + s * 0.78f, oy + s * 0.52f, ox + s * 0.56f, oy + s * 0.58f);
+            mPath.moveTo(ox + s * 0.44f, oy + s * 0.56f);
+            mPath.lineTo(ox + s * 0.56f, oy + s * 0.56f);
             mPath.lineTo(ox + s * 0.56f, oy + s * 0.74f);
             mPath.lineTo(ox + s * 0.70f, oy + s * 0.80f);
             mPath.lineTo(ox + s * 0.70f, oy + s * 0.92f);
             mPath.lineTo(ox + s * 0.30f, oy + s * 0.92f);
             mPath.lineTo(ox + s * 0.30f, oy + s * 0.80f);
             mPath.lineTo(ox + s * 0.44f, oy + s * 0.74f);
-            mPath.lineTo(ox + s * 0.44f, oy + s * 0.58f);
+            mPath.close();
+            shade(cup, oy + s * 0.56f, oy + s * 0.92f);
+            c.drawPath(mPath, mPaint);
+            if (mTier == PLATINUM) {
+                // A cut gem: a wide crown over a pointed base, its point on the stem.
+                int[] gem = mLocked ? LOCKED_COLORS : TIER_COLORS[PLATINUM];
+                float l = ox + s * 0.16f, r = ox + s * 0.84f, top = oy + s * 0.06f, girdle = oy + s * 0.26f,
+                        tip = oy + s * 0.60f, cx = ox + s * 0.5f;
+                mPath.reset();
+                mPath.moveTo(ox + s * 0.32f, top);
+                mPath.lineTo(ox + s * 0.68f, top);
+                mPath.lineTo(r, girdle);
+                mPath.lineTo(cx, tip);
+                mPath.lineTo(l, girdle);
+                mPath.close();
+                shade(gem, top, tip);
+                c.drawPath(mPath, mPaint);
+                // Facets: lighter table on top, darker side below.
+                mPaint.setShader(null);
+                mPaint.setColor(mLocked ? 0x40FFFFFF : 0x99FFFFFF);
+                mPath.reset();
+                mPath.moveTo(ox + s * 0.32f, top);
+                mPath.lineTo(ox + s * 0.68f, top);
+                mPath.lineTo(ox + s * 0.60f, girdle);
+                mPath.lineTo(ox + s * 0.40f, girdle);
+                mPath.close();
+                c.drawPath(mPath, mPaint);
+                mPaint.setColor(0x33000000);
+                mPath.reset();
+                mPath.moveTo(ox + s * 0.60f, girdle);
+                mPath.lineTo(r, girdle);
+                mPath.lineTo(cx, tip);
+                mPath.close();
+                c.drawPath(mPath, mPaint);
+                return;
+            }
+            // Bowl: a wide top narrowing to the stem.
+            mPath.reset();
+            mPath.moveTo(ox + s * 0.22f, oy + s * 0.08f);
+            mPath.lineTo(ox + s * 0.78f, oy + s * 0.08f);
+            mPath.quadTo(ox + s * 0.78f, oy + s * 0.52f, ox + s * 0.56f, oy + s * 0.60f);
+            mPath.lineTo(ox + s * 0.44f, oy + s * 0.60f);
             mPath.quadTo(ox + s * 0.22f, oy + s * 0.52f, ox + s * 0.22f, oy + s * 0.08f);
             mPath.close();
+            shade(cup, oy + s * 0.08f, oy + s * 0.60f);
             c.drawPath(mPath, mPaint);
             // Handles.
-            Paint ring = new Paint(mPaint);
+            Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
             ring.setStyle(Paint.Style.STROKE);
             ring.setStrokeWidth(s * 0.07f);
+            ring.setColor(cup[0]);
             c.drawArc(new RectF(ox + s * 0.06f, oy + s * 0.14f, ox + s * 0.30f, oy + s * 0.40f), 90, 180, false, ring);
             c.drawArc(new RectF(ox + s * 0.70f, oy + s * 0.14f, ox + s * 0.94f, oy + s * 0.40f), 270, 180, false, ring);
         }
@@ -476,14 +545,14 @@ final class Achievements {
         @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
     }
 
-    /** The stand-in icon: the cup on a dark tile. */
+    /** The stand-in icon: the tier's trophy on a dark tile. */
     static final class CupTile extends Drawable {
         private final Paint mBg = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Cup mCup;
 
-        CupTile(int color) {
+        CupTile(int tier, boolean locked) {
             mBg.setColor(0xFF2A2A2A);
-            mCup = new Cup(color);
+            mCup = new Cup(tier, locked);
         }
 
         @Override
@@ -500,22 +569,57 @@ final class Achievements {
         @Override public int getOpacity() { return PixelFormat.OPAQUE; }
     }
 
+    /** A small tier trophy as a view (the notification's title row, the Trophies tab). */
+    static View tierView(Activity a, int i, boolean locked, int sizePx) {
+        View v = new View(a);
+        v.setBackground(new Cup(tier(i), locked));
+        v.setLayoutParams(new LinearLayout.LayoutParams(sizePx, sizePx));
+        return v;
+    }
+
     // ---- the notification -------------------------------------------------------------------------------------------
 
     private static final Handler sHandler = new Handler(Looper.getMainLooper());
     private static final ArrayDeque<Object[]> sQueue = new ArrayDeque<>();  // {Activity, index, window token}
-    private static View sShowing;
-    private static final long SHOW_MS = 5000, FADE_MS = 300;
+    private static View sShowing, sShowingCard;
+    private static WindowManager sShowingWm;
+    private static Runnable sHide;
+    private static final long SHOW_MS = 5000, SLIDE_MS = 350;
 
     /**
-     * Shows achievement `index`'s notification at the top left (one at a time; later ones wait their turn). `token`:
-     * the window to show it over (the settings menu's for its test button), or null for the game's.
+     * Shows achievement `index`'s notification at the top right (one at a time; later ones wait their turn).
+     * `token`: the window to show it over (the settings menu's for its test button), or null for the game's.
      */
     static void show(final Activity activity, final int index, final IBinder token) {
         sHandler.post(() -> {
             sQueue.add(new Object[] {activity, index, token});
             if (sShowing == null) next();
         });
+    }
+
+    /** The test button: the one on screen (and any waiting) goes at once, this one comes in. */
+    static void showNow(final Activity activity, final int index, final IBinder token) {
+        sHandler.post(() -> {
+            sQueue.clear();
+            dismissNow();
+            sQueue.add(new Object[] {activity, index, token});
+            next();
+        });
+    }
+
+    private static void dismissNow() {
+        if (sHide != null) sHandler.removeCallbacks(sHide);
+        sHide = null;
+        if (sShowingCard != null) sShowingCard.animate().cancel();
+        if (sShowing != null && sShowingWm != null) {
+            try {
+                sShowingWm.removeViewImmediate(sShowing);
+            } catch (Exception ignored) {  // its window went away first
+            }
+        }
+        sShowing = null;
+        sShowingCard = null;
+        sShowingWm = null;
     }
 
     private static void next() {
@@ -535,7 +639,16 @@ final class Achievements {
             return;
         }
         final float dp = a.getResources().getDisplayMetrics().density;
+        final int margin = Math.round(16 * dp);
         final View card = buildCard(a, index, dp);
+        // The window reaches the screen's right edge; the card sits `margin` in from it and slides in from beyond it.
+        android.widget.FrameLayout holder = new android.widget.FrameLayout(a);
+        android.widget.FrameLayout.LayoutParams flp = new android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT, android.widget.FrameLayout.LayoutParams.WRAP_CONTENT);
+        flp.rightMargin = margin;
+        flp.bottomMargin = Math.round(8 * dp);  // room for the shadow
+        holder.addView(card, flp);
+        holder.setClipChildren(false);
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
@@ -543,41 +656,50 @@ final class Achievements {
                         | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT);
         lp.token = token;
-        lp.gravity = Gravity.TOP | Gravity.START;
-        lp.x = Math.round(16 * dp);
-        lp.y = Math.round(16 * dp);
+        lp.gravity = Gravity.TOP | Gravity.END;
+        lp.x = 0;
+        lp.y = margin;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         final WindowManager wm = a.getWindowManager();
+        card.setTranslationX(a.getResources().getDisplayMetrics().widthPixels);  // off screen until measured
         try {
-            wm.addView(card, lp);
+            wm.addView(holder, lp);
         } catch (Exception e) {
             android.util.Log.w(TAG, "achievements: could not show the notification", e);
             next();
             return;
         }
-        sShowing = card;
-        card.setAlpha(0f);
-        card.setTranslationX(-24 * dp);
-        card.animate().alpha(1f).translationX(0).setDuration(FADE_MS).start();
-        sHandler.postDelayed(() -> card.animate().alpha(0f).translationX(-24 * dp).setDuration(FADE_MS)
-                .withEndAction(() -> {
-                    try {
-                        wm.removeViewImmediate(card);
-                    } catch (Exception ignored) {  // its window went away first (the menu closed)
-                    }
-                    sShowing = null;
-                    next();
-                }).start(), SHOW_MS);
+        sShowing = holder;
+        sShowingCard = card;
+        sShowingWm = wm;
+        card.post(() -> {
+            if (sShowingCard != card) return;
+            final float away = card.getWidth() + margin;
+            card.setTranslationX(away);
+            card.animate().translationX(0).setDuration(SLIDE_MS)
+                    .setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f)).start();
+            sHide = () -> {
+                if (sShowingCard != card) return;
+                card.animate().translationX(away).setDuration(SLIDE_MS)
+                        .setInterpolator(new android.view.animation.AccelerateInterpolator(1.6f))
+                        .withEndAction(() -> {
+                            if (sShowingCard != card) return;
+                            dismissNow();
+                            next();
+                        }).start();
+            };
+            sHandler.postDelayed(sHide, SHOW_MS);
+        });
     }
 
-    /** Icon on the left; the cup and the name, then the description. */
+    /** Icon on the left; the tier's trophy and the name, then the description. Wide enough for both lines. */
     private static View buildCard(Activity a, int index, float dp) {
         LinearLayout card = new LinearLayout(a);
         card.setOrientation(LinearLayout.HORIZONTAL);
         card.setGravity(Gravity.CENTER_VERTICAL);
         int pad = Math.round(8 * dp);
-        card.setPadding(pad, pad, Math.round(14 * dp), pad);
+        card.setPadding(pad, pad, Math.round(16 * dp), pad);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(0xF01E1E1E);
         bg.setCornerRadius(6 * dp);
@@ -585,25 +707,8 @@ final class Achievements {
         card.setBackground(bg);
         card.setElevation(6 * dp);
 
-        View icon = iconView(a, index, false, Math.round(48 * dp));
-        card.addView(icon);
+        card.addView(iconView(a, index, false, Math.round(48 * dp)));
 
-        LinearLayout texts = new LinearLayout(a);
-        texts.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        tlp.leftMargin = Math.round(10 * dp);
-        card.addView(texts, tlp);
-
-        LinearLayout titleRow = new LinearLayout(a);
-        titleRow.setOrientation(LinearLayout.HORIZONTAL);
-        titleRow.setGravity(Gravity.CENTER_VERTICAL);
-        View cup = new View(a);
-        cup.setBackground(new Cup(index == ALL_DONE ? PLATINUM : GOLD_CUP));
-        int cs = Math.round(14 * dp);
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(cs, cs);
-        clp.rightMargin = Math.round(6 * dp);
-        titleRow.addView(cup, clp);
         TextView title = new TextView(a);
         title.setText(NAMES[index]);
         title.setTextSize(15);
@@ -611,19 +716,37 @@ final class Achievements {
         title.setTextColor(Color.WHITE);
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
-        titleRow.addView(title);
-        texts.addView(titleRow);
-
         TextView desc = new TextView(a);
         desc.setText(DESCRIPTIONS[index]);
         desc.setTextSize(13);
         desc.setTextColor(0xFFD0D0D0);
         desc.setMaxLines(2);
         desc.setEllipsize(TextUtils.TruncateAt.END);
-        int maxW = Math.min(Math.round(340 * dp), Math.round(a.getResources().getDisplayMetrics().widthPixels * 0.42f));
-        desc.setMaxWidth(maxW);
-        title.setMaxWidth(maxW - cs - Math.round(6 * dp));
-        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT,
+
+        // The text column's width: the wider of the title row and the description, up to a limit.
+        int cs = Math.round(16 * dp), gap = Math.round(6 * dp);
+        int maxW = Math.min(Math.round(420 * dp), Math.round(a.getResources().getDisplayMetrics().widthPixels * 0.45f));
+        int titleW = cs + gap + (int) Math.ceil(title.getPaint().measureText(NAMES[index])) + Math.round(2 * dp);
+        int descW = (int) Math.ceil(desc.getPaint().measureText(DESCRIPTIONS[index])) + Math.round(2 * dp);
+        int colW = Math.min(maxW, Math.max(titleW, descW));
+
+        LinearLayout texts = new LinearLayout(a);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(colW, LinearLayout.LayoutParams.WRAP_CONTENT);
+        tlp.leftMargin = Math.round(10 * dp);
+        card.addView(texts, tlp);
+
+        LinearLayout titleRow = new LinearLayout(a);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        View cup = tierView(a, index, false, cs);
+        ((LinearLayout.LayoutParams) cup.getLayoutParams()).rightMargin = gap;
+        titleRow.addView(cup);
+        titleRow.addView(title, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        texts.addView(titleRow, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
         dlp.topMargin = Math.round(2 * dp);
         texts.addView(desc, dlp);
