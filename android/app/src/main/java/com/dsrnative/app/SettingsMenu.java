@@ -85,7 +85,8 @@ public final class SettingsMenu {
     /** Controllers.java: a controller's profile (name, ids, axes, remapping); "" when it is gone. */
     static native void nativeControllerProfile(int deviceId, String profile);
 
-    static final int REQ_DRIVER = 4101, REQ_FOLDER = 4102, REQ_CHEATS = 4103, REQ_MODS = 4106;
+    static final int REQ_DRIVER = 4101, REQ_FOLDER = 4102, REQ_CHEATS = 4103, REQ_MODS = 4106, REQ_ICON_FILES = 4107,
+            REQ_ICON_FOLDER = 4108;
 
     private static String sSettingsPath = "", sDriversDir = "", sRunningDriver = "system", sGameDir = "",
             sDefaultGameDir = "";
@@ -228,6 +229,16 @@ public final class SettingsMenu {
 
     /** From GameActivity.onActivityResult: true if the result was for the menu. */
     static boolean onActivityResult(Activity activity, int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_ICON_FILES || requestCode == REQ_ICON_FOLDER) {
+            if (sOpen == null || resultCode != Activity.RESULT_OK || data == null) return true;
+            List<Uri> picked = new ArrayList<>();
+            if (data.getClipData() != null)
+                for (int i = 0; i < data.getClipData().getItemCount(); i++) picked.add(data.getClipData().getItemAt(i).getUri());
+            else if (data.getData() != null)
+                picked.add(data.getData());
+            if (!picked.isEmpty()) sOpen.importIcons(picked, requestCode == REQ_ICON_FOLDER);
+            return true;
+        }
         if (requestCode != REQ_DRIVER && requestCode != REQ_FOLDER && requestCode != REQ_CHEATS
                 && requestCode != REQ_MODS) return false;
         Uri uri = resultCode == Activity.RESULT_OK && data != null ? data.getData() : null;
@@ -556,6 +567,43 @@ public final class SettingsMenu {
         int found = Achievements.iconsFound();
         if (found < 2 * all && icons != null) note(Strings.t("trophies_icons", found, 2 * all, icons.getPath()));
 
+        // Import: the icons from a folder, or from images / .zip files picked in Android's file picker.
+        LinearLayout imports = new LinearLayout(mA);
+        imports.setOrientation(LinearLayout.HORIZONTAL);
+        TextView fromFolder = chip(Strings.t("trophies_import_dir"), false);
+        fromFolder.setGravity(Gravity.CENTER);
+        fromFolder.setOnClickListener(v -> {
+            try {
+                mA.startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_ICON_FOLDER);
+            } catch (Exception e) {
+                popup(Strings.t("no_fm_t"), Strings.t("no_fm"));
+            }
+        });
+        TextView fromFiles = chip(Strings.t("trophies_import_files"), false);
+        fromFiles.setGravity(Gravity.CENTER);
+        fromFiles.setOnClickListener(v -> {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("*/*");
+            i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"image/*", "application/zip",
+                    "application/x-zip-compressed", "application/octet-stream"});
+            i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            try {
+                mA.startActivityForResult(i, REQ_ICON_FILES);
+            } catch (Exception e) {
+                popup(Strings.t("no_fm_t"), Strings.t("no_fm"));
+            }
+        });
+        LinearLayout.LayoutParams ilp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        LinearLayout.LayoutParams ilp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        ilp2.leftMargin = dp(8);
+        imports.addView(fromFolder, ilp1);
+        imports.addView(fromFiles, ilp2);
+        LinearLayout.LayoutParams implp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        implp.topMargin = dp(8);
+        mBody.addView(imports, implp);
+
         final TextView test = chip(Strings.t("trophies_test"), false);
         test.setGravity(Gravity.CENTER);
         test.setOnClickListener(v -> {
@@ -603,6 +651,34 @@ public final class SettingsMenu {
             rlp.topMargin = dp(8);
             mBody.addView(row, rlp);
         }
+    }
+
+    /** Copies the icons from picked files or a folder (on a worker thread), then shows the Trophies tab again. */
+    private void importIcons(final List<Uri> picked, final boolean folder) {
+        toast(Strings.t("trophies_import_working"));
+        new Thread(() -> {
+            java.util.Set<String> done = new java.util.HashSet<>();
+            String error = null;
+            int n = 0;
+            try {
+                n = folder ? Achievements.importTree(mA, picked.get(0), done) : Achievements.importFiles(mA, picked, done);
+            } catch (Exception e) {
+                android.util.Log.w("DSRNative", "achievements: icon import failed", e);
+                error = e.getMessage();
+            }
+            android.util.Log.i("DSRNative", "achievements: " + n + " icon(s) imported (" + done.size() + " different)");
+            final int copied = done.size();
+            final String err = error;
+            mA.runOnUiThread(() -> {
+                Achievements.forgetIcons();
+                int found = Achievements.iconsFound();
+                if (mTab == TAB_TROPHIES && mDialog != null && mDialog.isShowing()) showTab(TAB_TROPHIES);
+                String title = Strings.t("trophies_import_t");
+                if (err != null) popup(title, Strings.t("trophies_import_failed", err));
+                else if (copied == 0) popup(title, Strings.t("trophies_import_none"));
+                else popup(title, Strings.t("trophies_imported", copied, found, 2 * Achievements.COUNT));
+            });
+        }, "dsr-icon-import").start();
     }
 
     // ---- Graphics tab -------------------------------------------------------------------------------------------
