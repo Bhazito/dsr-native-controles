@@ -28,6 +28,7 @@
 
 #include "runtime/builtin_cheats.h"
 #include "runtime/runtime.h"
+#include "arch/arch.h"
 
 namespace dsr {
 namespace {
@@ -633,6 +634,69 @@ void ApplyFxClusterFix(Runtime& rt) {
             return;
         }
     LOGI("hooks", "effect cluster fix: effects with more than 384 pieces are drawn in part instead of overwriting memory");
+}
+
+// Achievements (logging for now). The Switch build keeps the PC version's trophy manager (FrpgTrophyMan_forWIN32,
+// 41 achievements, platform ids 1..41): the game's own code decides when one is earned and asks for it through
+// the manager interface's RequestUnlock(this, index 0..40) (1.0.0: main+0x6a7510: ldr x0, [x0, #8] / cbz / b to the
+// manager's request at main+0x6a7f68, which queues it for a platform that is not there on the Switch). Seven
+// places in the game call it (event / talk scripts, item pickups, game flags). The interface's last methods are
+// found by their code: `str wzr, [x1]` / three-word forwards / `ret`, the same in every build; the request is the
+// last one. The hook logs each request (index and how often) and then does what the original did.
+namespace {
+uintptr_t g_trophy_request = 0;  // the manager's request function (where the original forwarded)
+std::mutex g_trophy_mu;
+int g_trophy_count[64] = {};
+
+void TrophyRequest(const uint8_t* iface, int index) {
+    int n = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_trophy_mu);
+        if (index >= 0 && index < 64) n = ++g_trophy_count[index];
+    }
+    if (n <= 3 || index < 0 || index >= 64)
+        LOGI("achievements", "achievement requested by the game: index %d (platform id %d)%s", index, index + 1,
+             n > 1 ? (" again (" + std::to_string(n) + " times this session)").c_str() : "");
+    const void* mgr = iface ? *reinterpret_cast<const void* const*>(iface + 8) : nullptr;
+    if (mgr && g_trophy_request)
+        dsr::arch::GuestCall<void>(reinterpret_cast<const void*>(g_trophy_request), mgr, index);
+}
+}  // namespace
+
+void InstallAchievementLog(Runtime& rt) {
+    // str wzr, [x1] / ldr x0, [x0, #8] / cbz x0, +8 / b A / mov w0, #1 / ret / ldr x0, [x0, #8] / cbz x0, +8 / b R / ret
+    static const uint32_t kWords[10] = {0xB900003F, 0xF9400400, 0xB4000040, 0x14000000, 0x320003E0,
+                                        0xD65F03C0, 0xF9400400, 0xB4000040, 0x14000000, 0xD65F03C0};
+    static const uint32_t kMask[10] = {~0u, ~0u, ~0u, 0xFC000000, ~0u, ~0u, ~0u, ~0u, 0xFC000000, ~0u};
+    const loader::NsoSegment& text = rt.main_nso.text;
+    const uint32_t* code = reinterpret_cast<const uint32_t*>(rt.main.base() + text.mem_offset);
+    const size_t n = text.size / 4;
+    int64_t found = -1;
+    int hits = 0;
+    for (size_t i = 0; i + 10 <= n; i++) {
+        if (code[i] != kWords[0]) continue;
+        bool ok = true;
+        for (int k = 1; k < 10 && ok; k++) ok = (code[i + k] & kMask[k]) == kWords[k];
+        if (ok) {
+            found = int64_t(i);
+            hits++;
+        }
+    }
+    if (hits != 1) {
+        LOGW("hooks", "achievements: the trophy request was not found (%d matches): not logged", hits);
+        return;
+    }
+    const uint64_t wrapper = text.mem_offset + uint64_t(found + 6) * 4;
+    const uint32_t b = code[found + 8];
+    int64_t imm = int64_t(b & 0x03FFFFFF);
+    if (imm & (1 << 25)) imm -= (1 << 26);
+    g_trophy_request = rt.main.base() + wrapper + 8 + imm * 4;
+    std::string err;
+    if (rt.main.HookFunction(wrapper, reinterpret_cast<void*>(&TrophyRequest), &err))
+        LOGI("hooks", "achievements: the game's trophy requests are logged (request at main+0x%llx, manager at "
+             "main+0x%llx)", (unsigned long long)wrapper, (unsigned long long)(g_trophy_request - rt.main.base()));
+    else
+        LOGW("hooks", "achievements: could not hook the trophy request: %s", err.c_str());
 }
 
 // Lost file requests (issue #134 stuck loading screen; likely #85 missing ground and walls). Each frame the main
@@ -1338,6 +1402,7 @@ void InstallGameHooks() {
             LOGW("hooks", "dynamic buffer size not changed (%s)", err.c_str());
     }
     InstallSwipeCamera(rt, b);
+    InstallAchievementLog(rt);
     const Hook hooks[] = {
         {b.log, reinterpret_cast<void*>(&EngineLog), "engine log"},
         {b.vlog, reinterpret_cast<void*>(&EngineLogV), "engine vlog"},
