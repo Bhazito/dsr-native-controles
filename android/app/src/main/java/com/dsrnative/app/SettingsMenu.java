@@ -668,9 +668,10 @@ public final class SettingsMenu {
             mBody.addView(row, rlp);
         }
 
-        // Testing (folded away): the notification, and all achievements unlocked or reset.
+        // Options (folded away): trophies on or off, the test notification, all achievements reset.
         TextView fold = subsection("");
         int first = mBody.getChildCount();
+        toggle("trophies_on", Strings.t("trophies_enable"), null, "1", "0", "1");
         final TextView test = chip(Strings.t("trophies_test"), false);
         test.setGravity(Gravity.CENTER);
         test.setOnClickListener(v -> {
@@ -681,13 +682,6 @@ public final class SettingsMenu {
             Achievements.showNow(mA, i, w != null ? w.getDecorView().getWindowToken() : null);
         });
         addFull(test);
-        TextView unlockAll = chip(Strings.t("trophies_all"), false);
-        unlockAll.setGravity(Gravity.CENTER);
-        unlockAll.setOnClickListener(v -> confirm(Strings.t("trophies_all"), Strings.t("trophies_all_msg"), () -> {
-            Achievements.unlockAll();
-            showTab(TAB_TROPHIES);
-        }));
-        addFull(unlockAll);
         TextView reset = chip(Strings.t("trophies_reset"), false);
         reset.setGravity(Gravity.CENTER);
         reset.setOnClickListener(v -> confirm(Strings.t("trophies_reset"), Strings.t("trophies_reset_msg"), () -> {
@@ -695,7 +689,7 @@ public final class SettingsMenu {
             showTab(TAB_TROPHIES);
         }));
         addFull(reset);
-        foldable(sTestingOpen, fold, Strings.t("sec_testing"), first, mBody.getChildCount());
+        foldable(sTestingOpen, fold, Strings.t("sec_trophy_options"), first, mBody.getChildCount());
     }
 
     private static final boolean[] sTestingOpen = {false};  // remembered while the app runs

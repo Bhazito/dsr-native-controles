@@ -213,8 +213,14 @@ final class Achievements {
      * The game asked for achievement `index`. Returns 1 when it is unlocked now (its notification is shown), 0 when
      * it already was, -1 for an index outside 0..40.
      */
+    /** The Trophies tab's Enable Trophies switch (on by default). Off: nothing unlocks, no notifications. */
+    static boolean enabled() {
+        return !"0".equals(SettingsMenu.readSettings().get("trophies_on"));
+    }
+
     static int request(Activity activity, int index) {
         if (index < 0 || index >= COUNT) return -1;
+        if (!enabled()) return -2;
         boolean fresh;
         synchronized (Achievements.class) {
             load();
@@ -259,6 +265,7 @@ final class Achievements {
      * without it (an older list, a write cut short) gets it too.
      */
     static void checkCompletion(Activity activity) {
+        if (!enabled()) return;
         synchronized (Achievements.class) {
             load();
             if (sUnlockedAt[ALL_DONE] != 0) return;

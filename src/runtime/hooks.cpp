@@ -674,6 +674,7 @@ void TrophyRequest(const uint8_t* iface, int index) {
     std::string why;
     const bool allowed = dsr::trophies::Allowed(&why);
     const int recorded = allowed ? dsr::platform::ReportAchievement(index) : -2;
+    if (allowed && recorded == -2) why = "trophies are turned off (Trophies tab, Options)";  // the app said so
     if (recorded == 1 || recorded == -2 || n <= 3 || index < 0 || index >= 64)
         LOGI("achievements", "achievement requested by the game: %s (index %d, platform id %d)%s: %s",
              index >= 0 && index < 41 ? kAchievementNames[index] : "unknown", index, index + 1,
