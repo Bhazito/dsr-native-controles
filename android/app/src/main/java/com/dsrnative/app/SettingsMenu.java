@@ -678,13 +678,13 @@ public final class SettingsMenu {
             Achievements.showNow(mA, i, w != null ? w.getDecorView().getWindowToken() : null);
         });
         addFull(test);
-        TextView all = chip(Strings.t("trophies_all"), false);
-        all.setGravity(Gravity.CENTER);
-        all.setOnClickListener(v -> confirm(Strings.t("trophies_all"), Strings.t("trophies_all_msg"), () -> {
+        TextView unlockAll = chip(Strings.t("trophies_all"), false);
+        unlockAll.setGravity(Gravity.CENTER);
+        unlockAll.setOnClickListener(v -> confirm(Strings.t("trophies_all"), Strings.t("trophies_all_msg"), () -> {
             Achievements.unlockAll();
             showTab(TAB_TROPHIES);
         }));
-        addFull(all);
+        addFull(unlockAll);
         TextView reset = chip(Strings.t("trophies_reset"), false);
         reset.setGravity(Gravity.CENTER);
         reset.setOnClickListener(v -> confirm(Strings.t("trophies_reset"), Strings.t("trophies_reset_msg"), () -> {
@@ -1633,12 +1633,12 @@ public final class SettingsMenu {
     private void buildCheatsTab() {
         // The heading with the switch for all cheats at its right. Off: nothing below runs, nothing below shows.
         final boolean cheatsOn = "1".equals(mValues.get("cheats_on"));
-        LinearLayout head = new LinearLayout(mA);
-        head.setOrientation(LinearLayout.HORIZONTAL);
-        head.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout cheatsHead = new LinearLayout(mA);
+        cheatsHead.setOrientation(LinearLayout.HORIZONTAL);
+        cheatsHead.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = text(Strings.t("sec_cheats").toUpperCase(Locale.getDefault()), 13, GOLD, true);
         title.setLetterSpacing(0.08f);
-        head.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        cheatsHead.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         final TextView sw = chip(Strings.t(cheatsOn ? "on" : "off"), true);
         sw.setSelected(cheatsOn);
         sw.setMinWidth(dp(96));
@@ -1656,9 +1656,9 @@ public final class SettingsMenu {
                     .create();
             GameActivity.showImmersive(d);
         });
-        head.addView(sw);
-        head.setPadding(0, dp(2), 0, dp(2));
-        mBody.addView(head);
+        cheatsHead.addView(sw);
+        cheatsHead.setPadding(0, dp(2), 0, dp(2));
+        mBody.addView(cheatsHead);
         sw.requestFocus();
         if (!cheatsOn) return;
         String list;
