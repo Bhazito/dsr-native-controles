@@ -459,7 +459,10 @@ public final class SettingsMenu {
 
         mHint = text("", 12, DIM, false);
         mHint.setPadding(0, dp(4), 0, dp(8));
+        mHint.setVisibility(View.GONE);  // the controls hint is not shown any more (the first-launch tip has it)
         root.addView(mHint);
+        View headGap = new View(mA);
+        root.addView(headGap, new LinearLayout.LayoutParams(1, dp(10)));
         relabel();
 
         mScroll = new ScrollView(mA);
@@ -1553,13 +1556,13 @@ public final class SettingsMenu {
     }
 
     private static final String[][] BUILTIN = {
-        {"cheat_inf_hp", "bc_hp_t", "bc_hp_n"},
+        {"cheat_inf_hp", "bc_hp_t", null},
         {"cheat_inf_stamina", "bc_sp_t", null},
-        {"cheat_items_kept", "bc_items_t", "bc_items_n"},
+        {"cheat_items_kept", "bc_items_t", null},
         {"cheat_inf_spells", "bc_spells_t", null},
         {"cheat_durability", "bc_dur_t", null},
         {"cheat_humanity99", "bc_hum_t", null},
-        {"cheat_keep_souls", "bc_souls_t", "bc_souls_n"},
+        {"cheat_keep_souls", "bc_souls_t", null},
     };
 
     private boolean builtinSupported() {
@@ -1582,12 +1585,10 @@ public final class SettingsMenu {
     }
 
     private void buildBuiltinCheats() {
-        section(Strings.t("sec_builtin"));
         if (!builtinSupported()) {
             note(Strings.t("builtin_unsupported"));
             return;
         }
-        note(Strings.t("builtin_n"));
         for (String[] b : BUILTIN)
             toggle(b[0], Strings.t(b[1]), b[2] != null ? Strings.t(b[2]) : null, "1", "0", "0");
         final String[][] actions = {{"bc_99_t", "cheat_items99", "1"}, {"bc_addsouls_t", "cheat_add_souls", "100000"}};
@@ -1600,6 +1601,35 @@ public final class SettingsMenu {
             lp.topMargin = dp(8);
             mBody.addView(c, lp);
         }
+        // Add souls: any amount.
+        TextView souls = chip(Strings.t("bc_souls_any_t"), false);
+        souls.setGravity(Gravity.CENTER);
+        souls.setOnClickListener(v -> {
+            final android.widget.EditText in = new android.widget.EditText(mA);
+            in.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+            in.setHint("1 - 10000000");
+            in.setText("10000");
+            in.setSelectAllOnFocus(true);
+            AlertDialog d = new AlertDialog.Builder(mA, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle(Strings.t("bc_souls_any_t"))
+                    .setView(in)
+                    .setPositiveButton(Strings.t("ok"), (dlg, w) -> {
+                        long n;
+                        try {
+                            n = Long.parseLong(in.getText().toString().trim());
+                        } catch (NumberFormatException e) {
+                            return;
+                        }
+                        if (n > 0) builtinAction("cheat_add_souls", Long.toString(Math.min(n, 10000000L)));
+                    })
+                    .setNegativeButton(Strings.t("cancel"), null)
+                    .create();
+            GameActivity.showImmersive(d);
+        });
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = dp(8);
+        mBody.addView(souls, slp);
         TextView hum = chip(Strings.t("bc_sethum_t"), false);
         hum.setGravity(Gravity.CENTER);
         hum.setOnClickListener(v -> {
