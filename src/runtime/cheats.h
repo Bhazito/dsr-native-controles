@@ -28,5 +28,7 @@ std::string Text(size_t index);
 // comma-separated), once; "" if none. Started: Start has run.
 std::string TakeWarning();
 bool Started();
+// A cheat (not a master code) is on.
+bool AnyEnabled();
 
 }  // namespace dsr::cheats

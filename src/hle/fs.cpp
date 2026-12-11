@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "runtime/trophy_guard.h"
 #include "common/log.h"
 #include "common/profiler.h"
 #include "hle/os/os.h"
@@ -429,16 +430,20 @@ HLE_FUNC(_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm, uint32_t, fs_ReadFile,
     size_t n = 0;
     uint32_t r = ReadImpl(&n, f, off, buf, size, true);
     if (r == kOk && n != size) return fs_timer_.Ret(kOutOfRange);
+    if (r == kOk) dsr::trophies::NoteSaveAccess(f->path, off, size, false);
     return fs_timer_.Ret(r);
 }
 HLE_FUNC(_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm, uint32_t, fs_ReadFileOut,
          (size_t * out, HostFile* f, int64_t off, void* buf, size_t size)) {
     FS_TIMED(kFsRead, FS_CALLER, BaseName(f->path), size);
-    return fs_timer_.Ret(ReadImpl(out, f, off, buf, size, false));
+    const uint32_t r = ReadImpl(out, f, off, buf, size, false);
+    if (r == kOk && out && *out == size) dsr::trophies::NoteSaveAccess(f->path, off, size, false);
+    return fs_timer_.Ret(r);
 }
 HLE_FUNC(_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE, uint32_t, fs_WriteFile,
          (HostFile * f, int64_t off, const void* buf, size_t size, const int* option)) {
     FS_TIMED(kFsWrite, FS_CALLER, BaseName(f->path), size);
+    dsr::trophies::NoteSaveAccess(f->path, off, size, true);
     if (SaveWriteUnchanged(f->path, off, buf, size)) return fs_timer_.Ret(kOk);  // already on disk
     f->dirty = true;
     if (!(f->mode & kAllowAppend)) {

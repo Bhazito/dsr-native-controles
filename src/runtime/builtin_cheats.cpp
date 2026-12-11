@@ -1,4 +1,5 @@
 #include "runtime/builtin_cheats.h"
+#include "runtime/trophy_guard.h"
 
 #include <algorithm>
 #include <atomic>
@@ -120,9 +121,18 @@ void Set(int t, bool on) {
     if (bool(old & bit) != on && g_b) LOGI(kTag, "built-in cheat %s %s", kKeys[t], on ? "on" : "off");
 }
 bool Get(int t) { return t >= 0 && t < kToggles && (g_on.load() >> t & 1); }
-void ItemsTo99() { g_items99 = true; }
-void AddSouls(int souls) { g_add_souls += souls; }
-void SetHumanity(int humanity) { g_set_humanity = std::clamp(humanity, 0, 99); }
+void ItemsTo99() {
+    g_items99 = true;
+    dsr::trophies::NoteCheatAction();
+}
+void AddSouls(int souls) {
+    g_add_souls += souls;
+    dsr::trophies::NoteCheatAction();
+}
+void SetHumanity(int humanity) {
+    g_set_humanity = std::clamp(humanity, 0, 99);
+    dsr::trophies::NoteCheatAction();
+}
 
 void Tick() {
     if (!g_b) return;

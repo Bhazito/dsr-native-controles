@@ -413,6 +413,13 @@ std::string List() {
     return out;
 }
 
+bool AnyEnabled() {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    for (const Entry& e : g_entries)
+        if (e.enabled && !e.cheat.master && e.cheat.error.empty()) return true;
+    return false;
+}
+
 bool SetEnabled(size_t index, bool on) {
     std::lock_guard<std::mutex> lk(g_mutex);
     if (index >= g_entries.size()) return false;

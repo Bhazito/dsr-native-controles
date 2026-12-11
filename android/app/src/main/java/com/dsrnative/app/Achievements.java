@@ -432,6 +432,15 @@ final class Achievements {
     /** An ImageView with the achievement's icon, or the drawn cup when its file is missing. */
     static View iconView(Activity a, int i, boolean locked, int sizePx) {
         ImageView v = new ImageView(a);
+        // Slightly rounded corners.
+        final float radius = Math.max(2f, sizePx * 0.08f);
+        v.setOutlineProvider(new android.view.ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, android.graphics.Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), radius);
+            }
+        });
+        v.setClipToOutline(true);
         Bitmap b = icon(i, locked);
         if (b != null) {
             v.setImageBitmap(b);
@@ -446,12 +455,36 @@ final class Achievements {
     /** Trophy tiers. */
     static final int BRONZE = 0, SILVER = 1, GOLD = 2, PLATINUM = 3;
 
-    /** Platinum: the completion one; gold: the endings; silver: the bosses; bronze: the rest. */
+    /**
+     * Platinum: the completion one; gold: the endings; silver: the bosses, the Lordvessel and the "acquire all" ones
+     * (rare weapons, sorceries, pyromancies, miracles); bronze: the rest.
+     */
     static int tier(int i) {
         if (i == ALL_DONE) return PLATINUM;
         if (i == 1 || i == 2) return GOLD;
-        if (i >= 35 && i <= 40) return SILVER;
+        if ((i >= 35 && i <= 40) || i == 34 || (i >= 3 && i <= 6)) return SILVER;
         return BRONZE;
+    }
+
+    /** DISPLAY_ORDER grouped by tier: bronze first, then silver, gold, platinum. */
+    static int[] byTier() {
+        int[] out = new int[COUNT];
+        int n = 0;
+        for (int t = BRONZE; t <= PLATINUM; t++)
+            for (int i : DISPLAY_ORDER)
+                if (tier(i) == t) out[n++] = i;
+        return out;
+    }
+
+    /** How many achievements a tier has, and how many of them are unlocked: {unlocked, all}. */
+    static int[] tierCount(int t) {
+        int got = 0, all = 0;
+        for (int i = 0; i < COUNT; i++)
+            if (tier(i) == t) {
+                all++;
+                if (unlocked(i)) got++;
+            }
+        return new int[] {got, all};
     }
 
     /** Light (top) and dark (bottom) colour of each tier's cup; platinum's are the gem's. */

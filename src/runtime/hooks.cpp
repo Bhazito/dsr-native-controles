@@ -30,6 +30,7 @@
 #include "runtime/runtime.h"
 #include "arch/arch.h"
 #include "common/platform.h"
+#include "runtime/trophy_guard.h"
 
 namespace dsr {
 namespace {
@@ -668,13 +669,17 @@ void TrophyRequest(const uint8_t* iface, int index) {
         std::lock_guard<std::mutex> lock(g_trophy_mu);
         if (index >= 0 && index < 64) n = ++g_trophy_count[index];
     }
-    // The app keeps the unlocked list (shared by every save, like a platform's) and shows the notification.
-    const int recorded = dsr::platform::ReportAchievement(index);
-    if (recorded == 1 || n <= 3 || index < 0 || index >= 64)
+    // The app keeps the unlocked list (shared by every save, like a platform's) and shows the notification. Not
+    // for a character that cheats were used with.
+    std::string why;
+    const bool allowed = dsr::trophies::Allowed(&why);
+    const int recorded = allowed ? dsr::platform::ReportAchievement(index) : -2;
+    if (recorded == 1 || recorded == -2 || n <= 3 || index < 0 || index >= 64)
         LOGI("achievements", "achievement requested by the game: %s (index %d, platform id %d)%s: %s",
              index >= 0 && index < 41 ? kAchievementNames[index] : "unknown", index, index + 1,
              n > 1 ? (" again (" + std::to_string(n) + " times this session)").c_str() : "",
-             recorded == 1 ? "unlocked now" : recorded == 0 ? "already unlocked" : "not recorded (no app)");
+             recorded == 1 ? "unlocked now" : recorded == 0 ? "already unlocked"
+             : recorded == -2 ? ("not unlocked: " + why).c_str() : "not recorded (no app)");
     const void* mgr = iface ? *reinterpret_cast<const void* const*>(iface + 8) : nullptr;
     if (mgr && g_trophy_request)
         dsr::arch::GuestCall<void>(reinterpret_cast<const void*>(g_trophy_request), mgr, index);

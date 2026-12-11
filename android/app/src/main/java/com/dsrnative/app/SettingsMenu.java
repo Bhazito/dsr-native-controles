@@ -549,9 +549,55 @@ public final class SettingsMenu {
 
     private void buildTrophiesTab() {
         Achievements.forgetIcons();  // icons copied in while the game runs show up
-        int got = Achievements.unlockedCount(), all = Achievements.COUNT;
+        final int all = Achievements.COUNT, found = Achievements.iconsFound();
+        final boolean iconsDone = found >= 2 * all;
         section(Strings.t("tab_trophies"));
-        mBody.addView(text(Strings.t("trophies_count", got, all), 15, TEXT, true));
+
+        // First visit without the icons: import them, or go on without (the import stays below until they are in).
+        if (!iconsDone && !"1".equals(mValues.get("trophy_icons_asked"))) {
+            mBody.addView(text(Strings.t("trophies_intro_t"), 15, TEXT, true));
+            note(Strings.t("trophies_intro"));
+            TextView imp = chip(Strings.t("trophies_import_zip"), false);
+            imp.setGravity(Gravity.CENTER);
+            imp.setOnClickListener(v -> pickIcons());
+            TextView skip = chip(Strings.t("trophies_continue"), false);
+            skip.setGravity(Gravity.CENTER);
+            skip.setOnClickListener(v -> {
+                writeSetting("trophy_icons_asked", "1");
+                showTab(TAB_TROPHIES);
+            });
+            LinearLayout.LayoutParams a1 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            a1.topMargin = dp(12);
+            mBody.addView(imp, a1);
+            LinearLayout.LayoutParams a2 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            a2.topMargin = dp(8);
+            mBody.addView(skip, a2);
+            imp.requestFocus();
+            return;
+        }
+
+        // "N of 41 unlocked", and per tier: its trophy, unlocked / all.
+        int got = Achievements.unlockedCount();
+        LinearLayout head = new LinearLayout(mA);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(text(Strings.t("trophies_count", got, all), 15, TEXT, true));
+        View gap = new View(mA);
+        head.addView(gap, new LinearLayout.LayoutParams(0, 1, 1));
+        final int[] tierExample = {26, 38, 1, 0};  // one achievement of each tier, for its trophy
+        for (int t = Achievements.BRONZE; t <= Achievements.PLATINUM; t++) {
+            int[] c = Achievements.tierCount(t);
+            View cup = Achievements.tierView(mA, tierExample[t], false, dp(18));
+            ((LinearLayout.LayoutParams) cup.getLayoutParams()).leftMargin = dp(t == 0 ? 0 : 16);
+            head.addView(cup);
+            TextView n = text(c[0] + "/" + c[1], 14, TEXT, true);
+            n.setPadding(dp(5), 0, 0, 0);
+            head.addView(n);
+        }
+        mBody.addView(head, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         // Progress bar.
         LinearLayout bar = new LinearLayout(mA);
         bar.setBackground(rounded(0xFF333333, 4, 0));
@@ -564,51 +610,25 @@ public final class SettingsMenu {
         blp.topMargin = dp(6);
         mBody.addView(bar, blp);
         note(Strings.t("trophies_n"));
-        File icons = Achievements.iconsDir();
-        int found = Achievements.iconsFound();
-        if (found < 2 * all && icons != null) note(Strings.t("trophies_icons", found, 2 * all, icons.getPath()));
+        note(Strings.t("trophies_cheats"));
 
-        // Import: the icons from a folder, or from images / .zip files picked in Android's file picker.
-        LinearLayout imports = new LinearLayout(mA);
-        imports.setOrientation(LinearLayout.HORIZONTAL);
-        TextView fromFolder = chip(Strings.t("trophies_import_dir"), false);
-        fromFolder.setGravity(Gravity.CENTER);
-        fromFolder.setOnClickListener(v -> {
-            try {
-                mA.startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_ICON_FOLDER);
-            } catch (Exception e) {
-                popup(Strings.t("no_fm_t"), Strings.t("no_fm"));
-            }
-        });
-        TextView fromFiles = chip(Strings.t("trophies_import_files"), false);
-        fromFiles.setGravity(Gravity.CENTER);
-        fromFiles.setOnClickListener(v -> {
-            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-            i.addCategory(Intent.CATEGORY_OPENABLE);
-            i.setType("*/*");
-            i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"image/*", "application/zip",
-                    "application/x-zip-compressed", "application/octet-stream"});
-            i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-            try {
-                mA.startActivityForResult(i, REQ_ICON_FILES);
-            } catch (Exception e) {
-                popup(Strings.t("no_fm_t"), Strings.t("no_fm"));
-            }
-        });
-        LinearLayout.LayoutParams ilp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        LinearLayout.LayoutParams ilp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        ilp2.leftMargin = dp(8);
-        imports.addView(fromFolder, ilp1);
-        imports.addView(fromFiles, ilp2);
-        LinearLayout.LayoutParams implp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        implp.topMargin = dp(8);
-        mBody.addView(imports, implp);
+        if (!iconsDone) {  // gone once all 82 are in
+            File icons = Achievements.iconsDir();
+            if (icons != null) note(Strings.t("trophies_icons", found, 2 * all, icons.getPath()));
+            TextView imp = chip(Strings.t("trophies_import_zip"), false);
+            imp.setGravity(Gravity.CENTER);
+            imp.setOnClickListener(v -> pickIcons());
+            LinearLayout.LayoutParams implp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            implp.topMargin = dp(8);
+            mBody.addView(imp, implp);
+        }
 
         final TextView test = chip(Strings.t("trophies_test"), false);
         test.setGravity(Gravity.CENTER);
         test.setOnClickListener(v -> {
-            int i = Achievements.DISPLAY_ORDER[sTestTrophy % Achievements.DISPLAY_ORDER.length];
+            int[] order = Achievements.byTier();
+            int i = order[sTestTrophy % order.length];
             sTestTrophy++;
             Window w = mDialog.getWindow();
             Achievements.showNow(mA, i, w != null ? w.getDecorView().getWindowToken() : null);
@@ -620,7 +640,7 @@ public final class SettingsMenu {
 
         java.text.DateFormat when = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,
                 java.text.DateFormat.SHORT, Locale.getDefault());
-        for (int i : Achievements.DISPLAY_ORDER) {
+        for (int i : Achievements.byTier()) {
             boolean on = Achievements.unlocked(i);
             LinearLayout row = new LinearLayout(mA);
             row.setOrientation(LinearLayout.HORIZONTAL);
@@ -661,6 +681,21 @@ public final class SettingsMenu {
         }
     }
 
+    /** Android's file picker for the icons: a .zip (images work too). */
+    private void pickIcons() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"application/zip", "application/x-zip-compressed",
+                "application/octet-stream", "image/*"});
+        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try {
+            mA.startActivityForResult(i, REQ_ICON_FILES);
+        } catch (Exception e) {
+            popup(Strings.t("no_fm_t"), Strings.t("no_fm"));
+        }
+    }
+
     /** Copies the icons from picked files or a folder (on a worker thread), then shows the Trophies tab again. */
     private void importIcons(final List<Uri> picked, final boolean folder) {
         toast(Strings.t("trophies_import_working"));
@@ -678,6 +713,7 @@ public final class SettingsMenu {
             final int copied = done.size();
             final String err = error;
             mA.runOnUiThread(() -> {
+                if (copied > 0) writeSetting("trophy_icons_asked", "1");
                 Achievements.forgetIcons();
                 int found = Achievements.iconsFound();
                 if (mTab == TAB_TROPHIES && mDialog != null && mDialog.isShowing()) showTab(TAB_TROPHIES);
@@ -1552,6 +1588,7 @@ public final class SettingsMenu {
 
     private void buildCheatsTab() {
         section(Strings.t("sec_cheats"));
+        note(Strings.t("cheats_trophies"));
         String list;
         try {
             list = str(nativeCheats());
