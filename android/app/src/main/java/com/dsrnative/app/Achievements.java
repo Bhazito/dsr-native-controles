@@ -215,28 +215,39 @@ final class Achievements {
      */
     static int request(Activity activity, int index) {
         if (index < 0 || index >= COUNT) return -1;
-        boolean allDone = false;
+        boolean fresh;
         synchronized (Achievements.class) {
             load();
-            if (sUnlockedAt[index] != 0) return 0;
-            long now = System.currentTimeMillis() / 1000;
-            sUnlockedAt[index] = now;
-            // Every other one unlocked: the completion one follows.
-            if (sUnlockedAt[ALL_DONE] == 0) {
-                allDone = true;
-                for (int i = 0; i < COUNT; i++)
-                    if (i != ALL_DONE && sUnlockedAt[i] == 0) allDone = false;
-                if (allDone) sUnlockedAt[ALL_DONE] = now;
+            fresh = sUnlockedAt[index] == 0;
+            if (fresh) {
+                sUnlockedAt[index] = System.currentTimeMillis() / 1000;
+                save();
             }
+        }
+        if (fresh) {
+            android.util.Log.i(TAG, "achievement unlocked: " + NAMES[index]);
+            show(activity, index, null);
+        }
+        checkCompletion(activity);
+        return fresh ? 1 : 0;
+    }
+
+    /**
+     * The completion one (The Dark Soul): unlocked, with its notification, once every other one is. Checked after
+     * each request (also one for an achievement already unlocked) and at start, so a list that has all the others
+     * without it (an older list, a write cut short) gets it too.
+     */
+    static void checkCompletion(Activity activity) {
+        synchronized (Achievements.class) {
+            load();
+            if (sUnlockedAt[ALL_DONE] != 0) return;
+            for (int i = 0; i < COUNT; i++)
+                if (i != ALL_DONE && sUnlockedAt[i] == 0) return;
+            sUnlockedAt[ALL_DONE] = System.currentTimeMillis() / 1000;
             save();
         }
-        android.util.Log.i(TAG, "achievement unlocked: " + NAMES[index]);
-        show(activity, index, null);
-        if (allDone) {
-            android.util.Log.i(TAG, "achievement unlocked: " + NAMES[ALL_DONE] + " (all the others are)");
-            show(activity, ALL_DONE, null);
-        }
-        return 1;
+        android.util.Log.i(TAG, "achievement unlocked: " + NAMES[ALL_DONE] + " (all the others are)");
+        if (activity != null) show(activity, ALL_DONE, null);
     }
 
     // ---- icons ------------------------------------------------------------------------------------------------------
@@ -448,8 +459,9 @@ final class Achievements {
         {0xFFE8A97F, 0xFF96562F},  // bronze
         {0xFFF0F3F6, 0xFF8A939C},  // silver
         {0xFFF6DA8E, 0xFFB5862A},  // gold
-        {0xFFF2FBFF, 0xFF4EA9DB},  // platinum (the gem; its stand is silver)
+        {0xFFD8F2FF, 0xFF2A86CC},  // platinum (the gem)
     };
+    private static final int[] PLATINUM_STAND = {0xFFF0F3F6, 0xFF7E8790};
     private static final int[] LOCKED_COLORS = {0xFF8A8A8A, 0xFF4E4E4E};
 
     /** A tier's trophy (drawn): a cup, or for platinum a cut gem on the cup's stand. `locked`: grey. */
@@ -475,7 +487,11 @@ final class Achievements {
             float w = getBounds().width(), h = getBounds().height();
             float s = Math.min(w, h), ox = getBounds().left + (w - s) / 2, oy = getBounds().top + (h - s) / 2;
             int[] cup = mLocked ? LOCKED_COLORS : TIER_COLORS[mTier == PLATINUM ? SILVER : mTier];
-            // The stand: stem and foot (every tier).
+            if (mTier == PLATINUM) {
+                drawPlatinum(c, ox, oy, s);
+                return;
+            }
+            // The stand: stem and foot.
             mPath.reset();
             mPath.moveTo(ox + s * 0.44f, oy + s * 0.56f);
             mPath.lineTo(ox + s * 0.56f, oy + s * 0.56f);
@@ -488,39 +504,6 @@ final class Achievements {
             mPath.close();
             shade(cup, oy + s * 0.56f, oy + s * 0.92f);
             c.drawPath(mPath, mPaint);
-            if (mTier == PLATINUM) {
-                // A cut gem: a wide crown over a pointed base, its point on the stem.
-                int[] gem = mLocked ? LOCKED_COLORS : TIER_COLORS[PLATINUM];
-                float l = ox + s * 0.16f, r = ox + s * 0.84f, top = oy + s * 0.06f, girdle = oy + s * 0.26f,
-                        tip = oy + s * 0.60f, cx = ox + s * 0.5f;
-                mPath.reset();
-                mPath.moveTo(ox + s * 0.32f, top);
-                mPath.lineTo(ox + s * 0.68f, top);
-                mPath.lineTo(r, girdle);
-                mPath.lineTo(cx, tip);
-                mPath.lineTo(l, girdle);
-                mPath.close();
-                shade(gem, top, tip);
-                c.drawPath(mPath, mPaint);
-                // Facets: lighter table on top, darker side below.
-                mPaint.setShader(null);
-                mPaint.setColor(mLocked ? 0x40FFFFFF : 0x99FFFFFF);
-                mPath.reset();
-                mPath.moveTo(ox + s * 0.32f, top);
-                mPath.lineTo(ox + s * 0.68f, top);
-                mPath.lineTo(ox + s * 0.60f, girdle);
-                mPath.lineTo(ox + s * 0.40f, girdle);
-                mPath.close();
-                c.drawPath(mPath, mPaint);
-                mPaint.setColor(0x33000000);
-                mPath.reset();
-                mPath.moveTo(ox + s * 0.60f, girdle);
-                mPath.lineTo(r, girdle);
-                mPath.lineTo(cx, tip);
-                mPath.close();
-                c.drawPath(mPath, mPaint);
-                return;
-            }
             // Bowl: a wide top narrowing to the stem.
             mPath.reset();
             mPath.moveTo(ox + s * 0.22f, oy + s * 0.08f);
@@ -538,6 +521,59 @@ final class Achievements {
             ring.setColor(cup[0]);
             c.drawArc(new RectF(ox + s * 0.06f, oy + s * 0.14f, ox + s * 0.30f, oy + s * 0.40f), 90, 180, false, ring);
             c.drawArc(new RectF(ox + s * 0.70f, oy + s * 0.14f, ox + s * 0.94f, oy + s * 0.40f), 270, 180, false, ring);
+        }
+
+        private void poly(Canvas c, float ox, float oy, float s, float... xy) {
+            mPath.reset();
+            mPath.moveTo(ox + s * xy[0], oy + s * xy[1]);
+            for (int k = 2; k < xy.length; k += 2) mPath.lineTo(ox + s * xy[k], oy + s * xy[k + 1]);
+            mPath.close();
+            c.drawPath(mPath, mPaint);
+        }
+
+        private void flat(int argb) {
+            mPaint.setShader(null);
+            mPaint.setColor(argb);
+        }
+
+        /** Platinum: a brilliant-cut gem, its point in a setting, on a stem and two steps. */
+        private void drawPlatinum(Canvas c, float ox, float oy, float s) {
+            int[] metal = mLocked ? LOCKED_COLORS : PLATINUM_STAND;
+            int[] gem = mLocked ? LOCKED_COLORS : TIER_COLORS[PLATINUM];
+            shade(metal, oy + s * 0.56f, oy + s * 0.72f);
+            poly(c, ox, oy, s, 0.455f, 0.56f, 0.545f, 0.56f, 0.535f, 0.72f, 0.465f, 0.72f);
+            shade(metal, oy + s * 0.72f, oy + s * 0.78f);
+            poly(c, ox, oy, s, 0.38f, 0.72f, 0.62f, 0.72f, 0.65f, 0.78f, 0.35f, 0.78f);
+            shade(metal, oy + s * 0.79f, oy + s * 0.86f);
+            poly(c, ox, oy, s, 0.29f, 0.79f, 0.71f, 0.79f, 0.74f, 0.86f, 0.26f, 0.86f);
+            shade(metal, oy + s * 0.50f, oy + s * 0.58f);
+            poly(c, ox, oy, s, 0.40f, 0.50f, 0.60f, 0.50f, 0.55f, 0.58f, 0.45f, 0.58f);
+            // The gem: crown on top, pavilion down to its point.
+            shade(gem, oy + s * 0.16f, oy + s * 0.56f);
+            poly(c, ox, oy, s, 0.40f, 0.16f, 0.60f, 0.16f, 0.75f, 0.30f, 0.50f, 0.56f, 0.25f, 0.30f);
+            // Facets, shading over the gem.
+            flat(0xD7E8F9FF);  // the table
+            poly(c, ox, oy, s, 0.40f, 0.16f, 0.60f, 0.16f, 0.56f, 0.24f, 0.44f, 0.24f);
+            flat(0x46FFFFFF);
+            poly(c, ox, oy, s, 0.40f, 0.16f, 0.44f, 0.24f, 0.34f, 0.30f, 0.25f, 0.30f);
+            flat(0x28002850);
+            poly(c, ox, oy, s, 0.60f, 0.16f, 0.75f, 0.30f, 0.66f, 0.30f, 0.56f, 0.24f);
+            flat(0x6EFFFFFF);
+            poly(c, ox, oy, s, 0.44f, 0.24f, 0.56f, 0.24f, 0.50f, 0.30f);
+            flat(0x3CFFFFFF);
+            poly(c, ox, oy, s, 0.25f, 0.30f, 0.42f, 0.30f, 0.50f, 0.56f);
+            flat(0x19FFFFFF);
+            poly(c, ox, oy, s, 0.42f, 0.30f, 0.50f, 0.30f, 0.50f, 0.56f);
+            flat(0x46001E46);
+            poly(c, ox, oy, s, 0.58f, 0.30f, 0.75f, 0.30f, 0.50f, 0.56f);
+            flat(0x23001E46);
+            poly(c, ox, oy, s, 0.50f, 0.30f, 0.58f, 0.30f, 0.50f, 0.56f);
+            // The girdle line.
+            Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
+            line.setStyle(Paint.Style.STROKE);
+            line.setStrokeWidth(Math.max(1f, s * 0.012f));
+            line.setColor(0x8CFFFFFF);
+            c.drawLine(ox + s * 0.25f, oy + s * 0.30f, ox + s * 0.75f, oy + s * 0.30f, line);
         }
 
         @Override public void setAlpha(int alpha) { mPaint.setAlpha(alpha); }

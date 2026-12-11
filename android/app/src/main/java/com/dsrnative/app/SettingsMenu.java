@@ -101,6 +101,7 @@ public final class SettingsMenu {
         sGameDir = gameDir;
         sDefaultGameDir = defaultGameDir;
         Achievements.setDir(new File(settingsPath).getParentFile());
+        Achievements.checkCompletion(activity);
         Map<String, String> v = readSettings();
         // Performance mode used to set the geometry cache to 64 MB, now 96 MB: a 64 it set (the value from before it
         // is kept) becomes 96 from the next start.
@@ -639,7 +640,7 @@ public final class SettingsMenu {
             LinearLayout nameRow = new LinearLayout(mA);
             nameRow.setOrientation(LinearLayout.HORIZONTAL);
             nameRow.setGravity(Gravity.CENTER_VERTICAL);
-            View tierCup = Achievements.tierView(mA, i, !on, dp(16));
+            View tierCup = Achievements.tierView(mA, i, false, dp(18));  // its tier's colours, locked or not
             ((LinearLayout.LayoutParams) tierCup.getLayoutParams()).rightMargin = dp(6);
             nameRow.addView(tierCup);
             nameRow.addView(text(Achievements.NAMES[i], 15, on ? TEXT : DIM, true));
