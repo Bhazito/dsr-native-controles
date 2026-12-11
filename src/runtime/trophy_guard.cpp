@@ -24,7 +24,6 @@ std::string g_file;             // the save file of the character being played
 int g_slot = -1;                // its slot; -1: none yet this session
 bool g_new_character = false;   // a name was entered: the next slot written is a new character
 bool g_cheat_action = false;    // a one-off cheat was used: the character gets marked at its next save
-bool g_noticed = false;         // the "trophies are off" notice was shown this session
 
 std::string ListPath() { return dsr::GetRuntime().config.save_dir + "/trophies_off.txt"; }
 
@@ -62,6 +61,7 @@ void Save() {
 
 bool CheatsOn() {
     if (dsr::cheats::AnyEnabled()) return true;
+    if (!dsr::cheats::Master()) return false;
     if (dsr::cheats::builtin::Supported())
         for (int t = 0; t < dsr::cheats::builtin::kToggles; t++)
             if (dsr::cheats::builtin::Get(t)) return true;
@@ -113,7 +113,7 @@ void NoteCheatAction() {
 }
 
 bool Allowed(std::string* why) {
-    bool notice = false, ok = true;
+    bool ok = true;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         Load();
@@ -124,9 +124,7 @@ bool Allowed(std::string* why) {
             ok = false;
             if (why) *why = "cheats were used with this character (" + Key(g_file, g_slot) + ")";
         }
-        if (!ok && !g_noticed) notice = g_noticed = true;
     }
-    if (notice) dsr::platform::ShowNotice("Trophies are off for this character: cheats were used with it.");
     return ok;
 }
 

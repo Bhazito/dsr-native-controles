@@ -232,6 +232,27 @@ final class Achievements {
         return fresh ? 1 : 0;
     }
 
+    /** Testing: every achievement unlocked now (no notifications). */
+    static void unlockAll() {
+        synchronized (Achievements.class) {
+            load();
+            long now = System.currentTimeMillis() / 1000;
+            for (int i = 0; i < COUNT; i++) if (sUnlockedAt[i] == 0) sUnlockedAt[i] = now;
+            save();
+        }
+        android.util.Log.i(TAG, "achievements: all unlocked (testing)");
+    }
+
+    /** Testing: every achievement locked again. */
+    static void resetAll() {
+        synchronized (Achievements.class) {
+            load();
+            java.util.Arrays.fill(sUnlockedAt, 0);
+            save();
+        }
+        android.util.Log.i(TAG, "achievements: all reset (testing)");
+    }
+
     /**
      * The completion one (The Dark Soul): unlocked, with its notification, once every other one is. Checked after
      * each request (also one for an achievement already unlocked) and at start, so a list that has all the others

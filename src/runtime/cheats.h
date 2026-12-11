@@ -30,5 +30,9 @@ std::string TakeWarning();
 bool Started();
 // A cheat (not a master code) is on.
 bool AnyEnabled();
+// The Cheats tab's switch: off, no cheat runs (master codes neither), whatever each one is set to. Off at start
+// until settings.txt says cheats_on=1.
+void SetMaster(bool on);
+bool Master();
 
 }  // namespace dsr::cheats

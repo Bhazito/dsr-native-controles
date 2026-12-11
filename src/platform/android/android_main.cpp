@@ -731,6 +731,8 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 const size_t b = val.find_first_not_of(" \t");
                 g_custom_game_dir = b == std::string::npos ? "" : val.substr(b);
                 while (g_custom_game_dir.size() > 1 && g_custom_game_dir.back() == '/') g_custom_game_dir.pop_back();
+            } else if (!strcmp(key, "cheats_on")) {
+                dsr::cheats::SetMaster(atoi(value) != 0);
             } else if (!strncmp(key, "cheat_", 6)) {
                 for (int t = 0; t < dsr::cheats::builtin::kToggles; t++)
                     if (!strcmp(key, dsr::cheats::builtin::kKeys[t])) dsr::cheats::builtin::Set(t, atoi(value) != 0);
@@ -1434,6 +1436,9 @@ jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
         now = true;
     } else if (key == "cheat_set_humanity") {
         dsr::cheats::builtin::SetHumanity(atoi(value.c_str()));
+        now = true;
+    } else if (key == "cheats_on") {
+        dsr::cheats::SetMaster(value == "1");
         now = true;
     } else if (!key.compare(0, 6, "cheat_")) {
         for (int t = 0; t < dsr::cheats::builtin::kToggles; t++)

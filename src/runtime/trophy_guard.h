@@ -5,7 +5,7 @@
 // an 11th entry after them is the game's menu data). A character's slot is read in full when it is loaded and
 // rewritten as the game saves, so the slot last read or written in full is the character being played.
 //
-// While a cheat is on (a cheat file's cheat, or a built-in switch), and after a built-in one-off action (items to
+// While cheats are on (the Cheats tab's switch) and a cheat is on (a cheat file's cheat, or a built-in switch), and after a built-in one-off action (items to
 // 99, souls, humanity), the character's slot is marked: <save folder>/trophies_off.txt, one line per slot
 // ("DRAKS0005.sl2 6"). A marked character's achievement requests are not passed on. A new character (its name
 // entered on the keyboard, then its slot written) starts unmarked, also in a slot a marked one had.

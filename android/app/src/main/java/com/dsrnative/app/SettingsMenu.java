@@ -610,7 +610,6 @@ public final class SettingsMenu {
         blp.topMargin = dp(6);
         mBody.addView(bar, blp);
         note(Strings.t("trophies_n"));
-        note(Strings.t("trophies_cheats"));
 
         if (!iconsDone) {  // gone once all 82 are in
             File icons = Achievements.iconsDir();
@@ -623,20 +622,6 @@ public final class SettingsMenu {
             implp.topMargin = dp(8);
             mBody.addView(imp, implp);
         }
-
-        final TextView test = chip(Strings.t("trophies_test"), false);
-        test.setGravity(Gravity.CENTER);
-        test.setOnClickListener(v -> {
-            int[] order = Achievements.byTier();
-            int i = order[sTestTrophy % order.length];
-            sTestTrophy++;
-            Window w = mDialog.getWindow();
-            Achievements.showNow(mA, i, w != null ? w.getDecorView().getWindowToken() : null);
-        });
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        tlp.topMargin = dp(8);
-        mBody.addView(test, tlp);
 
         java.text.DateFormat when = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,
                 java.text.DateFormat.SHORT, Locale.getDefault());
@@ -679,6 +664,65 @@ public final class SettingsMenu {
             rlp.topMargin = dp(8);
             mBody.addView(row, rlp);
         }
+
+        // Testing (folded away): the notification, and all achievements unlocked or reset.
+        TextView fold = subsection("");
+        int first = mBody.getChildCount();
+        final TextView test = chip(Strings.t("trophies_test"), false);
+        test.setGravity(Gravity.CENTER);
+        test.setOnClickListener(v -> {
+            int[] order = Achievements.byTier();
+            int i = order[sTestTrophy % order.length];
+            sTestTrophy++;
+            Window w = mDialog.getWindow();
+            Achievements.showNow(mA, i, w != null ? w.getDecorView().getWindowToken() : null);
+        });
+        addFull(test);
+        TextView all = chip(Strings.t("trophies_all"), false);
+        all.setGravity(Gravity.CENTER);
+        all.setOnClickListener(v -> confirm(Strings.t("trophies_all"), Strings.t("trophies_all_msg"), () -> {
+            Achievements.unlockAll();
+            showTab(TAB_TROPHIES);
+        }));
+        addFull(all);
+        TextView reset = chip(Strings.t("trophies_reset"), false);
+        reset.setGravity(Gravity.CENTER);
+        reset.setOnClickListener(v -> confirm(Strings.t("trophies_reset"), Strings.t("trophies_reset_msg"), () -> {
+            Achievements.resetAll();
+            showTab(TAB_TROPHIES);
+        }));
+        addFull(reset);
+        foldable(sTestingOpen, fold, Strings.t("sec_testing"), first, mBody.getChildCount());
+    }
+
+    private static final boolean[] sTestingOpen = {false};  // remembered while the app runs
+
+    private void addFull(View v) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(8);
+        mBody.addView(v, lp);
+    }
+
+    private void confirm(String title, String message, Runnable yes) {
+        AlertDialog d = new AlertDialog.Builder(mA, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(title)
+                .setMessage(message)
+                .setPositiveButton(Strings.t("ok"), (dlg, w) -> yes.run())
+                .setNegativeButton(Strings.t("cancel"), null)
+                .create();
+        GameActivity.showImmersive(d);
+    }
+
+    /** The Cheats tab's switch: saved, applied at once, the tab shown again. */
+    private void setCheatsOn(boolean on) {
+        writeSetting("cheats_on", on ? "1" : "0");
+        try {
+            nativeApply("cheats_on", on ? "1" : "0");
+        } catch (Throwable e) {
+            android.util.Log.w("DSRNative", "cheats: nativeApply failed", e);
+        }
+        showTab(TAB_CHEATS);
     }
 
     /** Android's file picker for the icons: a .zip (images work too). */
@@ -1587,8 +1631,36 @@ public final class SettingsMenu {
     }
 
     private void buildCheatsTab() {
-        section(Strings.t("sec_cheats"));
-        note(Strings.t("cheats_trophies"));
+        // The heading with the switch for all cheats at its right. Off: nothing below runs, nothing below shows.
+        final boolean cheatsOn = "1".equals(mValues.get("cheats_on"));
+        LinearLayout head = new LinearLayout(mA);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = text(Strings.t("sec_cheats").toUpperCase(Locale.getDefault()), 13, GOLD, true);
+        title.setLetterSpacing(0.08f);
+        head.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        final TextView sw = chip(Strings.t(cheatsOn ? "on" : "off"), true);
+        sw.setSelected(cheatsOn);
+        sw.setMinWidth(dp(96));
+        sw.setGravity(Gravity.CENTER);
+        sw.setOnClickListener(v -> {
+            if (cheatsOn) {
+                setCheatsOn(false);
+                return;
+            }
+            AlertDialog d = new AlertDialog.Builder(mA, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle(Strings.t("cheats_on_t"))
+                    .setMessage(Strings.t("cheats_on_msg"))
+                    .setPositiveButton(Strings.t("cheats_on_yes"), (dlg, w) -> setCheatsOn(true))
+                    .setNegativeButton(Strings.t("cancel"), null)
+                    .create();
+            GameActivity.showImmersive(d);
+        });
+        head.addView(sw);
+        head.setPadding(0, dp(2), 0, dp(2));
+        mBody.addView(head);
+        sw.requestFocus();
+        if (!cheatsOn) return;
         String list;
         try {
             list = str(nativeCheats());
@@ -2869,6 +2941,21 @@ public final class SettingsMenu {
         lp.topMargin = dp(12);
         mBody.addView(t, lp);
         return t;
+    }
+
+    // Like the one below, with its own open / closed state.
+    private void foldable(final boolean[] open, final TextView header, final String title, int first, int end) {
+        final List<View> kids = new ArrayList<>();
+        for (int i = first; i < end && i < mBody.getChildCount(); i++) kids.add(mBody.getChildAt(i));
+        final Runnable paint = () -> {
+            header.setText((open[0] ? "\u25BE  " : "\u25B8  ") + title);
+            for (View k : kids) k.setVisibility(open[0] ? View.VISIBLE : View.GONE);
+        };
+        paint.run();
+        header.setOnClickListener(v -> {
+            open[0] = !open[0];
+            paint.run();
+        });
     }
 
     // Views [first, end) of mBody are shown or hidden by `header`.

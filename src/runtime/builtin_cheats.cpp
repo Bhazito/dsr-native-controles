@@ -1,4 +1,5 @@
 #include "runtime/builtin_cheats.h"
+#include "runtime/cheats.h"
 #include "runtime/trophy_guard.h"
 
 #include <algorithm>
@@ -123,20 +124,27 @@ void Set(int t, bool on) {
 bool Get(int t) { return t >= 0 && t < kToggles && (g_on.load() >> t & 1); }
 void ItemsTo99() {
     g_items99 = true;
-    dsr::trophies::NoteCheatAction();
+    if (dsr::cheats::Master()) dsr::trophies::NoteCheatAction();
 }
 void AddSouls(int souls) {
     g_add_souls += souls;
-    dsr::trophies::NoteCheatAction();
+    if (dsr::cheats::Master()) dsr::trophies::NoteCheatAction();
 }
 void SetHumanity(int humanity) {
     g_set_humanity = std::clamp(humanity, 0, 99);
-    dsr::trophies::NoteCheatAction();
+    if (dsr::cheats::Master()) dsr::trophies::NoteCheatAction();
 }
 
 void Tick() {
     if (!g_b) return;
-    const uint32_t on = g_on.load(std::memory_order_relaxed);
+    // The Cheats tab's switch off: every switch acts as off (their flags cleared once), one-off actions dropped.
+    const bool master = dsr::cheats::Master();
+    if (!master) {
+        g_items99 = false;
+        g_add_souls = 0;
+        g_set_humanity = -1;
+    }
+    const uint32_t on = master ? g_on.load(std::memory_order_relaxed) : 0;
     uint8_t* flags = Flags();
     // Global debug flags: set while on, cleared once when turned off.
     auto flag = [&](int t, size_t off) {
