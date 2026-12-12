@@ -463,6 +463,27 @@ public final class TouchControls extends View implements InputManager.InputDevic
         });
     }
 
+    /**
+     * The activity is going away while the game keeps running (Android can recreate it, e.g. after time on the home
+     * screen): the overlay goes with it, so the next activity's attach() adds a new one. UI thread.
+     */
+    static void activityDestroyed(Activity activity) {
+        final TouchControls v = sView;
+        if (v == null || v.getContext() != activity) return;
+        sView = null;
+        v.releaseAll();
+        v.mHandler.removeCallbacksAndMessages(null);
+        nativeVisible(false);
+        clearGpuQuads();
+        InputManager im = (InputManager) activity.getSystemService(Context.INPUT_SERVICE);
+        if (im != null) im.unregisterInputDeviceListener(v);
+        try {
+            activity.getWindowManager().removeViewImmediate(v);
+        } catch (Exception ignored) {
+            // the window is already gone
+        }
+    }
+
     /** Called by native code once the game starts. */
     public static void attach(final Activity activity, final float opacity, final float cameraSpeed,
             final boolean enabled) {

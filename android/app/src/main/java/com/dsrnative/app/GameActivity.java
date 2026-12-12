@@ -161,6 +161,11 @@ public class GameActivity extends NativeActivity {
         runOnUiThread(() -> android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_LONG).show());
     }
 
+    /** Called by native code when the game asks for an achievement: 1 unlocked now, 0 already unlocked. */
+    public int onAchievement(int index) {
+        return Achievements.request(this, index);
+    }
+
     /** Called by native code when the game files are not found, or found incomplete. */
     public void askGameFolder(final String title, final String message) {
         sFolderState = 1;
@@ -644,6 +649,11 @@ public class GameActivity extends NativeActivity {
     @Override
     protected void onDestroy() {
         KeepAliveService.apply(this, false);  // the notification goes with the game
+        // Android can destroy this activity and create a new one while the game keeps running (time on the home
+        // screen): overlays and the menu go with this one, the new one gets its own (android_main re-attaches them).
+        TouchControls.activityDestroyed(this);
+        FpsCounter.activityDestroyed(this);
+        SettingsMenu.activityDestroyed(this);
         super.onDestroy();
     }
 

@@ -40,13 +40,15 @@ struct GuestBuffer {
     void* reserved;
 };
 
-// nn::audio::AudioOutParameter
+// nn::audio::AudioOutParameter as this game's SDK has it: 8 bytes. (Later SDKs add a 4-byte magic after it; writing
+// that overflowed the game's 8-byte block and, in the movie player, the saved register next to it: issue #141, a
+// movie whose audio track comes before its video crashed.)
 struct AudioOutParameter {
     int32_t sample_rate;
     uint16_t channel_count;
     uint16_t reserved;
-    uint32_t magic;
 };
+static_assert(sizeof(AudioOutParameter) == 8, "AudioOutParameter layout");
 
 class AudioOut {
 public:
@@ -256,7 +258,6 @@ private:
     };
     bool Smooth() const { return pacing_; }  // the pacer thread runs (it also copes with the stream going away)
     void Released(int n) {
-        TraceReleases(n);
         if (event_) dsr::hle::os::SignalSystemEvent(event_);
     }
     void Pace() {
@@ -315,23 +316,6 @@ private:
             if (n) Released(n);
         }
 #endif
-    }
-    // Diagnostics (movie stutter): intervals between the first releases of each stream, logged once.
-    std::chrono::steady_clock::time_point trace_last_{};
-    std::string trace_;
-    int traced_ = 0;
-    void TraceReleases(int n) {
-        if (traced_ >= 120) return;
-        const auto now = std::chrono::steady_clock::now();
-        if (traced_ > 0) {
-            char b[24];
-            snprintf(b, sizeof(b), " %.0f%s", std::chrono::duration<double, std::milli>(now - trace_last_).count(),
-                     n > 1 ? ("x" + std::to_string(n)).c_str() : "");
-            trace_ += b;
-        }
-        trace_last_ = now;
-        if (++traced_ == 120)
-            LOGI(kTag, "audio out (%d ch) buffer releases, ms apart (xN: N at once):%s", channels_, trace_.c_str());
     }
 
     // The game may open the output with 1, 2 or 6 (5.1: FL FR FC LFE BL BR) channels; the host stream is
@@ -597,7 +581,6 @@ HLE_FUNC(_ZN2nn5audio27InitializeAudioOutParameterEPNS0_17AudioOutParameterE, vo
     p->sample_rate = kSampleRate;
     p->channel_count = kChannels;
     p->reserved = 0;
-    p->magic = 0x1234abcd;
 }
 // AudioOut* is the game's object; its first 8 bytes hold our host pointer. SystemEvent* (nn::os::SystemEvent
 // class) begins with a SystemEventType.

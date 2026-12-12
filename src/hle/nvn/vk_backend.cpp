@@ -70,11 +70,36 @@
 #include "hle/nvn/state.h"
 #include "hle/video.h"
 
+#include "hle/nvn/flat_map.h"
+
 namespace dsr::hle::nvn {
 #include "hle/nvn/vk_dispatch.h"
 namespace {
 constexpr const char* kTag = "vulkan";
 
+// Button icons (SetButtonIcons): the atlas to upload in place of the game's, and a generation that changes with it.
+std::mutex g_icons_mu;
+std::shared_ptr<const std::vector<uint8_t>> g_icons;
+std::atomic<uint32_t> g_icons_gen{1};
+// The game's icon atlas (font DSFont24_1000): its size and content (FNV-1a over 8-byte words of all its levels).
+constexpr int kIconAtlasSize = 684, kIconAtlasLevels = 10, kIconAtlasFormat = 68;
+constexpr size_t kIconAtlasBytes = 948224;
+constexpr uint64_t kIconAtlasHash = 0x204b918729b47578ull;
+uint64_t WordHash(const uint8_t* p, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i += 8) {
+        uint64_t v = 0;
+        memcpy(&v, p + i, std::min<size_t>(8, n - i));
+        h = (h ^ v) * 1099511628211ull;
+    }
+    return h;
+}
+
+// The menu's "Restart renderer" (RequestRendererRestart), taken by RecoveringBackend::Current.
+std::atomic<bool>& RestartRequested() {
+    static std::atomic<bool> r{false};
+    return r;
+}
 // A GPU-recovery notice waiting for the new renderer's first frame (RecoveringBackend::Replace).
 std::atomic<const char*>& PendingNotice() {
     static std::atomic<const char*> n{nullptr};
@@ -277,92 +302,7 @@ std::vector<VkFormat> ImageCandidates(int f) {
     }
 }
 
-// Open-addressing hash table from 64-bit keys to V, for the per-draw caches the render thread looks up several
-// times per draw (uploads, geometry, index ranges): no allocation per entry (std::unordered_map allocated a node
-// for each of the thousands of entries a frame adds; operator new and free were ~5% of the render thread) and
-// Clear() is O(1) (a generation counter), as the upload cache is emptied at every list and every in-list write.
-// Find()'s pointer is valid until the next Insert().
-template <typename V>
-class FlatMap {
-public:
-    explicit FlatMap(size_t capacity = 1024) { Rehash(capacity); }  // a power of two
-    V* Find(uint64_t key) {
-        for (size_t i = Index(key);; i = (i + 1) & mask_) {
-            Slot& s = slots_[i];
-            if (s.gen != gen_) return nullptr;
-            if (s.key == key) return &s.val;
-        }
-    }
-    V& Insert(uint64_t key, const V& v) {
-        if ((count_ + 1) * 2 > slots_.size()) Rehash(slots_.size() * 2);
-        for (size_t i = Index(key);; i = (i + 1) & mask_) {
-            Slot& s = slots_[i];
-            if (s.gen != gen_) {
-                s.gen = gen_;
-                s.key = key;
-                s.val = v;
-                count_++;
-                return s.val;
-            }
-            if (s.key == key) {
-                s.val = v;
-                return s.val;
-            }
-        }
-    }
-    void Clear() {
-        if (!count_) return;
-        count_ = 0;
-        if (++gen_ == 0) {  // wrapped: forget every slot for real
-            for (Slot& s : slots_) s.gen = 0;
-            gen_ = 1;
-        }
-    }
-    size_t size() const { return count_; }
-    // Keeps the entries `keep(value)` accepts (a rebuild: pointers from Find are invalid after it).
-    template <typename F>
-    void Retain(F keep) {
-        std::vector<Slot> old;
-        old.swap(slots_);
-        const uint32_t old_gen = gen_;
-        size_t live = 0;
-        for (const Slot& s : old)
-            if (s.gen == old_gen && keep(s.val)) live++;
-        size_t cap = 1024;
-        while (cap < live * 2 + 2) cap *= 2;
-        slots_.assign(cap, Slot{});
-        mask_ = cap - 1;
-        shift_ = 64 - __builtin_ctzll(cap);
-        gen_ = 1;
-        count_ = 0;
-        for (const Slot& s : old)
-            if (s.gen == old_gen && keep(s.val)) Insert(s.key, s.val);
-    }
-
-private:
-    struct Slot {
-        uint64_t key = 0;
-        uint32_t gen = 0;
-        V val{};
-    };
-    std::vector<Slot> slots_;
-    size_t mask_ = 0, count_ = 0;
-    int shift_ = 64;
-    uint32_t gen_ = 1;
-    size_t Index(uint64_t key) const { return size_t((key * 0x9E3779B97F4A7C15ull) >> shift_); }
-    void Rehash(size_t cap) {
-        std::vector<Slot> old;
-        old.swap(slots_);
-        const uint32_t old_gen = gen_;
-        slots_.assign(cap, Slot{});
-        mask_ = cap - 1;
-        shift_ = 64 - __builtin_ctzll(cap);
-        gen_ = 1;
-        count_ = 0;
-        for (const Slot& s : old)
-            if (s.gen == old_gen) Insert(s.key, s.val);
-    }
-};
+// FlatMap: hle/nvn/flat_map.h (open addressing, O(1) Clear, growth spread over later inserts).
 
 struct VertexFormat {
     VkFormat format = VK_FORMAT_UNDEFINED;
@@ -447,12 +387,15 @@ VkFormat BcDecodedFormat(int f) {
 // (settings bc_astc, experimental; encoder from pull request #47 by fernanfez00) as ASTC: BC1 / BC3 as RGBA, BC5 as
 // luminance + alpha (dual plane), with astc_block x astc_block blocks.
 enum class BcTo : uint8_t { Decoded, Etc2, Etc2Rgba8, Astc, AstcLa };
-// astc_block applies to bc_astc's encoder; BC1 rewritten as ASTC (bc1_astc) is always 4x4.
+// astc_block applies to bc_astc's encoder; BC1 / BC3 rewritten as ASTC (bc1_astc, "Fast ASTC") are always 4x4.
 int AstcBlock() {
     const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
     return c.bc_astc ? AstcBlockDim(c.astc_block) : 4;
 }
 bool IsBc1Format(int f) { return f == 65 || f == 66 || f == 69 || f == 70; }
+bool IsBc3Format(int f) { return f == 68 || f == 72; }
+// Fast ASTC blocks (BC3): rewritten vs. encoded (alpha varying inside the block), for the 10 s statistics.
+std::atomic<uint64_t> g_bc3_rewritten{0}, g_bc3_encoded{0};
 VkFormat AstcFormat(int block, bool srgb) {
     switch (block) {
         case 6: return srgb ? VK_FORMAT_ASTC_6x6_SRGB_BLOCK : VK_FORMAT_ASTC_6x6_UNORM_BLOCK;
@@ -600,6 +543,8 @@ struct Image {
     VkFormatFeatureFlags features = 0;
     bool written = false;  // has the GPU (or an upload) put anything in it
     bool uploaded = false;
+    bool icon_atlas = false;   // the game's button-icon atlas (SetButtonIcons)
+    uint32_t icon_gen = 0;     // g_icons_gen when it was last uploaded
     // Contents came from game memory (not rendered by the GPU): re-uploaded when the game rewrites the
     // memory. Checked via a sparse hash: after an unchanged check the next one comes twice as many command
     // lists later (up to kMaxCheckInterval); a change, or an explicit MarkTextureDirty, resets that.
@@ -803,7 +748,6 @@ public:
                     if (capture_active_) CaptureEndOfPass();
                     st_.num_rt = c.num_rt;
                     st_.rts = c.rts ? *c.rts : std::vector<TexRef>{};
-                    LogTargets(st_.rts, st_.num_rt);
                     for (size_t i = 0; i < st_.rts.size(); i++)
                         if (st_.rts[i].valid && IsWatchedTexture(st_.rts[i].addr) && watch_logs_++ < 40)
                             LOGI(kTag, "face texture diagnostics: @%llx set as render target %zu (list %llu)",
@@ -910,9 +854,6 @@ public:
                 }
                 case CmdType::BindProgram: {
                     const auto* code = static_cast<const ShaderCode*>(c.obj.get());
-                    if (program_binds_logged_.size() < 12 &&
-                        program_binds_logged_.insert(c.index * 16 + (code ? code->stage + 1 : 0)).second)
-                        LOGI(kTag, "program bind: stage bits 0x%x, program stage %d", c.index, code ? code->stage : -1);
                     for (int s = 0; s < 2; s++) {
                         if (!(c.index & (1 << s))) continue;
                         const ShaderCode* want = (code && code->stage == s) ? code : nullptr;
@@ -946,7 +887,6 @@ public:
                     for (size_t i = 0; i < v.size(); i++) {
                         const size_t idx = size_t(c.index) + i;
                         if (idx < 18) st_.uniforms[c.stage][idx] = v[i];
-                        LogUniformBind(c.stage, int(idx), v[i]);
                     }
                     break;
                 }
@@ -1358,10 +1298,22 @@ public:
     uint64_t prof_presented_ = 0;
     bool prof_frame_start_ = false;  // no list since the last Present
     std::chrono::steady_clock::time_point prof_next_{};
+    // The biggest draw of each interval (vertices x instances): which shaders an expensive pass runs (#147: one draw
+    // into a 96x72 depth target took 14.8 ms of a 53.6 ms frame on a Mali-G57 MC1).
+    struct ProfBig {
+        uint64_t verts = 0, vs = 0, fs = 0;
+        uint32_t count = 0, instances = 0;
+        bool indexed = false;
+    };
+    ProfBig prof_big_[kProfMax];
+    // The presentation work recorded on the recorder (PresentSlot: the blit to the screen, the touch controls):
+    // two timestamps it writes itself (kProfNone: not this frame).
+    static constexpr uint32_t kProfNone = ~0u;
     void ProfStamp(std::string label) {
         if (prof_state_ != kProfRecording || prof_count_ >= kProfMax) return;
         prof_label_[prof_count_] = std::move(label);
         prof_draws_[prof_count_] = drawn_;
+        prof_big_[prof_count_] = ProfBig{};
         Rec([pool = prof_pool_, i = prof_count_](VkCommandBuffer cb) {
             vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, i);
         });
@@ -1422,11 +1374,23 @@ public:
     void ProfPresentStart() {
         ProfStamp("present: enlarge, FXAA / FSR, sharp HUD");  // after BeginCommands (Present's own buffer)
     }
-    void ProfPresentEnd() {
-        if (prof_state_ != kProfRecording) return;
+    // Returns the first of the two timestamps PresentSlot writes (around the blit to the screen and the touch
+    // controls), or kProfNone.
+    uint32_t ProfPresentEnd() {
+        if (prof_state_ != kProfRecording) return kProfNone;
         ProfStamp("");
+        uint32_t first = kProfNone;
+        if (prof_count_ + 2 <= kProfMax) {
+            first = prof_count_;
+            prof_label_[first] = "present: blit to the screen, touch controls";
+            prof_draws_[first] = prof_draws_[first + 1] = drawn_;
+            prof_big_[first] = prof_big_[first + 1] = ProfBig{};
+            prof_label_[first + 1] = "";
+            prof_count_ += 2;
+        }
         prof_state_ = kProfPending;
         prof_presented_ = presented_;
+        return first;
     }
     // A few frames later: reads the timestamps (no waiting) and logs the frame's GPU time by pass.
     void ProfCollect() {
@@ -1440,9 +1404,10 @@ public:
         prof_next_ = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         if (r != VK_SUCCESS) return;
         struct Agg {
-            double ms = 0;
+            double ms = 0, top_ms = -1;
             uint32_t passes = 0;
             uint64_t draws = 0;
+            ProfBig big;  // the biggest draw of this label's slowest interval
         };
         std::map<std::string, Agg> by;
         double total = 0;
@@ -1454,6 +1419,10 @@ public:
             a.ms += ms;
             a.passes++;
             a.draws += prof_draws_[i + 1] - prof_draws_[i];
+            if (ms > a.top_ms && prof_big_[i].verts) {
+                a.top_ms = ms;
+                a.big = prof_big_[i];
+            }
             total += ms;
             if (prof_label_[i] != "between passes") passes++;
         }
@@ -1470,6 +1439,20 @@ public:
         for (size_t i = 0; i < v.size() && i < 14; i++) line += v[i].second;
         LOGI(kTag, "GPU time by pass (one frame: %.1f ms, %u passes%s):%s", total, passes,
              prof_count_ >= kProfMax ? ", cut short" : "", line.c_str());
+        // The shaders of the costliest passes: each one's biggest draw (in its slowest interval).
+        std::vector<std::pair<double, std::string>> bigs;
+        for (auto& [label, a] : by) {
+            if (!a.big.verts || a.ms < 0.5) continue;
+            char d[240];
+            snprintf(d, sizeof(d), " %s (%.2f ms): vs %016llx fs %016llx, %s %u%s;", label.c_str(), a.ms,
+                     (unsigned long long)a.big.vs, (unsigned long long)a.big.fs, a.big.indexed ? "indexed" : "arrays",
+                     a.big.count, a.big.instances > 1 ? (" x" + std::to_string(a.big.instances) + " instances").c_str() : "");
+            bigs.push_back({a.ms, d});
+        }
+        std::sort(bigs.rbegin(), bigs.rend());
+        std::string bl;
+        for (size_t i = 0; i < bigs.size() && i < 6; i++) bl += bigs[i].second;
+        if (!bl.empty()) LOGI(kTag, "GPU time by pass, biggest draw of each costly pass:%s", bl.c_str());
     }
 
     void CaptureEndOfPass() {
@@ -1759,6 +1742,10 @@ public:
         // sharp_hud: a frame whose HUD did not go into its sharp image (none drawn, or dropped) is enlarged into it
         // now (recorded here: the command buffer above is where this frame's presentation goes).
         if (sharp && !SharpActive(*game_frame)) SharpEnlarge(*game_frame, *sharp);
+        if (fxaa_in_place_ && game_frame && !fxaa_done_ && game_frame->width == sharp_rw_ &&
+            game_frame->height == sharp_rh_)
+            FxaaInPlace(*game_frame);  // no HUD this frame (or none recognised): the whole frame
+        fxaa_done_ = false;
         SharpFrameEnd();
         PresentJob pj;
         if (src) {
@@ -1779,7 +1766,8 @@ public:
             }
         }
         barriers_ += 2;
-        ProfPresentEnd();
+        pj.prof_first = ProfPresentEnd();
+        pj.prof_pool = prof_pool_;
         prof_frame_start_ = true;
         Slot& sl = slots_[slot_];
         sl.partial = false;
@@ -1825,8 +1813,12 @@ public:
     // below) takes over from the next list, loading textures and geometry from game memory again. What only the GPU
     // held (render targets) is lost: a frame or two may look wrong.
     // ======================================================================================================
-    static constexpr int kLostDriver = 1, kLostHung = 2, kLostTest = 3, kLostSilent = 4;
+    static constexpr int kLostDriver = 1, kLostHung = 2, kLostTest = 3, kLostSilent = 4, kLostUser = 5;
     bool Lost() const { return lost_.load(std::memory_order_acquire) != 0; }
+    void MarkLost(int reason) {
+        int expected = 0;
+        lost_.compare_exchange_strong(expected, reason);
+    }
     int LostReason() const { return lost_.load(std::memory_order_acquire); }
     bool InitFailed() {
         std::lock_guard<std::mutex> lk(m_);
@@ -1931,7 +1923,7 @@ public:
             return;
         }
         // A test (the device works): let the GPU finish first, as after a real loss nothing runs any more.
-        if (reason == kLostTest) vkQueueWaitIdle(queue_);
+        if (reason == kLostTest || reason == kLostUser) vkQueueWaitIdle(queue_);
         // The game may wait for values its lists write (semaphores, counters): written now, from the CPU. What the
         // GPU would have read back is not written (garbage after a loss).
         for (Slot& sl : slots_) {
@@ -2126,6 +2118,8 @@ private:
         uint64_t seq = 0;                                  // the slot's submission (its GPU time)
         int64_t frame_start = 0, game_present = 0, render_present = 0;  // steady ns (late-frame diagnostics)
         int64_t frame_slot = 0;  // the refresh the frame limiter paced the frame on (0: not on the grid)
+        VkQueryPool prof_pool = VK_NULL_HANDLE;  // GPU time by pass: timestamps prof_first, +1 (kProfNone: none)
+        uint32_t prof_first = ~0u;
     };
     int64_t note_frame_start_ = 0, note_game_present_ = 0, note_frame_slot_ = 0;
     void NoteGamePresent(int64_t frame_start_ns, int64_t present_ns, int64_t frame_slot_ns) override {
@@ -2198,18 +2192,20 @@ private:
              (unsigned long long)pcheck_presents_, m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2],
              frame_lit && screen_dark ? ": the copy to the screen image FAILED" : "");
     }
-    // bc1_astc self-check, once per renderer before the first texture: BC1 test blocks (every index, both end
-    // orders, near-black and near-white ends) rewritten by TranscodeBc1ToAstc4x4 are uploaded as an ASTC 4x4 image,
+    // Fast ASTC (bc1_astc) self-check, once per renderer before the first texture: BC1 test blocks (every index, both
+    // end orders, near-black and near-white ends) rewritten by TranscodeBc1ToAstc4x4, and BC3 blocks with one alpha
+    // level (opaque and not) rewritten by TranscodeBc3ToAstc4x4, are uploaded as an ASTC 4x4 image,
     // the GPU blits that into an RGBA8 image (its own ASTC decoder), and the result read back must match the BC1
     // colours within 4 levels. A mismatch, an error, or a GPU that cannot blit from ASTC turns the fast path off for
-    // this renderer (BC1 goes to ETC2 as before) and says why: a mistake of ours in the block layout, or a driver that
+    // this renderer (BC1 goes to ETC2 and BC3 is decoded as before, or bc_astc's encoder) and says why: a mistake of ours in the block layout, or a driver that
     // decodes ASTC wrongly, shows up here instead of as garbled textures.
-    bool bc1_astc_ok_ = false;
+    bool fast_astc_ok_ = false;
     void VerifyBc1Astc() {
         const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
-        bc1_astc_ok_ = false;
-        if (!c.bc1_astc || c.bc_astc || !features_.textureCompressionASTC_LDR || features_.textureCompressionBC) return;
-        constexpr int kW = 32, kH = 16, kBX = kW / 4, kBY = kH / 4;  // 32 blocks
+        fast_astc_ok_ = false;
+        if (!c.bc1_astc || !features_.textureCompressionASTC_LDR || features_.textureCompressionBC) return;
+        // 32 BC1 blocks (the top 16 rows), then 32 BC3 blocks.
+        constexpr int kW = 32, kH = 32, kBX = kW / 4, kBY = kH / 8;
         const VkFormat astc_fmt = VK_FORMAT_ASTC_4x4_UNORM_BLOCK, rgba_fmt = VK_FORMAT_R8G8B8A8_UNORM;
         const char* why = nullptr;
         VkFormatProperties pa, pr;
@@ -2237,10 +2233,33 @@ private:
             p[0] = uint8_t(c0), p[1] = uint8_t(c0 >> 8), p[2] = uint8_t(c1), p[3] = uint8_t(c1 >> 8);
             memcpy(p + 4, &idx, 4);
         }
-        uint8_t astc[kBX * kBY * 16];
+        // BC3: the colour blocks above (BC3 decodes them as four-colour blocks whatever the end order: some with
+        // c0 <= c1), each after an alpha block of one level: 255 (opaque), a constant level, or one index used
+        // everywhere of an eight-level block.
+        uint8_t bc3[kBX * kBY * 16];
+        for (int b = 0; b < kBX * kBY; b++) {
+            uint8_t* p = bc3 + b * 16;
+            memcpy(p + 8, bc + b * 8, 8);
+            if (b % 4 == 1) std::swap(p[8], p[10]), std::swap(p[9], p[11]);  // c0 < c1
+            uint64_t aidx = 0;
+            const uint8_t level = uint8_t(rnd() >> 16);
+            switch (b % 3) {
+                case 0: p[0] = p[1] = 255; break;
+                case 1: p[0] = p[1] = level; break;
+                default:
+                    p[0] = uint8_t(level | 0x80), p[1] = uint8_t(level & 0x7f);
+                    aidx = 0x924924924924ull;  // index 4 in every texel: one interpolated level
+                    break;
+            }
+            for (int i = 0; i < 6; i++) p[2 + i] = uint8_t(aidx >> (8 * i));
+        }
+        uint8_t astc[2 * kBX * kBY * 16];
         TranscodeBc1ToAstc4x4(astc, bc, kBX, kBX, kBY, false);
+        const size_t bc3_encoded = TranscodeBc3ToAstc4x4(astc + kBX * kBY * 16, bc3, kBX, kBX, kBY);
         std::vector<uint8_t> want(size_t(kW) * kH * 4);
-        BcDecode(BcKind::BC1, bc, kBX, kBY, want.data(), kW, kH);
+        BcDecode(BcKind::BC1, bc, kBX, kBY, want.data(), kW, kH / 2);
+        BcDecode(BcKind::BC3, bc3, kBX, kBY, want.data() + size_t(kW) * (kH / 2) * 4, kW, kH / 2);
+        if (bc3_encoded) why = "the BC3 test blocks were not rewritten";
 
         VkImage img[2] = {};
         VkDeviceMemory img_mem[2] = {};
@@ -2362,15 +2381,15 @@ private:
             if (img[i]) vkDestroyImage(device_, img[i], nullptr);
             if (img_mem[i]) vkFreeMemory(device_, img_mem[i], nullptr);
         }
-        bc1_astc_ok_ = !why;
+        fast_astc_ok_ = !why;
         if (why)
-            LOGW(kTag, "bc1_astc self-check failed: %s%s; BC1 textures use ETC2 instead", why,
+            LOGW(kTag, "Fast ASTC (bc1_astc) self-check failed: %s%s; BC1 / BC3 textures converted as before", why,
                  bad ? (" (" + std::to_string(bad) + " channel values off by more than 4, worst " +
                         std::to_string(worst) + ")").c_str()
                      : "");
         else
-            LOGI(kTag, "bc1_astc self-check passed: the GPU decodes the rewritten BC1 blocks as BC1 (worst difference "
-                       "%d of 255)",
+            LOGI(kTag, "Fast ASTC (bc1_astc) self-check passed: the GPU decodes the rewritten BC1 and BC3 blocks as BC1 "
+                       "/ BC3 (worst difference %d of 255)",
                  worst);
     }
     static void CmdImageBarrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImageLayout to) {
@@ -2939,6 +2958,11 @@ private:
     }
     bool DisplayFed() const { return display_fed_at_ && SteadyNs() - display_fed_at_ < 300'000'000; }
     void PresentSlot(int i, const PresentJob& pj) {
+        const bool prof = pj.prof_pool && pj.prof_first != kProfNone;
+        if (prof) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pj.prof_pool, pj.prof_first);
+        auto prof_end = [&] {
+            if (prof) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pj.prof_pool, pj.prof_first + 1);
+        };
         uint32_t idx = 0;
         const auto ta = std::chrono::steady_clock::now();
         VkResult r = vkAcquireNextImageKHR(device_, swapchain_, 1000000000ull, acquire_sem_, VK_NULL_HANDLE, &idx);
@@ -2951,6 +2975,7 @@ private:
                 static std::atomic<bool> logged{false};
                 if (!logged.exchange(true)) LOGW(kTag, "vkAcquireNextImageKHR failed: %d", r);
             }
+            prof_end();
             SubmitSlot(i, VK_NULL_HANDLE, VK_NULL_HANDLE);  // nothing to show; the slot's fence still signals
             return;
         }
@@ -2999,6 +3024,7 @@ private:
         const VkImageLayout sc_layout = check ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         // The touch controls on top (their render pass leaves the image ready to present).
         if (!TouchDraw(idx, sc, sc_layout)) CmdImageBarrier(cmd_, sc, sc_layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        prof_end();
         MailboxHold();
         SubmitSlot(i, acquire_sem_, render_sem_);
         {
@@ -3107,6 +3133,19 @@ private:
         LOGI(kTag, "GPU: %s, Vulkan %u.%u.%u, driver 0x%x (%u.%u)", props_.deviceName, VK_VERSION_MAJOR(props_.apiVersion),
              VK_VERSION_MINOR(props_.apiVersion), VK_VERSION_PATCH(props_.apiVersion), props_.driverVersion,
              VK_VERSION_MAJOR(props_.driverVersion), VK_VERSION_MINOR(props_.driverVersion));
+        // Adreno (OnePlus 6T, Adreno 630, 2026-12-08): skip_hidden cost about 2.5 ms of GPU time a frame (its checks;
+        // the depth-only pass took 8-14 ms with them, 2-5 ms without) and left almost nothing out while moving;
+        // skip_prepass saved 1-2 ms at most (the colour pass then shades the overdraw the pre-pass rejected). Both are
+        // off by default and meant for Mali: said in the log when they are on here.
+        if (props_.vendorID == 0x5143) {
+            const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+            if (c.skip_hidden)
+                LOGI(kTag, "skip_hidden is on: on Adreno its checks can cost more GPU time than they save (off is "
+                     "usually faster here)");
+            if (c.skip_prepass)
+                LOGI(kTag, "skip_prepass is on: on Adreno it saves little (the depth pre-pass helps the colour pass "
+                     "here)");
+        }
         // mali_bc (Mali only, experimental; the BC support of the malisx2 driver): 0 = native BC when the driver
         // reports it (malisx2 does on Mali-G52 / G57 / G610), 1 = the same after a test of every BC format (then BC
         // textures are used as they are), 2 = never native BC on Mali: converted to ASTC / ETC2 / decoded.
@@ -3277,9 +3316,20 @@ private:
                 sharp_w_ = std::min(4096, int(std::lround(double(target_h) * rw / rh)) & ~1);
                 sharp_full_h_ = sharp_h_;  // adaptive_output steps down from here
                 sharp_full_w_ = sharp_w_;
-                LOGI(kTag, "sharp_hud: the game renders at %dx%d, its HUD, menus and text are drawn at %dx%d%s%s",
-                     rw, rh, sharp_w_, sharp_h_, rc.fxaa ? (rc.fxaa >= 2 ? ", FXAA quality" : ", FXAA fast") : "",
-                     rc.fsr ? ", FSR 1" : "");
+                if (sharp_w_ == rw && sharp_h_ == rh && !rc.fsr && !rc.adaptive_output) {
+                    // FXAA alone at the game's own size: no second image at all. FXAA runs in place on the game's
+                    // frame when its HUD starts (or at presentation), every draw stays in the game's images. A second
+                    // image split the frame: effects drawn after a 2D effect taken for the HUD went into one copy
+                    // and the other was shown (bonfire rest screen, fire, fog walls missing or wrong).
+                    fxaa_in_place_ = true;
+                    sharp_w_ = sharp_h_ = sharp_full_w_ = sharp_full_h_ = 0;
+                    LOGI(kTag, "FXAA %s in place on the game's %dx%d frame, before its HUD",
+                         rc.fxaa >= 2 ? "quality" : "fast", rw, rh);
+                } else {
+                    LOGI(kTag, "sharp_hud: the game renders at %dx%d, its HUD, menus and text are drawn at %dx%d%s%s",
+                         rw, rh, sharp_w_, sharp_h_, rc.fxaa ? (rc.fxaa >= 2 ? ", FXAA quality" : ", FXAA fast") : "",
+                         rc.fsr ? ", FSR 1" : "");
+                }
             } else {
                 LOGI(kTag, "sharp_hud: off, the render size (%dx%d) is already as sharp as the screen allows (%d lines)", rw,
                      rh, target_h);
@@ -3564,9 +3614,6 @@ private:
         return true;
     }
     VkDescriptorPool MakeDescriptorPool() {
-        LOGI(kTag, "uniform buffers: up to %u with dynamic offsets per pipeline layout, alignment %llu, range %u",
-             props_.limits.maxDescriptorSetUniformBuffersDynamic,
-             (unsigned long long)props_.limits.minUniformBufferOffsetAlignment, props_.limits.maxUniformBufferRange);
         VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16384},
                                         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16384},
                                         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024},
@@ -3979,8 +4026,22 @@ private:
     // What a BC texture is converted into when the GPU cannot sample BC: ETC2 when the GPU has it (BC1 always;
     // BC3 with settings bc3_etc2), else decoded. ETC2 keeps BC1 textures at their compressed size (8 bytes per
     // 4x4 block; decoded RGBA8 is 4x larger), which saves memory and texture bandwidth on Mali.
+    // Fast ASTC (settings bc1_astc, on by default): BC1 and BC3 rewritten as ASTC 4x4 block for block (no encoding
+    // search; TranscodeBc1ToAstc4x4 / TranscodeBc3ToAstc4x4), when the self-check passed and the GPU takes ASTC 4x4.
+    bool FastAstc(int nvn_format) {
+        const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+        if (!c.bc1_astc || !fast_astc_ok_ || !features_.textureCompressionASTC_LDR ||
+            !(IsBc1Format(nvn_format) || IsBc3Format(nvn_format)))
+            return false;
+        VkFormatProperties p;
+        vkGetPhysicalDeviceFormatProperties(phys_, ConvertedFormat(nvn_format, BcTo::Astc, 4), &p);
+        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        return (p.optimalTilingFeatures & need) == need;
+    }
     BcTo BcTarget(int nvn_format) {
         const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+        // Fast ASTC first (also with bc_astc: its encoder then takes BC5 / BC7 and the BC3 blocks whose alpha varies).
+        if (FastAstc(nvn_format)) return BcTo::Astc;
         // bc_astc (experimental): BC1 / BC3 as ASTC RGBA and BC5 (normal maps) as ASTC luminance + alpha when the GPU
         // has ASTC (all Mali GPUs); a format it cannot take falls through to the choices below.
         if (c.bc_astc && features_.textureCompressionASTC_LDR &&
@@ -3990,13 +4051,6 @@ private:
             vkGetPhysicalDeviceFormatProperties(phys_, ConvertedFormat(nvn_format, to), &p);
             const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
             if ((p.optimalTilingFeatures & need) == need) return to;
-        }
-        // bc1_astc: BC1 rewritten as ASTC 4x4 block for block (no encoding search; see TranscodeBc1ToAstc4x4).
-        if (c.bc1_astc && bc1_astc_ok_ && IsBc1Format(nvn_format) && features_.textureCompressionASTC_LDR) {
-            VkFormatProperties p;
-            vkGetPhysicalDeviceFormatProperties(phys_, ConvertedFormat(nvn_format, BcTo::Astc, 4), &p);
-            const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
-            if ((p.optimalTilingFeatures & need) == need) return BcTo::Astc;
         }
         if (!features_.textureCompressionETC2 || !c.bc_etc2) return BcTo::Decoded;
         BcTo to = BcTo::Decoded;
@@ -4045,8 +4099,10 @@ private:
                 LOGI(kTag, "NVN format %d (block-compressed) not supported by the GPU: %s on upload (Vulkan format %d)",
                      nvn_format,
                      to == BcTo::Decoded ? "decoded"
-                     : to == BcTo::Astc && IsBc1Format(nvn_format) && !dsr::GetRuntime().config.bc_astc
-                         ? "rewritten as ASTC 4x4 (bc1_astc, block for block)"
+                     : to == BcTo::Astc && FastAstc(nvn_format)
+                         ? (IsBc1Format(nvn_format) ? "rewritten as ASTC 4x4 (Fast ASTC, block for block)"
+                                                    : "rewritten as ASTC 4x4 (Fast ASTC: block for block where the "
+                                                      "alpha is one level, encoded where it varies)")
                      : to == BcTo::Astc  ? (AstcBlock() > 4 ? "re-encoded as ASTC (world textures at the astc_block size, "
                                                              "the HUD, text and small textures 4x4)"
                                                            : "re-encoded as ASTC 4x4")
@@ -4074,6 +4130,11 @@ private:
         }
         if (!img) return nullptr;
         if (upload && TakeFrame(*img, t)) return img;
+        if (upload && img->icon_atlas && img->uploaded && img->icon_gen != g_icons_gen.load(std::memory_order_relaxed)) {
+            MsTimer tm(lw_.upload_ms);
+            Upload(*img, t);  // Button icons changed: the other set (or the game's own)
+            return img;
+        }
         if (upload && !img->written && !img->uploaded) {
             MsTimer tm(lw_.upload_ms);
             Upload(*img, t);
@@ -4356,6 +4417,7 @@ private:
             const bool world_art = img.levels >= 4 && std::min(t.tex.width, t.tex.height) >= 128 &&
                                    t.tex.target != kTarget3D && t.tex.target != kTarget1D && t.tex.target != kTarget1DArray;
             if (blk > 4 && !world_art) blk = 4;
+            if (img.bc_to == BcTo::Astc && FastAstc(t.tex.format)) blk = 4;  // the rewrite is 4x4 only
             img.astc_block = blk;
             if (blk != AstcBlock()) {
                 const VkFormat bf = ConvertedFormat(t.tex.format, img.bc_to, blk);
@@ -4392,9 +4454,7 @@ private:
         const bool mutable_fmt = img.twin != VK_FORMAT_UNDEFINED && (!lean_images_ || mutable_addrs_.count(t.addr));
         if (!AllocImage(img, storage, mutable_fmt, &img.image, &img.memory)) return nullptr;
         img.serial = ++image_serial_;
-        if (images_created_++ < 48)
-            LOGI(kTag, "image %dx%d%s NVN format %d (target %d, %d levels, %d layers) -> Vulkan format %d", img.width,
-                 img.height, img.depth > 1 ? "x3D" : "", img.nvn_format, img.target, img.levels, img.layers, vf);
+        images_created_++;
         img.uid = ++image_uids_;
         return &(images_[t.addr] = img);
     }
@@ -4490,6 +4550,7 @@ private:
         uint64_t key;  // ETC2 / ASTC cache key (0: not cached)
         int astc;      // ASTC block size (4, 6, 8) when `to` is ASTC
         uint64_t tag = 0;  // second hash of the source blocks, for the texture disk cache (0: not stored on disk)
+        bool fast = false;  // Fast ASTC: BC1 / BC3 rewritten block for block (BC3 blocks with varying alpha encoded)
     };
     struct BcTask {
         uint32_t job;
@@ -4510,8 +4571,9 @@ private:
     double bc_disk_ms_ = 0;      // time those reads took (they run on the render thread)
 
     // BC1 to ASTC 4x4: a block-for-block rewrite (TranscodeBc1ToAstc4x4) about as fast as a plain decode, so it is
-    // neither cached (memory or disk) nor deferred to the background with a quick preview.
-    static bool DirectBc1(const BcJob& j) { return j.kind == BcKind::BC1 && j.to == BcTo::Astc && AstcBlockDim(j.astc) == 4; }
+    // neither cached (memory or disk) nor deferred to the background with a quick preview. BC3 (Fast ASTC) is
+    // cached: its blocks with varying alpha go through the encoder.
+    static bool DirectBc1(const BcJob& j) { return j.fast && j.kind == BcKind::BC1; }
     // Converts rows [k.row0, k.row0 + k.rows) of one slice of job `j` (quick: the preview encode).
     static void ConvertTask(const BcJob& j, const BcTask& k, bool quick) {
         thread_local std::vector<uint8_t> rgba;
@@ -4540,6 +4602,14 @@ private:
                 if (DirectBc1(j)) {  // BC1 at 4x4: rewritten block for block
                     TranscodeBc1ToAstc4x4(out + size_t(k.row0) * size_t(bxn) * 16, blocks, j.bx, bxn, (hh + 3) / 4,
                                           j.punch);
+                    break;
+                }
+                if (j.fast && j.kind == BcKind::BC3) {  // BC3 at 4x4: rewritten where the alpha is one level
+                    const int rows = (hh + 3) / 4;
+                    const size_t enc = TranscodeBc3ToAstc4x4(out + size_t(k.row0) * size_t(bxn) * 16, blocks, j.bx,
+                                                             bxn, rows, quick);
+                    g_bc3_encoded.fetch_add(enc, std::memory_order_relaxed);
+                    g_bc3_rewritten.fetch_add(size_t(bxn) * size_t(rows) - enc, std::memory_order_relaxed);
                     break;
                 }
                 rgba.resize(size_t(j.w) * size_t(hh) * 4);
@@ -4844,6 +4914,44 @@ private:
         if (StreamRemaining() < needed + 1024) Flush();
         std::vector<VkBufferImageCopy> regions;
         const uint8_t* base = reinterpret_cast<const uint8_t*>(t.addr);
+        // Button icons: the game's icon atlas, recognised by its size and content, comes from the chosen set.
+        if (t.tex.format == kIconAtlasFormat && t.tex.width == kIconAtlasSize && t.tex.height == kIconAtlasSize &&
+            t.tex.levels == kIconAtlasLevels && layout.total == kIconAtlasBytes && !layout.linear) {
+            if (!img.icon_atlas && WordHash(base, layout.total) == kIconAtlasHash) {
+                img.icon_atlas = true;
+                LOGI(kTag, "button icons: the game's icon atlas @%llx", (unsigned long long)t.addr);
+            }
+            if (img.icon_atlas) {
+                std::shared_ptr<const std::vector<uint8_t>> icons;
+                {
+                    std::lock_guard<std::mutex> lock(g_icons_mu);
+                    icons = g_icons;
+                }
+                img.icon_gen = g_icons_gen.load(std::memory_order_relaxed);
+                // The set is a patch (tools/button_icons): "DSRI", version, the atlas hash it is for, the entry
+                // count, then (offset, 16-byte BC3 block) each, laid over the game's own atlas from game memory.
+                uint32_t version = 0, count = 0;
+                uint64_t for_hash = 0;
+                if (icons && icons->size() >= 20 && !memcmp(icons->data(), "DSRI", 4)) {
+                    memcpy(&version, icons->data() + 4, 4);
+                    memcpy(&for_hash, icons->data() + 8, 8);
+                    memcpy(&count, icons->data() + 16, 4);
+                }
+                if (version == 1 && for_hash == kIconAtlasHash && icons->size() >= 20 + size_t(count) * 20) {
+                    icons_buf_.assign(base, base + kIconAtlasBytes);  // read by FinishUploads later in this list
+                    const uint8_t* e = icons->data() + 20;
+                    for (uint32_t i = 0; i < count; i++, e += 20) {
+                        uint32_t off;
+                        memcpy(&off, e, 4);
+                        if (off + 16 <= kIconAtlasBytes) memcpy(icons_buf_.data() + off, e + 4, 16);
+                    }
+                    base = icons_buf_.data();
+                } else if (icons) {
+                    LogOnce("icons_bad", "button icons: the set does not fit this atlas (version %u): the game's own",
+                            version);
+                }
+            }
+        }
         if (img.bc != BcKind::None) {  // room for every level's deswizzled blocks (converted after the loop)
             size_t scratch = 0;
             for (int layer = 0; layer < img.layers; layer++)
@@ -4875,6 +4983,7 @@ private:
                     BcJob job{img.bc, img.bc_to, EtcHasPunchThrough(img.nvn_format), blocks,
                               int(l.row_bytes / std::max(1, fi.bytes_per_block)), int(l.rows), w, h, l.depth,
                               stream_ptr_ + off, out_bytes, 0, img.astc_block};
+                    job.fast = img.bc_to == BcTo::Astc && img.astc_block == 4 && FastAstc(img.nvn_format);
                     bool cached = false;
                     if (img.bc_to != BcTo::Decoded && !DirectBc1(job)) {
                         job.key = HashStep(Fnv(blocks, n), uint64_t(img.nvn_format) << 48 ^ uint64_t(w) << 24 ^
@@ -4928,7 +5037,8 @@ private:
         if (img.bc_to != BcTo::Decoded && !bc_jobs_.empty() && !capture_active_) {
             size_t texels = 0;
             for (const BcJob& j : bc_jobs_)
-                if (!DirectBc1(j)) texels += size_t(j.w) * size_t(j.h) * size_t(j.depth);
+                if (!DirectBc1(j))  // Fast ASTC BC3: mostly rewritten, so it counts a quarter
+                    texels += size_t(j.w) * size_t(j.h) * size_t(j.depth) / (j.fast ? 4 : 1);
             if (texels >= kBgTexels) {
                 DeferBcJobs(img, regions);
                 deferred = true;
@@ -4942,18 +5052,6 @@ private:
         });
         img.written = true;
         uploads_++;
-        if (img.width == 256 && img.height == 1 && fi.bytes_per_block == 16 && GuestRangeValid(t.addr, 4096)) {
-            // Diagnostics (brightness): the final pass's colour lookup table.
-            const float* lut = reinterpret_cast<const float*>(t.addr);
-            static int logged = 0;
-            if (logged++ < 40)
-                LOGI(kTag, "lookup table 256x1 @%llx uploaded: [0] %.4f %.4f %.4f | [64] %.4f | [128] %.4f | [255] %.4f %.4f %.4f",
-                     (unsigned long long)t.addr, lut[0], lut[1], lut[2], lut[64 * 4], lut[128 * 4], lut[255 * 4],
-                     lut[255 * 4 + 1], lut[255 * 4 + 2]);
-        }
-        if (uploads_ <= 24)
-            LOGI(kTag, "uploaded texture %dx%d format %d (%d levels, %d layers, %zu bytes)", img.width, img.height,
-                 img.nvn_format, img.levels, img.layers, needed);
     }
 
     // The Vulkan format a view with NVN format `view_nvn` uses on `img` (UNDEFINED: the image's own).
@@ -5736,21 +5834,18 @@ private:
                 const TextureLayout layout = ComputeLayout(rb.tex);
                 if (layout.levels.empty() || !GuestRangeValid(rb.dst, layout.levels[0].offset + layout.levels[0].size))
                     continue;
+                if (const size_t fixed = SanitizeFloatTexels(sl.ptr + rb.off, rb.row * rb.rows, rb.vk_format)) {
+                    writeback_sanitized_ += fixed;
+                    if (writeback_sanitize_logged_.size() < 32 && writeback_sanitize_logged_.insert(rb.dst).second)
+                        LOGW(kTag, "auto-exposure write-back: %zu of %zu texels were NaN, infinite or past +-65504 in a "
+                             "%zux%zu image (Vulkan format %d) @%llx: made finite before the game reads them (#149)",
+                             fixed, rb.row * rb.rows / std::max<size_t>(1, rb.texel_bytes), rb.row / std::max<size_t>(1, rb.texel_bytes),
+                             rb.rows, int(rb.vk_format), (unsigned long long)rb.dst);
+                }
                 WriteLevelRegion(reinterpret_cast<uint8_t*>(rb.dst) + layout.levels[0].offset, layout.levels[0],
                                  layout.linear, 0, 0, 0, uint32_t(rb.row), uint32_t(rb.rows), 1, sl.ptr + rb.off, rb.row,
                                  rb.row * rb.rows);
                 rt_writebacks_++;
-                if (rb.tex.format == 10 && rb.row * rb.rows <= 4096) {  // R32F luminance / exposure (diagnostics)
-                    static std::chrono::steady_clock::time_point last;
-                    static std::set<uint64_t> seen;
-                    const auto now = std::chrono::steady_clock::now();
-                    if (seen.insert(rb.dst).second || now - last > std::chrono::seconds(10)) {
-                        last = now;
-                        const float* f = reinterpret_cast<const float*>(sl.ptr + rb.off);
-                        LOGI(kTag, "written back %zux%zu R32F @%llx: texel 0 = %.4f, texel 1 = %.4f",
-                             rb.row / 4, rb.rows, (unsigned long long)rb.dst, f[0], f[1]);
-                    }
-                }
                 continue;
             }
             const size_t span = rb.dst_image_stride * (rb.depth - 1) + rb.dst_stride * (rb.rows - 1) + rb.row;
@@ -6157,10 +6252,35 @@ private:
 
     void CopyImage(Image& src, const CopyRegion& sr, Image& dst, const CopyRegion& dr, int flags) {
         if (IsDepthFormat(src.nvn_format) != IsDepthFormat(dst.nvn_format)) return;
+        if (&src != &dst && SharpActive(src) && !SharpActive(dst)) SharpResolveBack(src);  // the copy reads src as drawn
         SharpWritten(&dst);
         auto clampw = [](int v, int def) { return v > 0 ? v : def; };
         int sw = clampw(sr.width, src.width), sh = clampw(sr.height, src.height);
         int dw = clampw(dr.width, dst.width), dh = clampw(dr.height, dst.height);
+        // Regions are kept inside their images. A region past an image's edge is invalid in Vulkan; some drivers
+        // ignore the outside part, Mali's faulted. Galaxy A15 (Mali-G57, 12-03 logs 01:16:26 and 12:55:02): a
+        // 936x432 copy between two images 8 KB apart in game memory (the 16x16 light-adaptation textures' place)
+        // came 22 and 64 ms before a lost GPU.
+        const CopyRegion sr0 = sr, dr0 = dr;
+        CopyRegion s2 = sr, d2 = dr;
+        auto inside = [](CopyRegion& r, int& w, int& h, int iw, int ih) {
+            const int x0 = std::clamp(r.x, 0, iw), y0 = std::clamp(r.y, 0, ih);
+            const int x1 = std::clamp(r.x + w, 0, iw), y1 = std::clamp(r.y + h, 0, ih);
+            const bool changed = x0 != r.x || y0 != r.y || x1 - x0 != w || y1 - y0 != h;
+            r.x = x0;
+            r.y = y0;
+            w = x1 - x0;
+            h = y1 - y0;
+            return changed;
+        };
+        const int sw0 = sw, sh0 = sh, dw0 = dw, dh0 = dh;
+        const bool clipped = inside(s2, sw, sh, src.width, src.height) | inside(d2, dw, dh, dst.width, dst.height);
+        if (clipped && copies_clipped_++ < 8)
+            LOGW(kTag, "copy region outside its image, kept inside: %dx%d at %d,%d of a %dx%d image (format %d, @%llx) "
+                       "-> %dx%d at %d,%d of a %dx%d image (format %d, @%llx)",
+                 sw0, sh0, sr0.x, sr0.y, src.width, src.height, src.nvn_format, (unsigned long long)src.addr, dw0, dh0,
+                 dr0.x, dr0.y, dst.width, dst.height, dst.nvn_format, (unsigned long long)dst.addr);
+        if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
         Transition(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         Transition(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         const bool can_blit = (src.features & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
@@ -6169,11 +6289,11 @@ private:
         if (can_blit) {
             VkImageBlit b{};
             b.srcSubresource = {src.aspect, 0, 0, 1};
-            b.srcOffsets[0] = {sr.x, sr.y, 0};
-            b.srcOffsets[1] = {sr.x + sw, sr.y + sh, 1};
+            b.srcOffsets[0] = {s2.x, s2.y, 0};
+            b.srcOffsets[1] = {s2.x + sw, s2.y + sh, 1};
             b.dstSubresource = {dst.aspect, 0, 0, 1};
-            b.dstOffsets[0] = {dr.x, dr.y, 0};
-            b.dstOffsets[1] = {dr.x + dw, dr.y + dh, 1};
+            b.dstOffsets[0] = {d2.x, d2.y, 0};
+            b.dstOffsets[1] = {d2.x + dw, d2.y + dh, 1};
             if (flags & 0x8) std::swap(b.dstOffsets[0].y, b.dstOffsets[1].y);  // MIRROR_Y
             if (flags & 0x4) std::swap(b.dstOffsets[0].x, b.dstOffsets[1].x);  // MIRROR_X
             VkFilter filter = ((flags & 0x1) && !IsDepthFormat(src.nvn_format) &&
@@ -6187,9 +6307,9 @@ private:
         } else if (src.vk_format == dst.vk_format && sw == dw && sh == dh) {
             VkImageCopy c{};
             c.srcSubresource = {src.aspect, 0, 0, 1};
-            c.srcOffset = {sr.x, sr.y, 0};
+            c.srcOffset = {s2.x, s2.y, 0};
             c.dstSubresource = {dst.aspect, 0, 0, 1};
-            c.dstOffset = {dr.x, dr.y, 0};
+            c.dstOffset = {d2.x, d2.y, 0};
             c.extent = {uint32_t(sw), uint32_t(sh), 1};
             Rec([c, si = src.image, di = dst.image](VkCommandBuffer cb) {
                 vkCmdCopyImage(cb, si, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, di, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
@@ -6254,6 +6374,27 @@ private:
     // The game's tone-mapping pixel shader (its code hash): its exposure constant is scaled by the `exposure`
     // setting.
     static constexpr uint64_t kToneMapShaderHash = 0x9ea3c1ced6b87f4cull;
+    // The bloom bright pass (reads the previous frame's 320x180 downsample, keeps what is above a threshold).
+    static constexpr uint64_t kBrightPassShaderHash = 0xf503d9c09783ac14ull;
+    void LogPostFxConstants(bool tone_map, uint32_t n, const uint8_t* src, size_t size, float exposure) {
+        const size_t first = tone_map ? 48 : 0, end = std::min<size_t>(size / 16, tone_map ? 64 : 32);
+        std::string line;
+        char d[112];
+        for (size_t v = first; v < end; v++) {
+            float f[4];
+            memcpy(f, src + v * 16, sizeof(f));
+            snprintf(d, sizeof(d), " [%zu] %g %g %g %g", v, f[0], f[1], f[2], f[3]);
+            line += d;
+        }
+        LOGI(kTag, "capture %s (pass %u): fs c%u (%zu B):%s", tone_map ? "tone map" : "bloom bright pass", capture_pass_, n,
+             size, line.empty() ? " none" : line.c_str());
+        if (tone_map && n == 3 && size >= 56 * 16 + 12) {
+            float e;
+            memcpy(&e, src + 56 * 16 + 8, sizeof(e));
+            LOGI(kTag, "capture tone map: exposure %g from the game (c3[56].z), exposure setting %.2f, %g used", e,
+                 exposure, e * exposure);
+        }
+    }
     uint64_t readbacks_done_ = 0, readbacks_recorded_ = 0, rt_writebacks_ = 0, reports_done_ = 0;
     // Small render targets (luminance / exposure textures) are copied back to game memory after each list, in
     // the texture's own layout: on Switch the CPU can read what the GPU rendered straight from memory, and the
@@ -6261,7 +6402,52 @@ private:
     static constexpr size_t kWritebackTexels = 64 * 64;
     std::unordered_set<Image*> small_rts_;
     std::unordered_set<uint64_t> copy_kinds_;  // copies logged (CopyImage)
+    int copies_clipped_ = 0;
     uint64_t image_uids_ = 0, stale_writebacks_ = 0;
+    std::vector<uint8_t> icons_buf_;  // the game's icon atlas with the chosen set laid over it (Upload)
+    // The game's exposure (tone map fs c3[56].z) seen in the last 10 s, and write-back texels made finite.
+    float exposure_last_ = 0, exposure_min_ = 0, exposure_max_ = 0;
+    uint64_t exposure_seen_ = 0, exposure_bad_ = 0, writeback_sanitized_ = 0;
+    std::unordered_set<uint64_t> writeback_sanitize_logged_;
+    // Float write-backs (luminance / exposure targets, #149): a NaN or infinity copied into game memory can latch in
+    // the game's auto-exposure state (kept through resting and area loads: the world stays nearly black until a
+    // restart). Non-finite texels become 0 (NaN) or +-65504 (infinity), and values past +-65504 are clamped there.
+    // Returns how many texels were changed.
+    static size_t SanitizeFloatTexels(uint8_t* data, size_t bytes, VkFormat f) {
+        auto fix32 = [](float& v) {
+            if (std::isfinite(v) && v <= 65504.0f && v >= -65504.0f) return false;
+            v = std::isnan(v) ? 0.0f : (v > 0 ? 65504.0f : -65504.0f);
+            return true;
+        };
+        size_t n = 0;
+        switch (f) {
+            case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32B32A32_SFLOAT:
+                for (size_t i = 0; i + 4 <= bytes; i += 4) {
+                    float v;
+                    memcpy(&v, data + i, 4);
+                    if (fix32(v)) {
+                        memcpy(data + i, &v, 4);
+                        n++;
+                    }
+                }
+                break;
+            case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R16G16B16A16_SFLOAT:
+                for (size_t i = 0; i + 2 <= bytes; i += 2) {
+                    uint16_t h;
+                    memcpy(&h, data + i, 2);
+                    if ((h & 0x7C00) == 0x7C00) {  // infinity or NaN: exponent all ones
+                        const bool nan = (h & 0x3FF) != 0;
+                        h = nan ? 0 : uint16_t((h & 0x8000) | 0x7BFF);  // 0, or +-65504
+                        memcpy(data + i, &h, 2);
+                        n++;
+                    }
+                }
+                break;
+            default:
+                break;
+        }
+        return n;
+    }
     void WriteBackSmallTargets() {
         if (small_rts_.empty()) return;
         for (Image* img : small_rts_) {
@@ -6287,6 +6473,8 @@ private:
             rb.texture = true;
             rb.tex = img->tex;
             rb.image_uid = img->uid;
+            rb.vk_format = img->vk_format;
+            rb.texel_bytes = fi.bytes_per_block;
             slots_[slot_].readbacks.push_back(rb);
         }
         small_rts_.clear();
@@ -7511,16 +7699,29 @@ private:
         // ---- skip_hidden (experimental; from PR #47): world draws that covered no pixel lately are left out ----------
         uint64_t occ_key = 0;
         bool occ_query = false;
-        if (dsr::GetRuntime().config.skip_hidden && !capture_active_ && OccCandidate(p, colors, depth, shader_depth_test) &&
-            OccKey(p, vin, uint32_t(depth->width), &occ_key)) {
-            occ_judged_++;
-            if (!colors.empty() && colors[0] && occ_cam_frame_ != occ_frame_) OccCamera();
-            const int act = OccDecide(occ_key);
-            if (act == 2) {
-                occ_skipped_++;
-                return;
+        if (dsr::GetRuntime().config.skip_hidden && !capture_active_ && OccCandidate(p, colors, depth, shader_depth_test)) {
+            bool any_color = false;
+            for (Image* c : colors) any_color |= c != nullptr;
+            const bool colour_writes = any_color && (st_.channel.mask & 0xF) != 0;
+            if (!colour_writes) {
+                // Depth-only (pre-pass) draws get no query and are always drawn: one check per object (their
+                // checks cost most on Adreno: the depth-only pass took 8-14 ms with them, 2-5 ms without). Leaving
+                // them out with their colour twin flickered (bb6d8a6, log dsr_20261208_235425): when the colour
+                // draw went ahead after all (a result arriving between the passes, or two meshes sharing index
+                // data), its depth was missing for what came before it and for the depth copies effects read.
+                // The camera, from the first world draw (the pre-pass comes before the colour pass; not a square
+                // shadow map, whose camera is the light's).
+                if (depth->width != depth->height && occ_cam_frame_ != occ_frame_) OccCamera();
+            } else if (OccKey(p, vin, uint32_t(depth->width), &occ_key)) {
+                occ_judged_++;
+                if (!colors.empty() && colors[0] && occ_cam_frame_ != occ_frame_) OccCamera();
+                const int act = OccDecide(occ_key, false);
+                if (act == 2) {
+                    occ_skipped_++;
+                    return;
+                }
+                occ_query = act == 1;
             }
-            occ_query = act == 1;
         }
 
         Begin();
@@ -7538,13 +7739,39 @@ private:
         // (DynamicState below). A draw that needs the image's depth / stencil buffer (render size) cannot: the image
         // then goes on at its own size this frame (its sharp image is dropped).
         Image* sharp_src = nullptr;
+        // When the HUD may start in a render-size image: after the last draw that needed its depth / stencil buffer
+        // in the previous frame, if a draw like that came after the HUD had started there (a 2D effect taken for
+        // the HUD: fire, fog walls, the bonfire rest screen draw some). Learnt again every frame.
+        bool hud_may_start = true;
+        if ((sharp_w_ || fxaa_in_place_) && !colors.empty() && colors[0] && colors[0]->width == sharp_rw_ &&
+            colors[0]->height == sharp_rh_) {
+            HudStart& hs = hud_start_[colors[0]->serial];
+            hs.seen = true;
+            hs.draws++;
+            if (depth && (st_.depth.depth_test || st_.depth.depth_write || st_.depth.stencil_test)) {
+                hs.last_depth = hs.draws;
+                if (hs.started) hs.conflict = true;
+            }
+            hud_may_start = !hs.prev_conflict || hs.draws > hs.prev_last_depth;
+        }
+        // FXAA in place (fxaa_in_place_): at the first HUD draw into a frame-size image, once a frame.
+        if (fxaa_in_place_ && !fxaa_done_ && hud_may_start && !colors.empty() && colors[0] &&
+            colors[0]->width == sharp_rw_ && colors[0]->height == sharp_rh_ && colors[0]->type == VK_IMAGE_TYPE_2D &&
+            (st_.color.blend_enable & 1) &&
+            !(depth && (st_.depth.depth_test || st_.depth.depth_write || st_.depth.stencil_test))) {
+            float sx, sy;
+            if (Projection2D(&sx, &sy) && std::fabs(sx - 2.0f / 1280.0f) < 1e-6f && std::fabs(sy + 2.0f / 720.0f) < 1e-6f) {
+                hud_start_[colors[0]->serial].started = true;
+                FxaaInPlace(*colors[0]);
+            }
+        }
         if (!adaptive_low_ && sharp_w_ && !colors.empty() && colors[0] && colors[0]->width == sharp_rw_ &&
             colors[0]->height == sharp_rh_ && colors[0]->type == VK_IMAGE_TYPE_2D) {
             bool only = true;
             for (size_t i = 1; i < colors.size(); i++) only = only && !colors[i];
             const bool active = SharpActive(*colors[0]) != nullptr;
             const char* why = active ? "in use" : nullptr;
-            if (!why && only && (st_.color.blend_enable & 1)) {
+            if (!why && only && (st_.color.blend_enable & 1) && hud_may_start) {
                 float sx, sy;
                 if (Projection2D(&sx, &sy) && std::fabs(sx - 2.0f / 1280.0f) < 1e-6f && std::fabs(sy + 2.0f / 720.0f) < 1e-6f)
                     why = "a HUD draw";
@@ -7560,15 +7787,18 @@ private:
             const bool needs_depth = depth && (st_.depth.depth_test || st_.depth.depth_write || st_.depth.stencil_test);
             if (why && (!only || needs_depth)) {
                 if (active) {
-                    SharpWritten(colors[0]);
+                    // What went into the sharp image so far comes back into the game's image (shrunk), so nothing
+                    // drawn there is lost; the image goes on at its own size this frame.
+                    SharpResolveBack(*colors[0]);
                     sharp_dropped_++;
-                    LogOnce("sharp_drop", "sharp_hud: a draw into image %llu after its HUD started needs %s: it goes on at "
-                            "its own size this frame", (unsigned long long)colors[0]->serial,
+                    LogOnce("sharp_drop", "sharp_hud: a draw into image %llu after its HUD started needs %s: the sharp "
+                            "image is copied back and the frame goes on at its own size", (unsigned long long)colors[0]->serial,
                             only ? "the depth / stencil buffer" : "more render targets");
                 }
             } else if (why) {
                 // The final copy overwrites its target: what is there is only enlarged, without FXAA / FSR.
                 if (Image* sh = SharpStart(*colors[0], why[2] == 'H')) {
+                    hud_start_[colors[0]->serial].started = true;
                     if (!active && sharp_diag_ < 16 &&
                         sharp_diag_keys_.insert(std::to_string(colors[0]->serial) + why).second) {
                         sharp_diag_++;
@@ -7816,6 +8046,20 @@ private:
                     const float exposure = dsr::GetRuntime().config.exposure;
                     const bool scale_exposure = exposure != 1.0f && stage == 1 && n == 3 &&
                                                 code.hash == kToneMapShaderHash && size >= 56 * 16 + 12;
+                    // The game's own exposure, for the 10 s stats line (#149: the world going nearly black until a
+                    // restart, the auto exposure collapsed?).
+                    if (stage == 1 && n == 3 && code.hash == kToneMapShaderHash && size >= 56 * 16 + 12) {
+                        float ge;
+                        memcpy(&ge, reinterpret_cast<const uint8_t*>(src) + 56 * 16 + 8, 4);
+                        if (!std::isfinite(ge)) {
+                            exposure_bad_++;
+                        } else {
+                            if (exposure_seen_ == 0 || ge < exposure_min_) exposure_min_ = ge;
+                            if (exposure_seen_ == 0 || ge > exposure_max_) exposure_max_ = ge;
+                            exposure_seen_++;
+                        }
+                        exposure_last_ = ge;
+                    }
                     if (scale_exposure) {
                         off = StreamAlloc(padded, ubo_align);
                         if (off != VK_WHOLE_SIZE) {
@@ -7836,6 +8080,12 @@ private:
                         }
                     }
                     if (off != VK_WHOLE_SIZE) bi = {stream_, off, padded};
+                    // Frame captures (brightness reports, #138: Crystal Cave too bright): the tone-mapping pass's
+                    // constants around its exposure (fs c3[48..63]) and the bloom bright pass's constants, as vec4s,
+                    // each in a line of its own, plus the exposure the game set and the one used.
+                    if (capture_active_ && stage == 1 && n >= kCbufBase &&
+                        (code.hash == kToneMapShaderHash || code.hash == kBrightPassShaderHash))
+                        LogPostFxConstants(code.hash == kToneMapShaderHash, n, src, size, exposure);
                 } else {
                     MissingUniform(stage, n);
                 }
@@ -8088,7 +8338,6 @@ private:
 
         Phase(5);
         // ---- queue the draw: the recorder thread builds its descriptor sets and records it --------------------
-        LogOneShotDraw(p, colors, depth);
         first_draw_ = {&p, fs, modes, depth != nullptr, shader_depth_test};
         const bool rendering_ok = EnsureRendering(colors, depth, &extent);
         first_draw_ = {};
@@ -8399,6 +8648,19 @@ private:
         }
         drawn_++;
         pass_draws_++;
+        if (prof_state_ == kProfRecording && prof_count_ > 0) {
+            // GPU time by pass: the interval's biggest draw (vertices x instances), named in the log line.
+            const uint32_t k = prof_count_ - 1;
+            const uint64_t verts = uint64_t(std::max(0, p.count)) * uint64_t(std::max(1, p.instances));
+            if (verts >= prof_big_[k].verts) {
+                prof_big_[k].verts = verts;
+                prof_big_[k].count = uint32_t(std::max(0, p.count));
+                prof_big_[k].instances = uint32_t(std::max(1, p.instances));
+                prof_big_[k].vs = st_.program[0] ? st_.program[0]->hash : 0;
+                prof_big_[k].fs = st_.program[1] ? st_.program[1]->hash : 0;
+                prof_big_[k].indexed = p.index_type >= 0;
+            }
+        }
         if (st_.program[1]) {
             pass_fs_hash_ = st_.program[1]->hash;
             pass_fs_addr_ = st_.program[1]->address;
@@ -8792,25 +9054,6 @@ private:
     // (it appears a frame or two later), not for something drawn once into a texture the game keeps (the player's
     // face is drawn into its texture when a character loads: skipped, the texture kept garbage). A draw into a
     // target that was not drawn into in the last 2 lists waits for its pipeline.
-    // Diagnostics (face texture): draws into small colour targets (up to 256x256) not drawn in the last 2 lists
-    // are logged (the first 60 targets). (They were also written back to game memory after the list, for frame
-    // captures. Those targets' memory is often reused for streamed textures: a write-back landing after that
-    // overwrote textures of the new area. Only the 64x64 exposure targets are written back now.)
-    std::unordered_set<uint64_t> one_shot_logged_;
-    void LogOneShotDraw(const DrawParams& p, const std::vector<Image*>& colors, const Image* depth) {
-        for (size_t i = 0; i < colors.size(); i++) {
-            Image* c = colors[i];
-            if (!c || c->attached_list + 2 >= list_counter_ || size_t(c->width) * c->height > 256 * 256) continue;
-            if (one_shot_logged_.size() >= 60 || !one_shot_logged_.insert(c->addr ^ list_counter_ << 40).second) continue;
-            const uint64_t vsh = st_.program[0] ? st_.program[0]->hash : 0, fsh = st_.program[1] ? st_.program[1]->hash : 0;
-            LOGI(kTag, "draw into a texture not drawn recently: rt%zu fmt %d %dx%d @%llx (%s) | vs %016llx fs %016llx | "
-                 "%s count %u, %u instances | blend %u mask %08x | depth %s, test %d write %d | %d targets",
-                 i, c->nvn_format, c->width, c->height, (unsigned long long)c->addr, c->written ? "drawn before" : "new",
-                 (unsigned long long)vsh, (unsigned long long)fsh, p.index_type >= 0 ? "indexed" : "arrays", p.count,
-                 p.instances, st_.color.blend_enable, st_.channel.mask, depth ? "yes" : "no", st_.depth.depth_test,
-                 st_.depth.depth_write, st_.num_rt);
-        }
-    }
     VkPipeline WaitForOneShot(const std::vector<Image*>& colors, const Image* depth) {
         bool one_shot = false;
         for (const Image* c : colors)
@@ -9030,10 +9273,6 @@ private:
             pipelines_[key] = pipeline;
             if (pipeline) pipelines_fast_.Insert(fk.h, pipeline);
         }
-        if (pipeline && pipelines_.size() <= 8)
-            LOGI(kTag, "pipeline %zu: %zu attributes, %zu targets, depth format %d, topology %d, blend %s",
-                 pipelines_.size(), vin.attributes.size(), color_formats.size(), int(depth_format), int(topology),
-                 (st_.color.blend_enable & 1) ? "on" : "off");
         return pipeline;
     }
 
@@ -9737,13 +9976,6 @@ private:
             LOGW(kTag, "%s shader reads c[%u] but nothing is bound there (zeros used)", stage ? "pixel" : "vertex", n);
     }
 
-    void LogUniformBind(int stage, int index, const BufferRange& r) {
-        const uint64_t bit = 1ull << ((stage & 1) * 32 + (index & 31));  // called for every bind: no strings
-        if (ubo_binds_seen_ & bit) return;
-        ubo_binds_seen_ |= bit;
-        LOGI(kTag, "uniform buffer bound: stage %d index %d (%llu bytes)", stage, index, (unsigned long long)r.size);
-    }
-    uint64_t ubo_binds_seen_ = 0;
 
     void ReportDraws() {
         auto now = std::chrono::steady_clock::now();
@@ -9832,6 +10064,10 @@ private:
             LOGI(kTag, "BC textures converted on the CPU: %llu levels in %.0f ms, %llu from the memory cache (%.0f MB)",
                  (unsigned long long)bc_converted_levels_, bc_convert_ms_, (unsigned long long)bc_cache_hits_,
                  etc_cache_bytes_ / 1048576.0);
+            const uint64_t rw = g_bc3_rewritten.exchange(0), en = g_bc3_encoded.exchange(0);
+            if (rw || en)
+                LOGI(kTag, "Fast ASTC BC3 blocks: %llu rewritten (one alpha level), %llu encoded (alpha varies: %.1f%%)",
+                     (unsigned long long)rw, (unsigned long long)en, 100.0 * double(en) / double(rw + en));
             if (TexDiskCache::Get().Enabled()) {
                 const TexDiskCache::Stats ds = TexDiskCache::Get().GetStats();
                 LOGI(kTag, "texture disk cache: %llu levels read back in %.0f ms; on disk %llu levels, %.0f MB "
@@ -9928,9 +10164,10 @@ private:
         stat_lists_ = list_counter_;
         if (sharp_w_)
             LOGI(kTag, "sharp_hud: last 10 s: %llu draws into the sharp image, %llu frames enlarged again after a clear / "
-                 "copy, %llu frames shown without (a later draw needed the frame's depth buffer)",
-                 (unsigned long long)sharp_draws_, (unsigned long long)sharp_restarts_, (unsigned long long)sharp_dropped_);
-        sharp_draws_ = sharp_restarts_ = sharp_dropped_ = 0;
+                 "copy, %llu copied back for a draw needing the depth buffer, %llu copied back in all",
+                 (unsigned long long)sharp_draws_, (unsigned long long)sharp_restarts_, (unsigned long long)sharp_dropped_,
+                 (unsigned long long)sharp_resolved_);
+        sharp_draws_ = sharp_restarts_ = sharp_dropped_ = sharp_resolved_ = 0;
         if (dsr::hud::Active()) {
             LOGI(kTag, "hud layout: last 10 s: %llu draws moved (zones tl %llu, tr %llu, bl %llu, br %llu, bc %llu seen); "
                  "%llu markers on the 3D world (lock-on, enemy bars) left in place (%llu kept at the HUD's scale)",
@@ -9961,12 +10198,14 @@ private:
         prepass_skipped_ = prepass_converted_ = prepass_unmatched_ = prepass_kept_ = 0;
         if (dsr::GetRuntime().config.skip_hidden)
             LOGI(kTag, "skip_hidden %s: %llu draws judged, %llu left out, %llu drawn with a visibility query (%llu of them "
-                 "hidden ones while the camera moved), %llu kept until their retest's result, %llu came back into view, "
-                 "%zu draws tracked (last 10 s)", dsr::GetRuntime().config.skip_hidden == 1 ? "gentle" : "aggressive",
+                 "hidden ones while the camera turned fast), %llu kept until their retest's result, %llu came back into view, "
+                 "%zu draws tracked; %llu left out while the camera moved slowly (depth-only draws always drawn) (last 10 s)",
+                 dsr::GetRuntime().config.skip_hidden == 1 ? "gentle" : "aggressive",
                  (unsigned long long)occ_judged_, (unsigned long long)occ_skipped_, (unsigned long long)occ_queried_,
                  (unsigned long long)occ_moving_frames_, (unsigned long long)occ_kept_, (unsigned long long)occ_woke_,
-                 occ_state_.size());
+                 occ_state_.size(), (unsigned long long)occ_slow_left_);
         occ_judged_ = occ_skipped_ = occ_queried_ = occ_woke_ = occ_moving_frames_ = occ_kept_ = 0;
+        occ_slow_left_ = 0;
         prehash_used_ = prehash_inline_ = 0;
         if (geo_buf_) {
             LOGI(kTag, "geometry cache: %llu reused, %llu copied (%.1f MB), %llu volatile (streamed); segment %d of %d "
@@ -10085,6 +10324,15 @@ private:
                  (unsigned long long)reports_done_);
             rt_writebacks_ = reports_done_ = stale_writebacks_ = 0;
         }
+        if (exposure_seen_ || exposure_bad_) {
+            const float setting = dsr::GetRuntime().config.exposure;
+            LOGI(kTag, "exposure (tone map, last 10 s): the game set %g (min %g, max %g; %llu not finite), exposure setting "
+                 "%.2f, %g used; auto-exposure texels made finite before the game read them: %llu",
+                 exposure_last_, exposure_seen_ ? exposure_min_ : 0.0f, exposure_seen_ ? exposure_max_ : 0.0f,
+                 (unsigned long long)exposure_bad_, setting, exposure_last_ * setting,
+                 (unsigned long long)writeback_sanitized_);
+            exposure_seen_ = exposure_bad_ = writeback_sanitized_ = 0;
+        }
         LOGI(kTag, "descriptor sets: %llu reused from earlier frames, %zu kept, %llu resets", (unsigned long long)persist_hits_,
              persist_cache_.size(), (unsigned long long)persist_resets_);
         if (list_b2b_copies_ || list_updates_) {
@@ -10128,30 +10376,6 @@ private:
         fast_draws_ = 0;
         exec_ms_ = wait_ms_ = 0;
         upload_bytes_ = upload_hits_ = 0;
-    }
-
-    void LogTargets(const std::vector<TexRef>& rts, int num_rt) {
-        if (target_sets_logged_ >= 24 || list_counter_ > 2000) return;
-        uint64_t key = 1469598103934665603ull;
-        bool any = false;
-        for (size_t i = 0; i < rts.size(); i++) {
-            const TexRef& t = rts[i];
-            if (!t.valid) continue;
-            any = true;
-            key = (key ^ (t.addr + uint64_t(t.tex.format) * 7919 + i)) * 1099511628211ull;
-        }
-        if (!any || !logged_targets_.insert(key).second) return;
-        std::string desc;
-        for (size_t i = 0; i < rts.size(); i++) {
-            const TexRef& t = rts[i];
-            if (!t.valid) continue;
-            char buf[64];
-            snprintf(buf, sizeof(buf), "%s%s%dx%d fmt %d", desc.empty() ? "" : ", ",
-                     int(i) == num_rt ? "depth " : "", t.tex.width, t.tex.height, t.tex.format);
-            desc += buf;
-        }
-        target_sets_logged_++;
-        LOGI(kTag, "render targets: %s", desc.c_str());
     }
 
     template <typename... A>
@@ -11665,7 +11889,14 @@ private:
         j.h = uint32_t(dst.height);
         j.push_size = push_words * 4;
         memcpy(j.push, push, push_words * 4);
+        // GPU time by pass: FXAA / FSR get an interval of their own (they run mid-frame, where the HUD starts).
+        static const char* const kPostNames[kPostKinds] = {"post: FXAA fast", "post: FXAA quality", "post: FSR 1 EASU",
+                                                           "post: FSR 1 RCAS"};
+        char plabel[96];
+        snprintf(plabel, sizeof(plabel), "%s %dx%d", kPostNames[kind], dst.width, dst.height);
+        ProfStamp(plabel);
         Rec([this, j](VkCommandBuffer cb) { RecordPostPass(cb, j); });
+        ProfStamp("between passes");
         dst.written = true;
         // The next user of `dst` either samples it (a layout change: Transition's barrier) or draws into it in the same
         // layout (the HUD), which needs a barrier first (BeginRendering).
@@ -11825,16 +12056,22 @@ private:
         *out = h;
         return true;
     }
-    // skip_hidden 1 (gentle, the default): what popped in while the camera turns was geometry at the screen's edges,
+    // skip_hidden 1 (gentle): what popped in while the camera turns was geometry at the screen's edges,
     // hidden only because it was off screen, whose retest came 3 frames later and its result 2 more. Now:
-    // - while the camera moves (its matrix, the first 64 bytes of a world draw's vertex constants, changed this
-    //   frame or in the last kOccStillFrames frames) nothing is left out: every draw is drawn, with a query;
+    // - while the camera turns fast (its matrix, the first 64 bytes of a world draw's vertex constants, changed by
+    //   more than kOccFastTurn this frame or in the last kOccStillFrames frames) nothing is left out: every draw is
+    //   drawn, with a query. Slower movement still leaves hidden draws out, retested every kOccSlowRetest frames
+    //   (it used to count as moving too: in play almost nothing was left out, OnePlus 6T logs);
     // - a draw needs kOccGentleTests empty results in a row (not 2) before it is left out;
     // - a retested draw stays drawn (without a query) until its result is in, so it never blinks in for a frame.
     // skip_hidden 2 (aggressive) is the first version: more saving, more pop-in.
     static constexpr uint8_t kOccGentleTests = 4;
     static constexpr uint32_t kOccGentleRetest = 4;
     static constexpr uint32_t kOccStillFrames = 8;
+    static constexpr float kOccFastTurn = 0.03f;
+    static constexpr uint32_t kOccSlowRetest = 2;
+    uint32_t occ_moved_frame_ = ~0u - 1000;  // frame the camera last moved at all
+    uint64_t occ_slow_left_ = 0;
     float occ_cam_[16] = {};
     uint32_t occ_cam_frame_ = ~0u;  // frame of the last camera sample
     uint32_t occ_still_ = 0;        // frames the camera has not moved
@@ -11846,38 +12083,58 @@ private:
         if (!c3.address || c3.size < 64 || !GuestRangeValid(c3.address, 64)) return;
         float m[16];
         memcpy(m, reinterpret_cast<const void*>(c3.address), sizeof(m));
-        bool moved = false;
-        for (int i = 0; i < 16 && !moved; i++) {
-            const float d = std::fabs(m[i] - occ_cam_[i]);
-            moved = !(d <= 1e-4f * std::max(1.0f, std::fabs(m[i])));  // (NaN counts as moved)
+        // How far it moved: the largest change of an element, relative to its size (at least 1). Above kOccFastTurn
+        // (about 1.7 degrees of turn a frame, 50 a second at 30 fps) it counts as a fast turn, when geometry comes in
+        // at the screen's edges: nothing is left out then. Slower movement still leaves hidden draws out.
+        float change = 0.0f;
+        for (int i = 0; i < 16; i++) {
+            const float d = std::fabs(m[i] - occ_cam_[i]) / std::max(1.0f, std::fabs(m[i]));
+            change = d == d ? std::max(change, d) : 1.0f;  // (NaN counts as a fast turn)
         }
         memcpy(occ_cam_, m, sizeof(m));
-        if (moved) occ_still_ = 0;
+        if (change > 1e-4f) occ_moved_frame_ = occ_frame_;
+        if (change > kOccFastTurn) occ_still_ = 0;
     }
-    // 0: draw, 1: draw with a query, 2: leave out.
-    int OccDecide(uint64_t key) {
-        if (occ_state_.size() > 40000) occ_state_.clear();  // keys that never repeat: start over
-        OccState& s = occ_state_[key];
-        s.last_seen = occ_frame_;
+    // 0: draw, 1: draw with a query, 2: leave out. `peek`: what it would be, with nothing changed (depth-only twins).
+    int OccDecide(uint64_t key, bool peek) {
+        if (!peek && occ_state_.size() > 40000) occ_state_.clear();  // keys that never repeat: start over
+        OccState* sp;
+        if (peek) {
+            const auto it = occ_state_.find(key);
+            if (it == occ_state_.end()) return 1;
+            sp = &it->second;
+        } else {
+            sp = &occ_state_[key];
+            sp->last_seen = occ_frame_;
+        }
+        OccState& s = *sp;
         const bool gentle = dsr::GetRuntime().config.skip_hidden == 1;
         if (s.hidden >= (gentle ? kOccGentleTests : kOccHiddenTests)) {
             if (s.last_test == occ_frame_) return 1;  // every draw of this key on its retest frame
-            if (gentle && occ_still_ < kOccStillFrames) {  // the camera moves: drawn, and tested again
+            if (gentle && occ_still_ < kOccStillFrames) {  // the camera turns fast: drawn, and tested again
+                if (peek) return 1;
                 s.last_test = occ_frame_;
                 s.test_seq = submit_seq_ + 1;
                 occ_moving_frames_++;
                 return 1;
             }
             if (gentle && s.test_seq > completed_seq_) {  // its retest's result is not in yet: stays drawn
-                occ_kept_++;
+                if (!peek) occ_kept_++;
                 return 0;
             }
-            // Retests staggered by key, so the hidden geometry does not all come back on the same frame.
-            const uint32_t retest = gentle ? kOccGentleRetest : kOccRetest;
+            // Retests staggered by key, so the hidden geometry does not all come back on the same frame. While the
+            // camera moves slowly (gentle), hidden draws are still left out, retested every kOccSlowRetest frames.
+            const bool slow = gentle && occ_frame_ - occ_moved_frame_ < kOccStillFrames;
+            const uint32_t retest = slow ? kOccSlowRetest : gentle ? kOccGentleRetest : kOccRetest;
             const uint32_t since = occ_frame_ - s.last_test;
-            if (since < retest || (occ_frame_ + uint32_t(key >> 7)) % retest != 0) return 2;
+            if (since < retest || (occ_frame_ + uint32_t(key >> 7)) % retest != 0) {
+                if (!peek && slow) occ_slow_left_++;
+                return 2;
+            }
+            if (peek) return 1;
             s.test_seq = submit_seq_ + 1;
         }
+        if (peek) return 1;
         s.last_test = occ_frame_;
         return 1;
     }
@@ -11915,10 +12172,83 @@ private:
         sl.occ_keys.clear();
     }
 
-    // A new frame: no sharp image in use.
+    // A new frame: no sharp image in use; what the HUD start learnt this frame becomes the previous frame's.
     void SharpFrameEnd() {
         for (auto& [serial, e] : sharp_imgs_) e.active = e.started = false;
+        for (auto it = hud_start_.begin(); it != hud_start_.end();) {
+            HudStart& h = it->second;
+            if (!h.seen) {
+                it = hud_start_.erase(it);
+                continue;
+            }
+            if (h.conflict && !h.prev_conflict && hud_late_logged_ < 4) {
+                hud_late_logged_++;
+                LOGI(kTag, "HUD start: a draw into image %llu needed its depth buffer after the HUD seemed to start "
+                     "(draw %u of %u): the HUD now starts after it", (unsigned long long)it->first, h.last_depth, h.draws);
+            }
+            h.prev_last_depth = h.last_depth;
+            h.prev_conflict = h.conflict;
+            h.last_depth = h.draws = 0;
+            h.seen = h.started = h.conflict = false;
+            ++it;
+        }
     }
+    struct HudStart {
+        uint32_t draws = 0, last_depth = 0, prev_last_depth = 0;
+        bool seen = false, started = false, conflict = false, prev_conflict = false;
+    };
+    std::unordered_map<uint64_t, HudStart> hud_start_;  // render-size images, by serial
+    int hud_late_logged_ = 0;
+    bool fxaa_in_place_ = false;  // FXAA alone at the game's size: in place, no sharp image (see the setup)
+    bool fxaa_done_ = false;      // FXAA ran in place this frame
+    // FXAA on `img` itself: copied into a scratch image, filtered back into it.
+    void FxaaInPlace(Image& img) {
+        fxaa_done_ = true;
+        const dsr::RuntimeConfig& c = dsr::GetRuntime().config;
+        if (!c.fxaa || !PostFxUsable(img)) {
+            LogOnce("fxaa_inplace_fmt", "FXAA: the frame (format %d) cannot be filtered here", img.nvn_format);
+            return;
+        }
+        EndRendering();
+        if (!PostEnsureImage(post_fxaa_img_, img, img.width, img.height)) return;
+        Transition(img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        Transition(post_fxaa_img_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageCopy r{};
+        r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.extent = {uint32_t(img.width), uint32_t(img.height), 1};
+        Rec([r, si = img.image, di = post_fxaa_img_.image](VkCommandBuffer cb) {
+            vkCmdCopyImage(cb, si, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, di, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+        });
+        barriers_ += 2;
+        const uint32_t push[1] = {PostPerceptual(img.vk_format) ? 1u : 0u};
+        if (PostPass(c.fxaa >= 2 ? kPostFxaaQuality : kPostFxaaFast, post_fxaa_img_, img, push, 1) && post_frames_++ == 0)
+            LOGI(kTag, "post-processing active: %s in place, %dx%d", c.fxaa >= 2 ? "FXAA quality" : "FXAA fast", img.width,
+                 img.height);
+    }
+    // The sharp image of `orig`, in use: shrunk back into `orig` and no longer in use this frame (a draw or a copy
+    // needs `orig` as drawn so far).
+    void SharpResolveBack(Image& orig) {
+        Image* sh = SharpActive(orig);
+        if (!sh) return;
+        EndRendering();
+        Transition(*sh, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        Transition(orig, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageBlit b{};
+        b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        b.srcOffsets[1] = {sh->width, sh->height, 1};
+        b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        b.dstOffsets[1] = {orig.width, orig.height, 1};
+        Rec([b, si = sh->image, di = orig.image](VkCommandBuffer cb) {
+            vkCmdBlitImage(cb, si, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, di, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
+                           VK_FILTER_LINEAR);
+        });
+        barriers_ += 2;
+        orig.written = true;
+        sharp_resolved_++;
+        SharpWritten(&orig);
+    }
+    uint64_t sharp_resolved_ = 0;
     // post: the 3D picture is being enlarged (the HUD is about to be drawn on it, or none was): FXAA and FSR 1 apply.
     void SharpEnlarge(Image& src, Image& dst, bool post = true) {
         EndRendering();  // a blit or a pass cannot be recorded inside the open render pass
@@ -12149,6 +12479,8 @@ private:
         int report = -1;       // 0: write the 32-bit `value`; 1: write a counter report {counter, timestamp}
         uint32_t value = 0;
         uint64_t image_uid = 0;  // texture write-backs: the image read (Image::uid)
+        VkFormat vk_format = VK_FORMAT_UNDEFINED;  // texture write-backs: the image's format (float sanitising)
+        size_t texel_bytes = 0;
     };
     struct Slot {
         VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -12215,11 +12547,11 @@ private:
     uint64_t presented_ = 0, drawn_ = 0, list_counter_ = 0, reuploads_ = 0;
     uint64_t image_serial_ = 0;
     int swapchains_created_ = 0, images_created_ = 0, clear_colors_logged_ = 0,
-        target_sets_logged_ = 0, shaders_translated_ = 0, shader_failures_logged_ = 0, uploads_ = 0, flushes_ = 0,
+        shaders_translated_ = 0, shader_failures_logged_ = 0, uploads_ = 0, flushes_ = 0,
         b2t_logged_ = 0, constants_logged_ = 0, handles_logged_ = 0;
     bool logged_first_image_ = false;
     std::map<std::string, uint64_t> skipped_;
-    std::set<int> unknown_formats_, program_binds_logged_;
+    std::set<int> unknown_formats_;
     std::map<int, Image*> fallbacks_;
     std::set<uint64_t> logged_clears_, logged_targets_;
     std::set<std::string> logged_once_, missing_ubo_logged_, ubo_binds_logged_;
@@ -12247,7 +12579,11 @@ public:
 private:
     VulkanBackend* Current() {
         VulkanBackend* b = cur_.load(std::memory_order_relaxed);
+        // The menu's "Restart renderer" (on the render thread, between two lists, like a recovery).
+        if (RestartRequested().exchange(false, std::memory_order_acq_rel) && !b->Lost())
+            b->MarkLost(VulkanBackend::kLostUser);
         if (b->Lost()) return Replace(b, b->LostReason() == VulkanBackend::kLostTest ? "test_gpu_lost"
+                                         : b->LostReason() == VulkanBackend::kLostUser ? "restart asked for in the menu"
                                          : b->LostReason() == VulkanBackend::kLostHung ? "the GPU hung"
                                          : b->LostReason() == VulkanBackend::kLostSilent
                                                ? "the GPU stopped running work (a fault the driver did not report)"
@@ -12264,7 +12600,8 @@ private:
         generation_++;
         LOGW(kTag, "GPU recovery %d: %s, restarting the renderer", generation_ - 1, why);
         // Told on screen (not for the test setting): the picture may have frozen for a few seconds.
-        if (old->LostReason() != VulkanBackend::kLostTest && old->LostReason() != 0) {
+        if (old->LostReason() != VulkanBackend::kLostTest && old->LostReason() != VulkanBackend::kLostUser &&
+            old->LostReason() != 0) {
             const auto now = std::chrono::steady_clock::now();
             recent_.push_back(now);
             while (!recent_.empty() && now - recent_.front() > std::chrono::minutes(10)) recent_.erase(recent_.begin());
@@ -12297,6 +12634,21 @@ private:
 }  // namespace
 
 Backend* CreatePlatformBackend() { return new RecoveringBackend; }
+
+void RequestRendererRestart() {
+    LOGI(kTag, "restart renderer: asked for in the menu");
+    RestartRequested().store(true, std::memory_order_release);
+}
+
+void SetButtonIcons(std::vector<uint8_t> blob) {
+    std::shared_ptr<const std::vector<uint8_t>> icons;
+    if (!blob.empty()) icons = std::make_shared<const std::vector<uint8_t>>(std::move(blob));
+    {
+        std::lock_guard<std::mutex> lock(g_icons_mu);
+        g_icons = std::move(icons);
+    }
+    g_icons_gen.fetch_add(1, std::memory_order_relaxed);
+}
 
 }  // namespace dsr::hle::nvn
 

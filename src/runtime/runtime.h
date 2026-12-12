@@ -15,6 +15,8 @@ struct RuntimeConfig {
     std::string save_dir;     // writable directory for save data
     std::string cache_dir;    // writable directory for caches (shaders etc.)
     std::string cheats_dir;   // cheat files (<build id>.txt, runtime/cheats.h); empty = no cheats
+    std::string mods_dir;     // mods (runtime/mods.h); empty = no mods
+    std::string mods_order, mods_off;  // settings.txt: mod ids first-wins / turned off, '|'-separated
     bool dry_run = false;     // map + relocate + bind only, never execute guest code
     bool abort_on_unimplemented = false;
     bool docked = false;      // nn::oe::GetOperationMode: false = handheld (720p), true = console
@@ -133,9 +135,10 @@ struct RuntimeConfig {
     // are re-encoded as ASTC and BC5 normal maps as ASTC luminance + alpha, instead of ETC2 / decoded RGBA8.
     // astc_block: 4, 6 or 8 (world textures; the HUD, text and small textures stay 4x4).
     bool bc_astc = false;
-    // bc1_astc: on GPUs without BC but with ASTC (Mali), BC1 textures are rewritten as ASTC 4x4 block for block
-    // (astc_encode.h TranscodeBc1ToAstc4x4: the same colours, ~100x less CPU than the ETC2 encode, nothing to cache)
-    // instead of re-encoded as ETC2. Twice ETC2's size on the GPU (8 bits per texel, as BC3; RGBA8 is 32). 0 = ETC2.
+    // bc1_astc ("Fast ASTC"): on GPUs without BC but with ASTC (Mali), BC1 and BC3 textures are rewritten as ASTC 4x4
+    // block for block (astc_encode.h TranscodeBc1ToAstc4x4 / TranscodeBc3ToAstc4x4: the same colours, ~100x less CPU
+    // than an encode) instead of BC1 re-encoded as ETC2 and BC3 decoded to RGBA8 (4x the GPU memory). BC3 blocks
+    // whose alpha varies are encoded. Takes BC1 / BC3 before bc_astc's encoder. 0 = as before.
     bool bc1_astc = true;
     int astc_block = 4;
     // mali_bc (experimental, Mali GPUs only; the BC texture support of the malisx2 driver, which samples BC1-7 on

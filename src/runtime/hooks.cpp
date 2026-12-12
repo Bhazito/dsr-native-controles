@@ -26,7 +26,11 @@
 #include "hle/os/os.h"
 #include <atomic>
 
+#include "runtime/builtin_cheats.h"
 #include "runtime/runtime.h"
+#include "arch/arch.h"
+#include "common/platform.h"
+#include "runtime/trophy_guard.h"
 
 namespace dsr {
 namespace {
@@ -634,6 +638,140 @@ void ApplyFxClusterFix(Runtime& rt) {
     LOGI("hooks", "effect cluster fix: effects with more than 384 pieces are drawn in part instead of overwriting memory");
 }
 
+// Achievements (logging for now). The Switch build keeps the PC version's trophy manager (FrpgTrophyMan_forWIN32,
+// 41 achievements, platform ids 1..41): the game's own code decides when one is earned and asks for it through
+// the manager interface's RequestUnlock(this, index 0..40) (1.0.0: main+0x6a7510: ldr x0, [x0, #8] / cbz / b to the
+// manager's request at main+0x6a7f68, which queues it for a platform that is not there on the Switch). Seven
+// places in the game call it (event / talk scripts, item pickups, game flags). The interface's last methods are
+// found by their code: `str wzr, [x1]` / three-word forwards / `ret`, the same in every build; the request is the
+// last one. The hook logs each request (index and how often) and then does what the original did.
+namespace {
+// The achievement for each request index (the game's own order, 0..40).
+const char* const kAchievementNames[41] = {
+    "The Dark Soul", "To Link the Fire", "Dark Lord", "Knight's Honor", "Wisdom of a Sage",
+    "Bond of a Pyromancer", "Prayer of a Maiden", "Covenant: Way of White", "Covenant: Princess's Guard",
+    "Covenant: Blade of the Darkmoon", "Covenant: Warrior of Sunlight", "Covenant: Forest Hunter",
+    "Covenant: Darkwraith", "Covenant: Path of the Dragon", "Covenant: Gravelord Servant",
+    "Covenant: Chaos Servant", "Strongest Weapon", "Crystal Weapon", "Lightning Weapon", "Raw Weapon",
+    "Magic Weapon", "Enchanted Weapon", "Divine Weapon", "Occult Weapon", "Fire Weapon", "Chaos Weapon",
+    "Enkindle", "Estus Flask", "Reach Lordran", "Ring the Bell (Undead Church)",
+    "Ring the Bell (Quelaag's Domain)", "Rite of Kindling", "Art of Abysswalking", "Reach Anor Londo",
+    "Lordvessel", "Defeat Gravelord Nito", "Defeat Bed of Chaos", "Defeat the Four Kings",
+    "Defeat Seath the Scaleless", "Defeat the Dark Sun Gwyndolin", "Defeat Crossbreed Priscilla",
+};
+uintptr_t g_trophy_request = 0;  // the manager's request function (where the original forwarded)
+std::mutex g_trophy_mu;
+int g_trophy_count[64] = {};
+
+void TrophyRequest(const uint8_t* iface, int index) {
+    int n = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_trophy_mu);
+        if (index >= 0 && index < 64) n = ++g_trophy_count[index];
+    }
+    // The app keeps the unlocked list (shared by every save, like a platform's) and shows the notification. Not
+    // for a character that cheats were used with.
+    std::string why;
+    const bool allowed = dsr::trophies::Allowed(&why);
+    const int recorded = allowed ? dsr::platform::ReportAchievement(index) : -2;
+    if (allowed && recorded == -2) why = "trophies are turned off (Trophies tab, Options)";  // the app said so
+    if (recorded == 1 || recorded == -2 || n <= 3 || index < 0 || index >= 64)
+        LOGI("achievements", "achievement requested by the game: %s (index %d, platform id %d)%s: %s",
+             index >= 0 && index < 41 ? kAchievementNames[index] : "unknown", index, index + 1,
+             n > 1 ? (" again (" + std::to_string(n) + " times this session)").c_str() : "",
+             recorded == 1 ? "unlocked now" : recorded == 0 ? "already unlocked"
+             : recorded == -2 ? ("not unlocked: " + why).c_str() : "not recorded (no app)");
+    const void* mgr = iface ? *reinterpret_cast<const void* const*>(iface + 8) : nullptr;
+    if (mgr && g_trophy_request)
+        dsr::arch::GuestCall<void>(reinterpret_cast<const void*>(g_trophy_request), mgr, index);
+}
+}  // namespace
+
+void InstallAchievementLog(Runtime& rt) {
+    // str wzr, [x1] / ldr x0, [x0, #8] / cbz x0, +8 / b A / mov w0, #1 / ret / ldr x0, [x0, #8] / cbz x0, +8 / b R / ret
+    static const uint32_t kWords[10] = {0xB900003F, 0xF9400400, 0xB4000040, 0x14000000, 0x320003E0,
+                                        0xD65F03C0, 0xF9400400, 0xB4000040, 0x14000000, 0xD65F03C0};
+    static const uint32_t kMask[10] = {~0u, ~0u, ~0u, 0xFC000000, ~0u, ~0u, ~0u, ~0u, 0xFC000000, ~0u};
+    const loader::NsoSegment& text = rt.main_nso.text;
+    const uint32_t* code = reinterpret_cast<const uint32_t*>(rt.main.base() + text.mem_offset);
+    const size_t n = text.size / 4;
+    int64_t found = -1;
+    int hits = 0;
+    for (size_t i = 0; i + 10 <= n; i++) {
+        if (code[i] != kWords[0]) continue;
+        bool ok = true;
+        for (int k = 1; k < 10 && ok; k++) ok = (code[i + k] & kMask[k]) == kWords[k];
+        if (ok) {
+            found = int64_t(i);
+            hits++;
+        }
+    }
+    if (hits != 1) {
+        LOGW("hooks", "achievements: the trophy request was not found (%d matches): not logged", hits);
+        return;
+    }
+    const uint64_t wrapper = text.mem_offset + uint64_t(found + 6) * 4;
+    const uint32_t b = code[found + 8];
+    int64_t imm = int64_t(b & 0x03FFFFFF);
+    if (imm & (1 << 25)) imm -= (1 << 26);
+    g_trophy_request = rt.main.base() + wrapper + 8 + imm * 4;
+    std::string err;
+    if (rt.main.HookFunction(wrapper, reinterpret_cast<void*>(&TrophyRequest), &err))
+        LOGI("hooks", "achievements: the game's trophy requests are logged (request at main+0x%llx, manager at "
+             "main+0x%llx)", (unsigned long long)wrapper, (unsigned long long)(g_trophy_request - rt.main.base()));
+    else
+        LOGW("hooks", "achievements: could not hook the trophy request: %s", err.c_str());
+}
+
+// Lost file requests (issue #134 stuck loading screen; likely #85 missing ground and walls). Each frame the main
+// thread pops finished reads off the file request queues (loop at main+0x1a98ac) and hands each to main+0x1a892c,
+// which starts the request's deserialisation (vtable +0x38) and asks whether it is still running (vtable +0x48,
+// main+0x19d590). If it is, 0x1a892c returns without marking the request done (status stays 2). The caller then asks
+// +0x48 a second time and puts the request back on its queue only if that answer is "still running" too. When the
+// background job finishes between the two questions, the first says "running" (no status 4) and the second "done"
+// (no requeue): the request is dropped at status 2, off every queue, and the resource that waits for status 4 never
+// loads. The #134 probe found exactly that: 11 collision pieces of m10_01_00_00 whose requests sat at status 2, job
+// state 2 (finished), with all queues empty, for over two minutes. The second question is replaced by a look at what
+// 0x1a892c did: a request still at status 2 goes back on the queue (next frame it is popped again, +0x48 now says
+// "done" and it is marked 4), anything else does not, as before.
+//   0x1a994c: ldr x8,[x0] / ldr x8,[x8,#0x48] / blr x8 / tbz w0,#0,0x1a99e4
+//          -> ldrb w8,[x0,#0x38] / cmp w8,#2 / b.ne 0x1a99e4 / b 0x1a9af0
+//   0x1a9a64: ldr x8,[x0] / ldr x8,[x8,#0x48] / blr x8 / tbnz w0,#0,0x1a9af0
+//          -> ldrb w8,[x0,#0x38] / cmp w8,#2 / b.eq 0x1a9af0 / nop
+// Same code and addresses in game builds df3766a2 and 6569410c (1.0.3); 1.0.0 (5a797a3a) has the same code
+// 0x797c further on (0x1b12c8 and 0x1b13e0), with the same branch distances, so the same words.
+void ApplyFileRequestFix(Runtime& rt) {
+    struct Build { const char* id; int64_t shift; };
+    const Build builds[] = {{"df3766a2", 0}, {"6569410c", 0}, {"5a797a3a", 0x797c}};
+    const Build* bd = nullptr;
+    for (const Build& x : builds)
+        if (rt.main_nso.build_id_hex.rfind(x.id, 0) == 0) bd = &x;
+    if (!bd) return;
+    struct W { uint64_t at; uint32_t from, to; };
+    const W words[] = {
+        {0x1a994c, 0xF9400008, 0x3940E008}, {0x1a9950, 0xF9402508, 0x7100091F},
+        {0x1a9954, 0xD63F0100, 0x54000481}, {0x1a9958, 0x36000460, 0x14000066},
+        {0x1a9a64, 0xF9400008, 0x3940E008}, {0x1a9a68, 0xF9402508, 0x7100091F},
+        {0x1a9a6c, 0xD63F0100, 0x54000420}, {0x1a9a70, 0x37000400, kNop},
+    };
+    for (const W& w : words) {
+        const uint32_t* at = reinterpret_cast<const uint32_t*>(rt.main.base() + w.at + bd->shift);
+        if (!rt.main.Contains(reinterpret_cast<uintptr_t>(at)) || *at != w.from) {
+            LOGW("hooks", "file request fix not applied: main+0x%llx is not as expected",
+                 (unsigned long long)(w.at + bd->shift));
+            return;
+        }
+    }
+    std::string err;
+    for (const W& w : words)
+        if (!rt.main.PatchInstruction(w.at + bd->shift, w.from, w.to, &err)) {
+            LOGW("hooks", "file request fix: %s", err.c_str());
+            return;
+        }
+    LOGI("hooks", "file request fix: a map file whose processing finishes at the wrong moment is no longer dropped "
+                  "(stuck loading screens, missing ground and walls)");
+}
+
 void SkipIntroLogos(Runtime& rt, const GameBuild& b) {
     const LogoSkip* p = nullptr;
     for (const LogoSkip& l : kLogoSkips)
@@ -753,6 +891,7 @@ void DynamicStep(double work_ms) {
 // tick (1.0.0: this+0x310). Then the game's time step is set to the period that actually passed, and the
 // frame-skip state (1.0.0: this+0x31d/0x31e/0x320) is kept clear.
 void FrameLimiter(uint8_t* self, int /*fps*/) {
+    cheats::builtin::Tick();  // the game's main thread, once a frame
     const Runtime& rt = GetRuntime();
     const GameBuild& b = *g_build;
     if (b.limiter_global ? *reinterpret_cast<const int32_t*>(rt.main.base() + b.limiter_global) != 0
@@ -1272,6 +1411,7 @@ void InstallGameHooks() {
         }
     }
     ApplyFxClusterFix(rt);
+    ApplyFileRequestFix(rt);
     if (rt.config.skip_intro) SkipIntroLogos(rt, b);
     if (rt.config.performance_mode) ApplyPerformanceMode(rt, b);
     ApplyShadowQuality(rt, b);
@@ -1286,6 +1426,7 @@ void InstallGameHooks() {
             LOGW("hooks", "dynamic buffer size not changed (%s)", err.c_str());
     }
     InstallSwipeCamera(rt, b);
+    InstallAchievementLog(rt);
     const Hook hooks[] = {
         {b.log, reinterpret_cast<void*>(&EngineLog), "engine log"},
         {b.vlog, reinterpret_cast<void*>(&EngineLogV), "engine vlog"},

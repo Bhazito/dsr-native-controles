@@ -35,6 +35,9 @@
 #include <string>
 #include <cstdlib>
 #include <cstdio>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <thread>
 #include <chrono>
 
@@ -47,6 +50,7 @@
 #include "hle/nvn/backend.h"
 #include "hle/nvn/hud_layout.h"
 #include "hle/video.h"
+#include "runtime/builtin_cheats.h"
 #include "runtime/runtime.h"
 #include "runtime/cheats.h"
 
@@ -180,6 +184,21 @@ void StartLogcatMirror(int fd) {
 
 android_app* g_app_for_files = nullptr;
 
+// The current activity (global ref), for threads that outlive one: Android can destroy the activity and create a
+// new one while the game keeps running, and the old android_app (and its activity) are gone then. Null between
+// activities. Readers take a local ref under the lock (CurrentActivity) and delete it when done.
+std::mutex g_activity_mu;
+jobject g_activity = nullptr;
+void SetCurrentActivity(JNIEnv* env, jobject activity) {
+    std::lock_guard<std::mutex> lock(g_activity_mu);
+    if (g_activity) env->DeleteGlobalRef(g_activity);
+    g_activity = activity ? env->NewGlobalRef(activity) : nullptr;
+}
+jobject CurrentActivity(JNIEnv* env) {
+    std::lock_guard<std::mutex> lock(g_activity_mu);
+    return g_activity ? env->NewLocalRef(g_activity) : nullptr;
+}
+
 }  // namespace
 extern "C" JNIEXPORT void JNICALL Java_com_dsrnative_app_TextInput_onResult(JNIEnv* env, jclass, jstring text,
                                                                             jboolean ok);
@@ -259,6 +278,31 @@ void ShowNoticeImpl(const char* text) {
     if (env->ExceptionCheck()) env->ExceptionClear();
     env->DeleteLocalRef(cls);
     if (attached_here) vm->DetachCurrentThread();
+}
+
+// platform::ReportAchievement: GameActivity.onAchievement records it (and shows the notification when it is new).
+int ReportAchievementImpl(int index) {
+    android_app* app = g_app_for_files;
+    if (!app) return -1;
+    JavaVM* vm = app->activity->vm;
+    JNIEnv* env = nullptr;
+    bool attached_here = false;
+    if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK || !env) {
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return -1;
+        attached_here = true;
+    }
+    int result = -1;
+    jobject activity = app->activity->clazz;
+    jclass cls = env->GetObjectClass(activity);
+    jmethodID m = env->GetMethodID(cls, "onAchievement", "(I)I");
+    if (m && !env->ExceptionCheck()) result = env->CallIntMethod(activity, m, jint(index));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        result = -1;
+    }
+    env->DeleteLocalRef(cls);
+    if (attached_here) vm->DetachCurrentThread();
+    return result;
 }
 
 int CreateUserFileImpl(const char* name, const char* mime_type) {
@@ -358,6 +402,7 @@ void SetupLogFile(android_app* app) {
     dsr::platform::SetCreateUserFile(&CreateUserFileImpl);
     dsr::platform::SetRequestText(&RequestTextImpl);
     dsr::platform::SetShowNotice(&ShowNoticeImpl);
+    dsr::platform::SetReportAchievement(&ReportAchievementImpl);
     time_t now = time(nullptr);
     tm t;
     localtime_r(&now, &t);
@@ -418,6 +463,32 @@ void LogDeviceInfo() {
 
 bool g_touch_gpu_setting = true;  // settings touch_gpu (read by the touch controls before the game's config is set)
 bool g_face_by_position = false;  // `face_buttons` setting (see KeyToButton)
+std::string g_button_icons = "default";  // `button_icons` setting: default, playstation or x360
+AAssetManager* g_assets = nullptr;       // the app's assets (button icon sets)
+
+// Controls > Controller > Button icons: the chosen set's patch (APK assets/button_icons, made by
+// tools/button_icons/convert.py: the set's icons only), in its face_buttons variant, goes to the renderer, which lays
+// it over the game's own atlas; "default": the game's own icons.
+void ApplyButtonIcons() {
+    if (g_button_icons != "playstation" && g_button_icons != "x360") {
+        dsr::hle::nvn::SetButtonIcons({});
+        return;
+    }
+    const std::string asset =
+        "button_icons/" + g_button_icons + (g_face_by_position ? "_position.dsri" : "_label.dsri");
+    AAsset* a = g_assets ? AAssetManager_open(g_assets, asset.c_str(), AASSET_MODE_BUFFER) : nullptr;
+    if (!a) {
+        LOGW(kTag, "button icons: %s missing from the app: the game's own icons", asset.c_str());
+        dsr::hle::nvn::SetButtonIcons({});
+        return;
+    }
+    std::vector<uint8_t> blob(size_t(AAsset_getLength64(a)));
+    const bool ok = AAsset_read(a, blob.data(), blob.size()) == int(blob.size());
+    AAsset_close(a);
+    if (!ok) blob.clear();
+    LOGI(kTag, "button icons: %s (%s, %zu bytes)", g_button_icons.c_str(), asset.c_str(), blob.size());
+    dsr::hle::nvn::SetButtonIcons(std::move(blob));
+}
 // Touch controls settings (see TOUCH_HELP).
 struct TouchSettings {
     bool enabled = true;
@@ -656,6 +727,15 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 const size_t b = val.find_first_not_of(" \t");
                 g_custom_game_dir = b == std::string::npos ? "" : val.substr(b);
                 while (g_custom_game_dir.size() > 1 && g_custom_game_dir.back() == '/') g_custom_game_dir.pop_back();
+            } else if (!strcmp(key, "cheats_on")) {
+                dsr::cheats::SetMaster(atoi(value) != 0);
+            } else if (!strncmp(key, "cheat_", 6)) {
+                for (int t = 0; t < dsr::cheats::builtin::kToggles; t++)
+                    if (!strcmp(key, dsr::cheats::builtin::kKeys[t])) dsr::cheats::builtin::Set(t, atoi(value) != 0);
+            } else if (!strcmp(key, "mods_order") || !strcmp(key, "mods_off")) {
+                std::string val = strchr(line, '=') + 1;  // the whole rest of the line (mod names may hold spaces)
+                while (!val.empty() && (val.back() == '\n' || val.back() == '\r')) val.pop_back();
+                (!strcmp(key, "mods_order") ? cfg->mods_order : cfg->mods_off) = val;
             } else if (!strcmp(key, "gpu_driver")) {
                 // The whole rest of the line (file names may contain spaces).
                 std::string val = strchr(line, '=') + 1;
@@ -668,6 +748,8 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "face_buttons")) {
                 g_face_by_position = !strcmp(value, "position");
                 have_face_buttons = true;
+            } else if (!strcmp(key, "button_icons")) {
+                g_button_icons = value;
             } else if (!strcmp(key, "mailbox_pacing")) {
                 cfg->mailbox_pacing = v != 0;
             } else if (!strcmp(key, "split_submit")) {
@@ -1246,7 +1328,7 @@ void StartTouchControls(android_app* app) {
         LOGW(kTag, "touch controls: could not register natives");
         return;
     }
-    g_touch_cls = static_cast<jclass>(env->NewGlobalRef(cls));
+    if (!g_touch_cls) g_touch_cls = static_cast<jclass>(env->NewGlobalRef(cls));
     jmethodID attach = env->GetStaticMethodID(cls, "attach", "(Landroid/app/Activity;FFZ)V");
     if (attach)
         env->CallStaticVoidMethod(cls, attach, activity, jfloat(g_touch.opacity), jfloat(g_touch.camera_speed),
@@ -1263,7 +1345,6 @@ void StartTouchControls(android_app* app) {
 // steady rumble does not stop between updates). The `rumble` and `rumble_strength` settings apply here.
 void StartRumble(android_app* app) {
     static bool started = false;
-    if (started) return;
     JNIEnv* env = GlueEnv(app);
     if (!env) return;
     jobject activity = app->activity->clazz;
@@ -1288,6 +1369,7 @@ void StartRumble(android_app* app) {
         env->ExceptionClear();
         return;
     }
+    if (started) return;  // a new activity: attached to it, the thread already runs
     started = true;
     auto gcls = static_cast<jclass>(env->NewGlobalRef(cls));
     JavaVM* vm = app->activity->vm;
@@ -1340,8 +1422,36 @@ jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
             c.target_fps = c.dynamic_fps || c.unlocked_fps ? 60 : std::clamp(atoi(value.c_str()), 20, 60);
             now = true;
         }
+    } else if (key == "builtin_cheats") {
+        now = dsr::cheats::builtin::Supported();  // the menu asks whether to show them
+    } else if (key == "cheat_items99") {
+        dsr::cheats::builtin::ItemsTo99();
+        now = true;
+    } else if (key == "cheat_add_souls") {
+        dsr::cheats::builtin::AddSouls(std::clamp(atoi(value.c_str()), 0, 10000000));
+        now = true;
+    } else if (key == "cheat_set_humanity") {
+        dsr::cheats::builtin::SetHumanity(atoi(value.c_str()));
+        now = true;
+    } else if (key == "cheats_on") {
+        dsr::cheats::SetMaster(value == "1");
+        now = true;
+    } else if (!key.compare(0, 6, "cheat_")) {
+        for (int t = 0; t < dsr::cheats::builtin::kToggles; t++)
+            if (key == dsr::cheats::builtin::kKeys[t]) {
+                dsr::cheats::builtin::Set(t, atoi(value.c_str()) != 0);
+                now = true;
+            }
+    } else if (key == "restart_renderer") {
+        dsr::hle::nvn::RequestRendererRestart();
+        now = true;
     } else if (key == "face_buttons") {
         g_face_by_position = value == "position";
+        ApplyButtonIcons();  // the icon set's variant follows it
+        now = true;
+    } else if (key == "button_icons") {
+        g_button_icons = value;
+        ApplyButtonIcons();
         now = true;
     } else if (key == "touch_camera_invert") {
         g_touch.camera_invert = atoi(value.c_str()) != 0;
@@ -1447,11 +1557,24 @@ jbyteArray JNICALL CheatText(JNIEnv* env, jclass, jint i) {
 
 jclass g_menu_cls = nullptr;  // global ref
 
-// Opens the menu when - and + (controller or on-screen) are held together for a second.
-void MenuWatcher(android_app* app) {
+// SettingsMenu.show(the current activity); nothing between activities.
+void ShowMenu(JNIEnv* env, jmethodID show) {
+    jobject activity = CurrentActivity(env);
+    if (!activity) return;
+    env->CallStaticVoidMethod(g_menu_cls, show, activity);
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+    }
+    env->DeleteLocalRef(activity);
+}
+
+// Opens the menu when - and + (controller or on-screen) are held together for a second. Runs for the whole game,
+// across activities: it never touches the android_app it was started from (gone when the activity is recreated).
+void MenuWatcher(JavaVM* vm) {
     pthread_setname_np(pthread_self(), "dsr-menu");
     JNIEnv* env = nullptr;
-    if (app->activity->vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return;
+    if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return;
     const jmethodID show = env->GetStaticMethodID(g_menu_cls, "show", "(Landroid/app/Activity;)V");
     if (!show || env->ExceptionCheck()) {
         env->ExceptionClear();
@@ -1464,13 +1587,7 @@ void MenuWatcher(android_app* app) {
     bool held = false, fired = false;
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(40));
-        if (g_menu_request.exchange(false) && !g_menu_open) {
-            env->CallStaticVoidMethod(g_menu_cls, show, app->activity->clazz);
-            if (env->ExceptionCheck()) {
-                env->ExceptionDescribe();
-                env->ExceptionClear();
-            }
-        }
+        if (g_menu_request.exchange(false) && !g_menu_open) ShowMenu(env, show);
         const bool now_held = ((g_pad_buttons.load() | g_touch_buttons.load()) & both) == both;
         if (!now_held) {
             held = fired = false;
@@ -1483,14 +1600,12 @@ void MenuWatcher(android_app* app) {
         if (!fired && !g_menu_open && clock::now() - since >= std::chrono::milliseconds(1000)) {
             fired = true;
             LOGI(kTag, "- and + held for a second: opening the settings menu");
-            env->CallStaticVoidMethod(g_menu_cls, show, app->activity->clazz);
-            if (env->ExceptionCheck()) {
-                env->ExceptionDescribe();
-                env->ExceptionClear();
-            }
+            ShowMenu(env, show);
         }
     }
 }
+
+void JNICALL ControllerProfile(JNIEnv* env, jclass, jint device, jstring jprofile);  // controllers, below
 
 // Loads SettingsMenu, tells it where things are and starts the watcher (app glue thread, at game start).
 void StartSettingsMenu(android_app* app, const std::string& base, const dsr::RuntimeConfig& cfg) {
@@ -1526,13 +1641,16 @@ void StartSettingsMenu(android_app* app, const std::string& base, const dsr::Run
         {const_cast<char*>("nativeCheatDelete"), const_cast<char*>("(I)Z"), reinterpret_cast<void*>(&CheatDelete)},
         {const_cast<char*>("nativeCheatText"), const_cast<char*>("(I)[B"), reinterpret_cast<void*>(&CheatText)},
         {const_cast<char*>("nativeCheatWarning"), const_cast<char*>("()[B"), reinterpret_cast<void*>(&CheatWarning)},
+        {const_cast<char*>("nativeControllerProfile"), const_cast<char*>("(ILjava/lang/String;)V"),
+         reinterpret_cast<void*>(&ControllerProfile)},
     };
     if (env->RegisterNatives(cls, methods, int(std::size(methods))) != JNI_OK || env->ExceptionCheck()) {
         env->ExceptionClear();
         LOGW(kTag, "settings menu: could not register natives");
         return;
     }
-    g_menu_cls = static_cast<jclass>(env->NewGlobalRef(cls));
+    const bool first = !g_menu_cls;
+    if (first) g_menu_cls = static_cast<jclass>(env->NewGlobalRef(cls));
     jmethodID configure = env->GetStaticMethodID(
         cls, "configure",
         "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
@@ -1550,7 +1668,8 @@ void StartSettingsMenu(android_app* app, const std::string& base, const dsr::Run
         env->ExceptionClear();
         return;
     }
-    std::thread(MenuWatcher, app).detach();
+    if (!first) return;  // a new activity: configured for it, the watcher already runs
+    std::thread(MenuWatcher, app->activity->vm).detach();
     LOGI(kTag, "settings menu ready: hold - and + for a second to open it");
 }
 
@@ -1703,6 +1822,7 @@ void StartGame(android_app* app) {
         cfg.save_dir = st.base + "/save";
         cfg.cache_dir = st.base + "/cache";
         cfg.cheats_dir = st.base + "/cheats";
+        cfg.mods_dir = st.base + "/mods";
         // On a first launch the app's own folder may not exist yet (Android creates it lazily), and then nothing
         // below could be written. Create it and everything the user is expected to find in it.
         MakeDirs(st.base);
@@ -1712,6 +1832,8 @@ void StartGame(android_app* app) {
         mkdir(cfg.cheats_dir.c_str(), 0775);
         cfg.display_hz = CallActivityStaticInt(app, "displayMaxHz", 60);
         LoadSettings(st.base + "/settings.txt", &cfg);
+        g_assets = app->activity->assetManager;
+        ApplyButtonIcons();
         g_settings_file = st.base + "/settings.txt";
         dsr::platform::SetSaveSetting([](const char* key, const char* value) {
             return !g_settings_file.empty() && SaveSetting(g_settings_file, key, value);
@@ -1817,6 +1939,189 @@ void StartGame(android_app* app) {
     }).detach();
 }
 
+// ---- controllers: each one's axis layout (#148) and the player's remapping -----------------------------------------
+// SettingsMenu (Java) sends a profile for each controller when it connects or changes (Controllers.java): its name, ids,
+// axes with their ranges, and the remapping saved for it (Controls > Controller > Remap buttons). Read here per input
+// event by the device that sent it.
+struct PadProfile {
+    std::string name;
+    int32_t rs_x = AMOTION_EVENT_AXIS_Z, rs_y = AMOTION_EVENT_AXIS_RZ;  // the right stick
+    int32_t lt = -1, rt = -1;        // trigger axes (-1: LTRIGGER or BRAKE, RTRIGGER or GAS, as before)
+    float lt_mid = 0.5f, rt_mid = 0.5f;  // pressed past the middle of the trigger's own range (rest at 0 or -1)
+    std::unordered_map<int32_t, uint64_t> keys;  // remapped: Android key code -> Switch button
+    uint64_t remapped = 0;                       // Switch buttons with a remapped source (their default keys off)
+    struct AxisButton {
+        int32_t axis;
+        float mid;
+        uint64_t button;
+    };
+    std::vector<AxisButton> axis_buttons;  // remapped: an axis past its middle -> a Switch button
+};
+std::mutex g_pads_mu;
+std::unordered_map<int32_t, std::shared_ptr<const PadProfile>> g_pads;
+
+std::shared_ptr<const PadProfile> PadFor(int32_t device) {
+    std::lock_guard<std::mutex> lock(g_pads_mu);
+    const auto it = g_pads.find(device);
+    return it == g_pads.end() ? nullptr : it->second;
+}
+
+uint64_t SwitchButtonByName(const std::string& n) {
+    using namespace dsr::input;
+    static const struct {
+        const char* name;
+        uint64_t bit;
+    } kNames[] = {{"A", kA},         {"B", kB},         {"X", kX},       {"Y", kY},         {"L", kL},
+                  {"R", kR},         {"ZL", kZL},       {"ZR", kZR},     {"LS", kStickL},   {"RS", kStickR},
+                  {"PLUS", kPlus},   {"MINUS", kMinus}, {"UP", kUp},     {"DOWN", kDown},   {"LEFT", kLeft},
+                  {"RIGHT", kRight}};
+    for (const auto& e : kNames)
+        if (n == e.name) return e.bit;
+    return 0;
+}
+
+// The right stick's partner axis: Z with RZ, RX with RY.
+int32_t PartnerAxis(int32_t x) {
+    switch (x) {
+        case AMOTION_EVENT_AXIS_Z: return AMOTION_EVENT_AXIS_RZ;
+        case AMOTION_EVENT_AXIS_RX: return AMOTION_EVENT_AXIS_RY;
+        case AMOTION_EVENT_AXIS_RZ: return AMOTION_EVENT_AXIS_Z;
+        case AMOTION_EVENT_AXIS_RY: return AMOTION_EVENT_AXIS_RX;
+        default: return x + 1;
+    }
+}
+
+const char* AxisName(int32_t a) {
+    switch (a) {
+        case AMOTION_EVENT_AXIS_X: return "X";
+        case AMOTION_EVENT_AXIS_Y: return "Y";
+        case AMOTION_EVENT_AXIS_Z: return "Z";
+        case AMOTION_EVENT_AXIS_RX: return "RX";
+        case AMOTION_EVENT_AXIS_RY: return "RY";
+        case AMOTION_EVENT_AXIS_RZ: return "RZ";
+        case AMOTION_EVENT_AXIS_HAT_X: return "HAT_X";
+        case AMOTION_EVENT_AXIS_HAT_Y: return "HAT_Y";
+        case AMOTION_EVENT_AXIS_LTRIGGER: return "LTRIGGER";
+        case AMOTION_EVENT_AXIS_RTRIGGER: return "RTRIGGER";
+        case AMOTION_EVENT_AXIS_GAS: return "GAS";
+        case AMOTION_EVENT_AXIS_BRAKE: return "BRAKE";
+        default: return nullptr;
+    }
+}
+
+std::string AxisLabel(int32_t a) {
+    const char* n = AxisName(a);
+    return n ? n : "axis " + std::to_string(a);
+}
+
+// SettingsMenu.nativeControllerProfile(device id, profile): "key=value" lines (Controllers.java); empty: removed.
+void JNICALL ControllerProfile(JNIEnv* env, jclass, jint device, jstring jprofile) {
+    const char* raw = jprofile ? env->GetStringUTFChars(jprofile, nullptr) : nullptr;
+    const std::string text = raw ? raw : "";
+    if (raw) env->ReleaseStringUTFChars(jprofile, raw);
+    if (text.empty()) {
+        std::lock_guard<std::mutex> lock(g_pads_mu);
+        if (g_pads.erase(device)) LOGI(kTag, "controller %d disconnected", int(device));
+        return;
+    }
+    std::unordered_map<std::string, std::string> kv;
+    for (size_t at = 0; at < text.size();) {
+        size_t nl = text.find('\n', at);
+        if (nl == std::string::npos) nl = text.size();
+        const std::string line = text.substr(at, nl - at);
+        const size_t eq = line.find('=');
+        if (eq != std::string::npos) kv[line.substr(0, eq)] = line.substr(eq + 1);
+        at = nl + 1;
+    }
+    struct Range {
+        float min = 0, max = 0;
+    };
+    std::unordered_map<int32_t, Range> axes;
+    {
+        const std::string& a = kv["axes"];
+        for (size_t at = 0; at < a.size();) {
+            size_t comma = a.find(',', at);
+            if (comma == std::string::npos) comma = a.size();
+            int id = 0;
+            float mn = 0, mx = 0;
+            if (sscanf(a.substr(at, comma - at).c_str(), "%d:%f:%f", &id, &mn, &mx) == 3) axes[id] = {mn, mx};
+            at = comma + 1;
+        }
+    }
+    auto has = [&](int32_t a) { return axes.count(a) != 0; };
+    auto mid = [&](int32_t a) { return has(a) ? 0.5f * (axes[a].min + axes[a].max) : 0.5f; };
+    auto p = std::make_shared<PadProfile>();
+    p->name = kv["name"];
+    // The right stick: Z / RZ (most pads), or RX / RY where Android lists the pad that way ("Generic X-Box pad",
+    // PowerA wired, #148: Z / RZ are its triggers there, resting at one end of their range).
+    const bool z_pair = has(AMOTION_EVENT_AXIS_Z) && has(AMOTION_EVENT_AXIS_RZ);
+    const bool r_pair = has(AMOTION_EVENT_AXIS_RX) && has(AMOTION_EVENT_AXIS_RY);
+    const bool named_triggers = has(AMOTION_EVENT_AXIS_LTRIGGER) || has(AMOTION_EVENT_AXIS_BRAKE);
+    const bool z_one_sided = z_pair && axes[AMOTION_EVENT_AXIS_Z].min >= 0 && axes[AMOTION_EVENT_AXIS_RZ].min >= 0;
+    if (r_pair && (!z_pair || z_one_sided || !named_triggers)) {
+        p->rs_x = AMOTION_EVENT_AXIS_RX;
+        p->rs_y = AMOTION_EVENT_AXIS_RY;
+    }
+    // The triggers: LTRIGGER / RTRIGGER, else BRAKE / GAS, else Z / RZ when they are not the right stick.
+    if (has(AMOTION_EVENT_AXIS_LTRIGGER) && has(AMOTION_EVENT_AXIS_RTRIGGER)) {
+        p->lt = AMOTION_EVENT_AXIS_LTRIGGER;
+        p->rt = AMOTION_EVENT_AXIS_RTRIGGER;
+    } else if (has(AMOTION_EVENT_AXIS_BRAKE) && has(AMOTION_EVENT_AXIS_GAS)) {
+        p->lt = AMOTION_EVENT_AXIS_BRAKE;
+        p->rt = AMOTION_EVENT_AXIS_GAS;
+    } else if (z_pair && p->rs_x != AMOTION_EVENT_AXIS_Z) {
+        p->lt = AMOTION_EVENT_AXIS_Z;
+        p->rt = AMOTION_EVENT_AXIS_RZ;
+    }
+    if (p->lt >= 0) {
+        p->lt_mid = mid(p->lt);
+        p->rt_mid = mid(p->rt);
+    }
+    // The player's remapping: "A=k96,ZL=a17,RSTICK=a12,..." (k: key code, a: axis).
+    int remaps = 0;
+    {
+        const std::string& m = kv["map"];
+        for (size_t at = 0; at < m.size();) {
+            size_t comma = m.find(',', at);
+            if (comma == std::string::npos) comma = m.size();
+            const std::string e = m.substr(at, comma - at);
+            at = comma + 1;
+            const size_t eq = e.find('=');
+            if (eq == std::string::npos || eq + 2 > e.size()) continue;
+            const std::string target = e.substr(0, eq);
+            const char kind = e[eq + 1];
+            const int32_t code = int32_t(atoi(e.c_str() + eq + 2));
+            if (target == "RSTICK" && kind == 'a') {
+                p->rs_x = code;
+                p->rs_y = PartnerAxis(code);
+                if (p->lt == p->rs_x || p->lt == p->rs_y) p->lt = p->rt = -1;
+                remaps++;
+                continue;
+            }
+            const uint64_t bit = SwitchButtonByName(target);
+            if (!bit) continue;
+            p->remapped |= bit;
+            if (kind == 'k') p->keys[code] = bit;
+            else if (kind == 'a') p->axis_buttons.push_back({code, mid(code), bit});
+            remaps++;
+        }
+    }
+    std::string axis_list;
+    for (const auto& [id, r] : axes) {
+        char b[64];
+        if (const char* n = AxisName(id)) snprintf(b, sizeof(b), " %s [%g, %g]", n, r.min, r.max);
+        else snprintf(b, sizeof(b), " axis %d [%g, %g]", int(id), r.min, r.max);
+        axis_list += b;
+    }
+    LOGI(kTag, "controller %d: \"%s\" (vendor %s, product %s, descriptor %s); axes:%s", int(device), p->name.c_str(),
+         kv["vendor"].c_str(), kv["product"].c_str(), kv["desc"].c_str(), axis_list.empty() ? " none" : axis_list.c_str());
+    LOGI(kTag, "controller %d: right stick on %s / %s, triggers %s%s%s; %d remapped (Controls > Controller)", int(device),
+         AxisLabel(p->rs_x).c_str(), AxisLabel(p->rs_y).c_str(), p->lt >= 0 ? AxisLabel(p->lt).c_str() : "LTRIGGER or BRAKE",
+         " / ", p->rt >= 0 ? AxisLabel(p->rt).c_str() : "RTRIGGER or GAS", remaps);
+    std::lock_guard<std::mutex> lock(g_pads_mu);
+    g_pads[device] = std::move(p);
+}
+
 int32_t AxisToStick(float v) {
     if (std::fabs(v) < 0.08f) return 0;  // dead zone
     return int32_t(std::lround(std::fmax(-1.0f, std::fmin(1.0f, v)) * 32767.0f));
@@ -1914,13 +2219,14 @@ int32_t OnInput(android_app* app, AInputEvent* ev) {
             ((src & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD || (src & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK ||
              (src & AINPUT_SOURCE_DPAD) == AINPUT_SOURCE_DPAD))
             HideTouchControlsForController(app);
-        static int logged = 0;
         const int32_t code = AKeyEvent_getKeyCode(ev);
         uint64_t b = KeyToButton(code);
-        if (logged < 40 && AKeyEvent_getAction(ev) == AKEY_EVENT_ACTION_DOWN) {
-            logged++;
-            LOGI(kTag, "input: key %d down (source 0x%x) -> %s", code, AInputEvent_getSource(ev),
-                 b ? "mapped" : "not mapped");
+        if (const auto pad = PadFor(AInputEvent_getDeviceId(ev))) {
+            // The player's remapping: a remapped source wins; a key whose default button was remapped elsewhere
+            // no longer gives it.
+            const auto it = pad->keys.find(code);
+            if (it != pad->keys.end()) b = it->second;
+            else if (b & pad->remapped) b = 0;
         }
         if (!b) return 0;
         if (AKeyEvent_getAction(ev) == AKEY_EVENT_ACTION_DOWN)
@@ -1939,22 +2245,33 @@ int32_t OnInput(android_app* app, AInputEvent* ev) {
                 m = std::fmax(m, std::fabs(AMotionEvent_getAxisValue(ev, axis, 0)));
             if (m > 0.5f) HideTouchControlsForController(app);  // a real push, not stick noise
         }
-        g_pad.lx = AxisToStick(AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_X, 0));
-        g_pad.ly = -AxisToStick(AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_Y, 0));
-        g_pad.rx = AxisToStick(AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_Z, 0));
-        g_pad.ry = -AxisToStick(AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_RZ, 0));
-        // Analog triggers and hat-switch d-pads.
+        const auto pad = PadFor(AInputEvent_getDeviceId(ev));
+        auto axis = [ev](int32_t a) { return AMotionEvent_getAxisValue(ev, a, 0); };
+        g_pad.lx = AxisToStick(axis(AMOTION_EVENT_AXIS_X));
+        g_pad.ly = -AxisToStick(axis(AMOTION_EVENT_AXIS_Y));
+        // The right stick: per controller (#148: RX / RY on pads Android lists as "Generic X-Box pad").
+        g_pad.rx = AxisToStick(axis(pad ? pad->rs_x : AMOTION_EVENT_AXIS_Z));
+        g_pad.ry = -AxisToStick(axis(pad ? pad->rs_y : AMOTION_EVENT_AXIS_RZ));
+        // Analog triggers (past the middle of their own range) and hat-switch d-pads.
         auto set = [](uint64_t bit, bool on) { g_pad.buttons = on ? (g_pad.buttons | bit) : (g_pad.buttons & ~bit); };
-        set(kZL, AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_LTRIGGER, 0) > 0.5f ||
-                     AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_BRAKE, 0) > 0.5f);
-        set(kZR, AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_RTRIGGER, 0) > 0.5f ||
-                     AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_GAS, 0) > 0.5f);
-        float hx = AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_HAT_X, 0);
-        float hy = AMotionEvent_getAxisValue(ev, AMOTION_EVENT_AXIS_HAT_Y, 0);
-        set(kLeft, hx < -0.5f);
-        set(kRight, hx > 0.5f);
-        set(kUp, hy < -0.5f);
-        set(kDown, hy > 0.5f);
+        const uint64_t remapped = pad ? pad->remapped : 0;
+        if (!(remapped & kZL)) {
+            if (pad && pad->lt >= 0) set(kZL, axis(pad->lt) > pad->lt_mid);
+            else set(kZL, axis(AMOTION_EVENT_AXIS_LTRIGGER) > 0.5f || axis(AMOTION_EVENT_AXIS_BRAKE) > 0.5f);
+        }
+        if (!(remapped & kZR)) {
+            if (pad && pad->rt >= 0) set(kZR, axis(pad->rt) > pad->rt_mid);
+            else set(kZR, axis(AMOTION_EVENT_AXIS_RTRIGGER) > 0.5f || axis(AMOTION_EVENT_AXIS_GAS) > 0.5f);
+        }
+        float hx = axis(AMOTION_EVENT_AXIS_HAT_X);
+        float hy = axis(AMOTION_EVENT_AXIS_HAT_Y);
+        if (!(remapped & kLeft)) set(kLeft, hx < -0.5f);
+        if (!(remapped & kRight)) set(kRight, hx > 0.5f);
+        if (!(remapped & kUp)) set(kUp, hy < -0.5f);
+        if (!(remapped & kDown)) set(kDown, hy > 0.5f);
+        // Remapped to an axis (a trigger, or a stick pushed one way for a button): past the middle of its range.
+        if (pad)
+            for (const PadProfile::AxisButton& ab : pad->axis_buttons) set(ab.button, axis(ab.axis) > ab.mid);
         SetPad(g_pad);
         g_pad_buttons = g_pad.buttons;
         return 1;
@@ -2021,6 +2338,18 @@ void android_main(android_app* app) {
     LogDeviceInfo();
     app->onAppCmd = OnCmd;
     app->onInputEvent = OnInput;
+    // A new glue thread for every activity: the JNI environment kept from an earlier one is not valid here.
+    g_glue_env = nullptr;
+    if (JNIEnv* env = GlueEnv(app)) SetCurrentActivity(env, app->activity->clazz);
+    if (app->activity->assetManager) g_assets = app->activity->assetManager;
+    // Android destroyed the activity and created this one while the game kept running (time on the home screen):
+    // the touch controls, vibration and settings menu were the old activity's. Attached to this one again.
+    if (g_game_started) {
+        LOGI(kTag, "new activity while the game runs: touch controls, vibration and settings menu attached to it");
+        StartTouchControls(app);
+        StartRumble(app);
+        StartSettingsMenu(app, g_start.base, g_start.cfg);
+    }
     while (!app->destroyRequested) {
         int events;
         android_poll_source* source;
@@ -2037,7 +2366,12 @@ void android_main(android_app* app) {
             StartGame(app);
         }
     }
-    if (g_glue_env) app->activity->vm->DetachCurrentThread();  // attached for the touch controls
+    if (g_glue_env) {
+        SetCurrentActivity(g_glue_env, nullptr);
+        g_app_for_files = nullptr;  // this android_app goes with the activity
+        app->activity->vm->DetachCurrentThread();  // attached for the touch controls
+        g_glue_env = nullptr;
+    }
     LOGI(kTag, "activity destroyed (android_main returning)");
 }
 

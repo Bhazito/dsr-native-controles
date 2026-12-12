@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <algorithm>
+#include "runtime/trophy_guard.h"
 #include "common/platform.h"
 #include "arch/arch.h"
 #include "common/log.h"
@@ -368,6 +369,7 @@ HLE_FUNC(_ZN2nn5swkbd14InlineKeyboard4CalcEv, uint32_t, swkbd_IK_Calc, (void*)) 
         const int32_t len = int32_t(n);
         memcpy(g_decided_enter_arg + 0x3ec, &len, 4);
         LOGI("swkbd", "name entered (%d characters)", len);
+        dsr::trophies::NoteNameEntered();
         dsr::arch::GuestCall<void>(enter_cb, static_cast<const void*>(g_decided_enter_arg));
     }
     if (cancel_cb) dsr::arch::GuestCall<void>(cancel_cb);

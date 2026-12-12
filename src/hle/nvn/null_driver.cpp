@@ -22,6 +22,7 @@
 #include "common/profiler.h"
 #include "hle/nvn.h"
 #include "hle/nvn/backend.h"
+#include "runtime/builtin_cheats.h"
 #include "runtime/runtime.h"
 #include "hle/nvn/layout.h"
 #include "hle/nvn/state.h"
@@ -307,18 +308,7 @@ struct ShaderData {
     uint64_t address;
     const void* control;
 };
-// Stalled loads (issue #134): the game's main thread kept running a shader-bundle load (.vpo / .fpo programs,
-// main+0x1bb83c in the Thor's version) while the loading screen never ended. Counted per 10 s: whether the same
-// programs are made again and again (a load that is retried) or new ones (a load that is slow).
-std::atomic<uint64_t> g_set_shaders{0}, g_set_shaders_again{0};
-std::mutex g_set_shaders_mutex;
-std::unordered_map<uint64_t, uint32_t> g_set_shaders_seen;  // code address -> times set
 bool ProgramSetShaders(void* program, int count, const ShaderData* stages) {
-    g_set_shaders.fetch_add(1, std::memory_order_relaxed);
-    if (stages && count > 0) {
-        std::lock_guard<std::mutex> lk(g_set_shaders_mutex);
-        if (g_set_shaders_seen[stages[0].address]++) g_set_shaders_again.fetch_add(1, std::memory_order_relaxed);
-    }
     for (int i = 0; i < count && stages; i++) {
         uint64_t a = stages[i].address;
         size_t n = BufferBytesFrom(a);
@@ -362,14 +352,6 @@ bool ProgramSetShaders(void* program, int count, const ShaderData* stages) {
                     memcpy(&coff, c + 0x700, 4);
                     if (csize && csize <= 0x10000 && coff >= n && coff < 0x100000 && GuestRangeValid(a + coff, csize))
                         sc->constants.assign(p + coff, p + coff + csize);
-                    static int logged = 0;
-                    if (csize && logged < 6) {
-                        logged++;
-                        float f[2] = {};
-                        if (sc->constants.size() >= 8) memcpy(f, sc->constants.data(), 8);
-                        LOGI("nvn.null", "shader constants: %u bytes at +0x%x%s (%g, %g, ...)", csize, coff,
-                             sc->constants.empty() ? " NOT READABLE" : "", f[0], f[1]);
-                    }
                 }
             }
             uint64_t h = 1469598103934665603ull;
@@ -456,12 +438,6 @@ bool TexInitialize(void* tex, const void* b) {
         uint8_t* dst = reinterpret_cast<uint8_t*>(PoolBase(t.pool) + uint64_t(t.offset));
         const size_t n = ComputeLayout(t).total;
         if (dst && dst != t.packaged_data) memcpy(dst, t.packaged_data, n);
-        static std::atomic<int> logged{0};
-        if (logged.fetch_add(1) < 6)
-            LOGI(kTag, "packaged texture %dx%dx%d format %d levels %d: %zu bytes, layout %02x %02x %02x %02x %02x %02x %02x %02x",
-                 t.width, t.height, t.depth, t.format, t.levels, n, t.packaged_layout[0], t.packaged_layout[1],
-                 t.packaged_layout[2], t.packaged_layout[3], t.packaged_layout[4], t.packaged_layout[5],
-                 t.packaged_layout[6], t.packaged_layout[7]);
     }
     t.packaged_data = nullptr;
     g_textures.Get(tex) = t;
@@ -623,39 +599,8 @@ void QueuePresentTexture(void* queue, void* window, int index) {
         ft_n++;
         if (ms > 2.0 * 1000.0 / fps) ft_hitches++;
         step_sum += dsr::GameFrameTime();  // set by the game's frame limiter (60 fps mode)
-
-        // Diagnostics (a loading screen that never ends, G68 log: 90 s after a death with the loader threads idle):
-        // once the game has drawn the world (a frame of 300+ draws), 12 s of light frames (under 200 draws: loading
-        // screens, the title screen) log what every game thread is waiting in; again every 30 s while it lasts (4
-        // times at most), until a frame of 200+ draws. A few log lines; nothing is measured on the way.
-        static uint64_t last_draws = 0;
-        static bool world_seen = false;
-        static double light_s = 0, next_dump_s = 25;
-        static int dumps = 0;
-        const uint64_t draws = Stats().draws, frame_draws = draws - last_draws;
-        last_draws = draws;
-        if (frame_draws >= 300) world_seen = true;
-        // The first load from the title screen counts too (Thor 19:07 log: a first load stalled with the loaders
-        // idle and nothing logged, the world never drawn): before any world frame, after 25 s of light frames.
-        if (frame_draws >= 200) {
-            light_s = 0;
-            next_dump_s = world_seen ? 12 : 25;
-            dumps = 0;
-        } else {
-            light_s += std::min(ms, 100.0) / 1000.0;  // a pause or a stall counts as one frame
-            if (light_s >= next_dump_s && dumps < 4) {
-                dumps++;
-                next_dump_s += 30;
-                char why[96];
-                std::snprintf(why, sizeof why, "%.0f s of light frames (%llu draws): a loading screen?", light_s,
-                              (unsigned long long)frame_draws);
-                os::DumpGuestThreads(why);
-                dsr::hle::fs::LogRecentFileActivity();
-                // What the game's main thread loops on meanwhile (its code polls something that never comes:
-                // issue #134, Thor 19:07): its call chains, for reading the game's code at those addresses.
-                dsr::profiler::RequestChains("MainThread", why);
-            }
-        }
+        // Built-in cheats run from the game's frame limiter; without that hook (game_hooks off), once a frame here.
+        if (!dsr::FrameRateAdjustable()) dsr::cheats::builtin::Tick();
     }
     static bool caller_logged = false;
     if (!caller_logged) {
@@ -708,25 +653,6 @@ void QueuePresentTexture(void* queue, void* window, int index) {
                  wait_present, wait_sync, dsr::FrameRateNow(), dsr::GetRuntime().config.dynamic_fps ? " (auto)" : "");
         ft_sum = ft_max = step_sum = 0;
         ft_n = ft_hitches = 0;
-        if (const uint64_t sets = g_set_shaders.exchange(0)) {
-            const uint64_t again = g_set_shaders_again.exchange(0);
-            std::string most;
-            {
-                std::lock_guard<std::mutex> lk(g_set_shaders_mutex);
-                std::vector<std::pair<uint32_t, uint64_t>> v;
-                for (auto& [a, c] : g_set_shaders_seen)
-                    if (c > 1) v.push_back({c, a});
-                std::sort(v.rbegin(), v.rend());
-                for (size_t i = 0; i < v.size() && i < 4; i++) {
-                    char b[64];
-                    snprintf(b, sizeof(b), "%s@%llx x%u", i ? ", " : "", (unsigned long long)v[i].second, v[i].first);
-                    most += b;
-                }
-            }
-            LOGI(kTag, "shader programs set (nvnProgramSetShaders): %llu in the last 10 s, %llu of them with code set "
-                 "before%s%s", (unsigned long long)sets, (unsigned long long)again, most.empty() ? "" : "; most often: ",
-                 most.c_str());
-        }
         GpuStats s = Stats();
         double f = double(std::max<uint64_t>(1, n - frames_at_report));
         LOGI(kTag,

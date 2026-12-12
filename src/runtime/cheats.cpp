@@ -47,6 +47,7 @@ std::atomic<bool> g_started{false};
 // turn them back on by turning any cheat on), and the warning for the settings menu.
 bool g_masters_paused = false;
 std::string g_warning;
+bool g_master = false;  // the Cheats tab's switch
 
 // A crash this soon after the cheats that are on started (game start, or one turned on) is blamed on them.
 constexpr int64_t kCrashWindowNs = 180'000'000'000;  // 3 minutes
@@ -135,6 +136,7 @@ void SaveEnabled() {
 // Since `fresh`: a cheat was just turned on, or the game just started: the window starts again.
 void ArmCrashNote(bool fresh) {
     std::string text;
+    if (g_master)
     for (const Entry& e : g_entries)
         if (e.enabled && e.cheat.error.empty() && (!e.cheat.master || !g_masters_paused))
             text += std::string(e.cheat.master ? "master\t" : "on\t") + e.cheat.name + "\n";
@@ -149,7 +151,7 @@ void ArmCrashNote(bool fresh) {
 
 void Rebuild(bool fresh = false) {
     auto prog = std::make_shared<std::vector<uint32_t>>();
-    for (int pass = 0; pass < 2; pass++)
+    for (int pass = 0; pass < 2 && g_master; pass++)
         for (const Entry& e : g_entries) {
             if (!e.cheat.error.empty() || e.cheat.master != (pass == 0) || (!e.cheat.master && !e.enabled)) continue;
             if (e.cheat.master && g_masters_paused) continue;
@@ -411,6 +413,27 @@ std::string List() {
         out += std::string(e.enabled ? "1" : "0") + "\t" + (e.cheat.master ? "1" : "0") + "\t" + e.cheat.name + "\t" +
                e.cheat.error + "\n";
     return out;
+}
+
+void SetMaster(bool on) {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    if (g_master == on) return;
+    g_master = on;
+    LOGI(kTag, "cheats %s", on ? "on (the Cheats tab's switch)" : "off (the Cheats tab's switch): none run");
+    if (!g_build.empty()) Rebuild(on);
+}
+
+bool Master() {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    return g_master;
+}
+
+bool AnyEnabled() {
+    std::lock_guard<std::mutex> lk(g_mutex);
+    if (!g_master) return false;
+    for (const Entry& e : g_entries)
+        if (e.enabled && !e.cheat.master && e.cheat.error.empty()) return true;
+    return false;
 }
 
 bool SetEnabled(size_t index, bool on) {
