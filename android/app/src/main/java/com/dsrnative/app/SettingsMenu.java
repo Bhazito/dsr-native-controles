@@ -87,6 +87,7 @@ public final class SettingsMenu {
     private static String sSettingsPath = "", sDriversDir = "", sRunningDriver = "system", sGameDir = "",
             sDefaultGameDir = "";
     private static SettingsMenu sOpen;
+    static native void nativeControllerProfile(int deviceId, String profile);
 
     /** Called by native code at game start. */
     public static void configure(Activity activity, String settingsPath, String driversDir, String runningDriver,
@@ -1841,5 +1842,15 @@ public final class SettingsMenu {
                 .setPositiveButton(Strings.t("ok"), null)
                 .create();
         GameActivity.showImmersive(d);
+    }
+
+    static void activityDestroyed(Activity activity) {
+        final SettingsMenu m = sOpen;
+        if (m == null || m.mA != activity) return;
+        sOpen = null;
+        try {
+            if (m.mDialog != null) m.mDialog.dismiss();
+        } catch (Throwable ignored) {
+        }
     }
 }
