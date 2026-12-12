@@ -2143,4 +2143,11 @@ public final class TouchControls extends View implements InputManager.InputDevic
         }
         if (mEditing) drawEditor(c);
     }
+
+    private static void clearGpuQuads() {
+        try {
+            nativeQuads(null, 0, 1, 1);
+        } catch (Throwable ignored) {
+        }
+    }
 }
