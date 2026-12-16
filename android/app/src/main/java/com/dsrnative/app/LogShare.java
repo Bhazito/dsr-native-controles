@@ -29,6 +29,7 @@ import java.util.zip.ZipOutputStream;
  * Settings > Issues > Share logs: zips this session's run log and logcat file with the three runs before it (from
  * Download/DSRNative/logs) and opens Android's share sheet with the zip. The zip is made in the app's cache and
  * served to the app the player picks by the small provider below (content://com.dsrnative.app.logs/<name>).
+ * Save logs as zip: the same zip, copied into the Downloads folder (MediaStore, no permission needed) instead.
  */
 final class LogShare {
     private LogShare() {}
@@ -43,6 +44,15 @@ final class LogShare {
 
     /** On a worker thread; `done` runs on the UI thread (false: nothing to share or it failed, with why). */
     static void share(final Activity a, final String logsDir, final Done done) {
+        make(a, logsDir, false, done);
+    }
+
+    /** As share, but the zip goes into Downloads; `done` gets true with the message to show. */
+    static void save(final Activity a, final String logsDir, final Done done) {
+        make(a, logsDir, true, done);
+    }
+
+    private static void make(final Activity a, final String logsDir, final boolean toDownloads, final Done done) {
         new Thread(() -> {
             String error = null;
             File zip = null;
@@ -87,6 +97,27 @@ final class LogShare {
                 android.util.Log.w("DSRNative", "share logs: could not make the zip", e);
                 error = Strings.t("share_failed", String.valueOf(e.getMessage()));
             }
+            if (toDownloads) {
+                String msg = error;
+                boolean ok = false;
+                if (error == null && zip != null) {
+                    try {
+                        copyToDownloads(a, zip);
+                        android.util.Log.i("DSRNative", "save logs: " + zip.getName() + " in Downloads (" + runs
+                                + " runs, " + zip.length() / 1024 + " KB)");
+                        msg = Strings.t("save_logs_done", zip.getName());
+                        ok = true;
+                    } catch (Exception e) {
+                        android.util.Log.w("DSRNative", "save logs: could not write to Downloads", e);
+                        msg = Strings.t("save_logs_failed", String.valueOf(e.getMessage()));
+                    }
+                    zip.delete();
+                }
+                final boolean fok = ok;
+                final String fmsg = msg;
+                a.runOnUiThread(() -> done.result(fok, fmsg));
+                return;
+            }
             final String err = error;
             final File file = zip;
             final int count = runs;
@@ -114,6 +145,30 @@ final class LogShare {
                 }
             });
         }, "dsr-share-logs").start();
+    }
+
+    /** Copies the zip into the shared Downloads folder (MediaStore: Android 10+, no storage permission). */
+    private static void copyToDownloads(Activity a, File zip) throws Exception {
+        android.content.ContentResolver cr = a.getContentResolver();
+        ContentValues v = new ContentValues();
+        v.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, zip.getName());
+        v.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/zip");
+        v.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS);
+        v.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
+        Uri uri = cr.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+        if (uri == null) throw new java.io.IOException("the Downloads folder refused the file");
+        try (java.io.OutputStream out = cr.openOutputStream(uri); FileInputStream in = new FileInputStream(zip)) {
+            if (out == null) throw new java.io.IOException("cannot open the file in Downloads");
+            byte[] buf = new byte[1 << 16];
+            int r;
+            while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
+        } catch (Exception e) {
+            cr.delete(uri, null, null);
+            throw e;
+        }
+        ContentValues done = new ContentValues();
+        done.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
+        cr.update(uri, done, null, null);
     }
 
     /** Serves the zips in cache/share, read-only, to the app the player shares them with. */

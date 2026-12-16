@@ -923,21 +923,46 @@ public final class SettingsMenu {
         section(Strings.t("sec_issues"));
         note(Strings.t("share_logs_n"));
         final TextView share = chip(Strings.t("share_logs"), false);
+        final TextView save = chip(Strings.t("save_logs"), false);
+        final String logs = new java.io.File(new java.io.File(sSettingsPath).getParentFile(), "logs").getPath();
         share.setGravity(Gravity.CENTER);
+        save.setGravity(Gravity.CENTER);
         share.setOnClickListener(v -> {
             share.setEnabled(false);
+            save.setEnabled(false);
             share.setText(Strings.t("share_working"));
-            String logs = new java.io.File(new java.io.File(sSettingsPath).getParentFile(), "logs").getPath();
             LogShare.share(mA, logs, (ok, message) -> {
                 share.setEnabled(true);
+                save.setEnabled(true);
                 share.setText(Strings.t("share_logs"));
                 if (!ok) popup(Strings.t("share_logs"), message);
             });
         });
+        // Save logs as zip: the same zip, straight into Downloads (no share menu).
+        save.setOnClickListener(v -> {
+            share.setEnabled(false);
+            save.setEnabled(false);
+            save.setText(Strings.t("share_working"));
+            LogShare.save(mA, logs, (ok, message) -> {
+                share.setEnabled(true);
+                save.setEnabled(true);
+                save.setText(Strings.t("save_logs"));
+                popup(Strings.t("save_logs"), message);
+            });
+        });
+        // The two side by side, half the width each.
+        LinearLayout logRow = new LinearLayout(mA);
+        logRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams half = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        half.rightMargin = dp(4);
+        logRow.addView(share, half);
+        LinearLayout.LayoutParams half2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        half2.leftMargin = dp(4);
+        logRow.addView(save, half2);
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         slp.topMargin = dp(8);
-        mBody.addView(share, slp);
+        mBody.addView(logRow, slp);
 
         section(Strings.t("sec_game"));
         toggle("skip_intro", Strings.t("skip_t"), Strings.t("skip_n"), "1", "0", "0");
