@@ -706,6 +706,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "max_anisotropy")) cfg->max_anisotropy = v;
             else if (!strcmp(key, "geo_cache_mb")) cfg->geo_cache_mb = std::clamp(v, 32, 512);
             else if (!strcmp(key, "geo_watch")) cfg->geo_watch = v != 0;
+            else if (!strcmp(key, "pipeline_preload")) cfg->pipeline_preload = v != 0;
             else if (!strcmp(key, "anisotropy")) cfg->anisotropy = v < 0 ? -1 : std::min(v, 16);
             else if (!strcmp(key, "shadow_compare")) cfg->shadow_compare = std::clamp(v, 0, 3);
             else if (!strcmp(key, "game_hooks")) cfg->game_hooks = v != 0;
@@ -949,9 +950,9 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
          int(cfg->sharp_hud), int(cfg->fsr), int(cfg->fsr_half), cfg->fxaa, cfg->shadow_quality, cfg->anisotropy, cfg->skip_hidden,
          int(cfg->skip_prepass), int(cfg->bc_astc), int(cfg->bc1_astc), cfg->astc_block, cfg->mali_bc, int(cfg->bc3_etc2), cfg->tex_cache_mb, cfg->geo_cache_mb, int(cfg->geo_watch),
          int(cfg->performance_mode), int(cfg->late_depth));
-    LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d, depth_discard %d, pvr_safe %d, perf_hints %d",
+    LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d, depth_discard %d, pvr_safe %d, perf_hints %d, pipeline_preload %d",
          cfg->cpu_scaling, cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu), int(cfg->depth_discard),
-         int(cfg->pvr_safe), int(cfg->perf_hints));
+         int(cfg->pvr_safe), int(cfg->perf_hints), int(cfg->pipeline_preload));
     LOGI(kTag, "settings: early_depth %d", int(cfg->early_depth));
     if (!g_custom_game_dir.empty()) LOGI(kTag, "settings: game_dir %s", g_custom_game_dir.c_str());
     LOGI(kTag, "settings: touch controls %s, opacity %.2f, camera speed %.2f%s", g_touch.enabled ? "on" : "off",

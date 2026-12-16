@@ -1732,6 +1732,7 @@ public:
         ProfCollect();
         occ_frame_++;
         if (dsr::GetRuntime().config.skip_hidden) OccBudgetFrame();
+        if (dsr::GetRuntime().config.pipeline_preload && !capture_active_) PreloadStep();
         if (occ_still_ < 1000000) occ_still_++;  // OccCamera sets it back to 0 when the camera moves
         // skip_hidden: keys of draws the game no longer issues (streamed geometry gets new addresses) go.
         if (occ_state_.size() > 12000 && (occ_frame_ & 127) == 0)
@@ -9177,6 +9178,289 @@ private:
         return p;
     }
 
+    // ---- pipeline preloading (settings pipeline_preload) ----------------------------------------------------------
+    // Even with the driver's pipeline cache, a pipeline is built the first time it is needed in a session (a fraction
+    // of a millisecond on Adreno, several on old Mali drivers), and with async_pipelines its draws are skipped until
+    // then (objects missing for a frame or two in an area visited before). Each new pipeline's description (its two
+    // shaders by their disk cache keys, vertex input, targets, draw state) is appended to vk_preload_<driver>.bin;
+    // the next session builds them on the compiler threads from its first frames (logos, title screen, loading),
+    // a few per frame on the render thread and only while the compile queue is short, so the game's own new
+    // pipelines are never queued behind them. Records whose shaders are not in the shader disk cache (another app
+    // build) are skipped and kept.
+    static constexpr uint32_t kPreloadMagic = 0x4C505344u;  // "DSPL"
+    static constexpr uint32_t kPreloadVersion = 1;
+    static constexpr size_t kPreloadMaxRecords = 8000;
+    std::unordered_set<uint64_t> preload_seen_;           // payload hashes on disk or pending
+    std::vector<std::vector<uint8_t>> preload_pending_;   // new records, appended with the 10 s report
+    std::vector<std::vector<uint8_t>> preload_queue_;     // this session's records to build
+    size_t preload_next_ = 0, preload_on_disk_ = 0;
+    bool preload_loaded_ = false, preloading_ = false, preload_done_logged_ = false;
+    uint64_t preload_built_ = 0, preload_known_ = 0, preload_skipped_ = 0, game_new_pipelines_ = 0;
+    std::chrono::steady_clock::time_point preload_start_{};
+    double preload_render_ms_ = 0;  // render-thread time spent queueing them
+    std::string PreloadPath() const {
+        std::string p = PipelineCachePath();
+        const size_t at = p.rfind("vk_pipelines_");
+        if (at == std::string::npos) return std::string();
+        return p.substr(0, at) + "vk_preload_" + p.substr(at + 13);
+    }
+    static void PutBytes(std::vector<uint8_t>& b, const void* p, size_t n) {
+        const uint8_t* c = static_cast<const uint8_t*>(p);
+        b.insert(b.end(), c, c + n);
+    }
+    static void PutU32(std::vector<uint8_t>& b, uint32_t v) { PutBytes(b, &v, 4); }
+    struct PreloadHeader {
+        uint32_t magic = kPreloadMagic, version = kPreloadVersion;
+        uint32_t sizes[7] = {uint32_t(sizeof(PolygonStateObj)), uint32_t(sizeof(DepthStencilStateObj)),
+                             uint32_t(sizeof(ColorStateObj)), uint32_t(sizeof(ChannelMaskStateObj)),
+                             uint32_t(sizeof(BlendStateObj)), uint32_t(sizeof(VkVertexInputBindingDescription)),
+                             uint32_t(sizeof(VkVertexInputAttributeDescription))};
+    };
+    static uint64_t PreloadHash(const std::vector<uint8_t>& b) {
+        uint64_t h = 1469598103934665603ull;
+        for (uint8_t c : b) {
+            h ^= c;
+            h *= 1099511628211ull;
+        }
+        return h;
+    }
+    // A new pipeline the game asked for (render thread): its description, for the next session.
+    void RecordPipeline(const Shader* vs, const Shader* fs, const VertexInput& vin, VkPrimitiveTopology topology,
+                        const std::vector<VkFormat>& color_formats, int depth_nvn_format, VkFormat depth_format) {
+        if (!dsr::GetRuntime().config.pipeline_preload || preloading_ || !vs->cacheable) return;
+        const bool no_fs = fs == &no_fragment_;
+        if (!no_fs && !fs->cacheable) return;
+        if (preload_on_disk_ + preload_pending_.size() >= kPreloadMaxRecords) return;
+        if (color_formats.size() > 8 || vin.bindings.size() > 32 || vin.attributes.size() > 32) return;
+        std::vector<uint8_t> b;
+        b.reserve(512);
+        PutBytes(b, vs->disk_key.w, sizeof(vs->disk_key.w));
+        PutU32(b, no_fs ? 1u : 0u);
+        if (no_fs) {
+            const uint32_t zero[7] = {};
+            PutBytes(b, zero, sizeof(zero));
+        } else {
+            PutBytes(b, fs->disk_key.w, sizeof(fs->disk_key.w));
+        }
+        PutU32(b, uint32_t(topology));
+        PutU32(b, uint32_t(depth_nvn_format));
+        PutU32(b, uint32_t(depth_format));
+        PutU32(b, uint32_t(vin.bindings.size()));
+        PutBytes(b, vin.bindings.data(), vin.bindings.size() * sizeof(VkVertexInputBindingDescription));
+        PutU32(b, uint32_t(vin.attributes.size()));
+        PutBytes(b, vin.attributes.data(), vin.attributes.size() * sizeof(VkVertexInputAttributeDescription));
+        PutU32(b, uint32_t(color_formats.size()));
+        PutBytes(b, color_formats.data(), color_formats.size() * sizeof(VkFormat));
+        PutBytes(b, &st_.polygon, sizeof(st_.polygon));
+        PutBytes(b, &st_.depth, sizeof(st_.depth));
+        PutBytes(b, &st_.color, sizeof(st_.color));
+        PutBytes(b, &st_.channel, sizeof(st_.channel));
+        for (size_t i = 0; i < color_formats.size(); i++) PutBytes(b, &st_.blend[i], sizeof(BlendStateObj));
+        if (!preload_seen_.insert(PreloadHash(b)).second) return;
+        preload_pending_.push_back(std::move(b));
+    }
+    // With the 10 s report: new records appended to the file.
+    void FlushPreload() {
+        if (preload_pending_.empty()) return;
+        const std::string path = PreloadPath();
+        if (path.empty()) {
+            preload_pending_.clear();
+            return;
+        }
+        FILE* f = fopen(path.c_str(), "ab");
+        if (!f) {
+            preload_pending_.clear();
+            return;
+        }
+        if (ftell(f) == 0) {
+            const PreloadHeader h;
+            fwrite(&h, sizeof(h), 1, f);
+        }
+        for (const std::vector<uint8_t>& r : preload_pending_) {
+            const uint32_t n = uint32_t(r.size());
+            fwrite(&n, 4, 1, f);
+            fwrite(r.data(), 1, r.size(), f);
+        }
+        fclose(f);
+        preload_on_disk_ += preload_pending_.size();
+        preload_pending_.clear();
+    }
+    // Once, at the first present: the records of earlier sessions.
+    void LoadPreload() {
+        preload_loaded_ = true;
+        if (!dsr::GetRuntime().config.pipeline_preload || dsr::GetRuntime().config.pvr_safe) return;
+        const std::string path = PreloadPath();
+        if (path.empty()) return;
+        FILE* f = fopen(path.c_str(), "rb");
+        if (!f) {
+            LOGI(kTag, "pipeline preload: none recorded yet (new pipelines are recorded for the next start)");
+            return;
+        }
+        PreloadHeader h, want;
+        bool ok = fread(&h, sizeof(h), 1, f) == 1 && memcmp(&h, &want, sizeof(h)) == 0;
+        while (ok) {
+            uint32_t n = 0;
+            if (fread(&n, 4, 1, f) != 1) break;
+            if (n < 64 || n > 4096) {
+                ok = false;
+                break;
+            }
+            std::vector<uint8_t> r(n);
+            if (fread(r.data(), 1, n, f) != n) break;  // a record cut short (the app closed while writing it)
+            if (preload_seen_.insert(PreloadHash(r)).second) preload_queue_.push_back(std::move(r));
+        }
+        fclose(f);
+        if (!ok) {
+            LOGW(kTag, "pipeline preload: %s is from another app version or damaged: started over", path.c_str());
+            remove(path.c_str());
+            preload_queue_.clear();
+            preload_seen_.clear();
+            return;
+        }
+        preload_on_disk_ = preload_queue_.size();
+        // Each built pipeline stays in driver memory: phones with little RAM build only the newest records.
+        const uint64_t ram_mb = uint64_t(sysconf(_SC_PHYS_PAGES)) * uint64_t(sysconf(_SC_PAGE_SIZE)) >> 20;
+        const size_t cap = ram_mb < 4600 ? 1500 : ram_mb < 7000 ? 4000 : kPreloadMaxRecords;
+        if (preload_queue_.size() > cap) {
+            LOGI(kTag, "pipeline preload: %llu MB of RAM: the newest %zu of %zu", (unsigned long long)ram_mb, cap,
+                 preload_queue_.size());
+            preload_queue_.erase(preload_queue_.begin(), preload_queue_.end() - ptrdiff_t(cap));
+        }
+        preload_start_ = std::chrono::steady_clock::now();
+        LOGI(kTag, "pipeline preload: %zu pipelines from earlier sessions, built in the background from now on",
+             preload_queue_.size());
+    }
+    // A shader of a record, from the shader disk cache only (null: not there).
+    Shader* PreloadShader(const uint32_t key_words[7]) {
+        std::vector<uint32_t> key(key_words, key_words + 7);
+        auto it = shaders_.find(key);
+        if (it != shaders_.end()) return it->second.ok && !it->second.job ? &it->second : nullptr;
+        shader::ShaderDiskCache::Key dk{};
+        memcpy(dk.w, key_words, sizeof(dk.w));
+        shader::TranslateResult r;
+        if (!shader::DiskCache().Find(dk, &r) || !r.ok) return nullptr;
+        Shader& s = shaders_[key];
+        s.disk_key = dk;
+        s.cacheable = true;
+        ShaderCode code;
+        code.hash = (uint64_t(key_words[1]) << 32) | key_words[0];
+        shaders_from_disk_++;
+        MakeModule(code, s, r);
+        return s.ok ? &s : nullptr;
+    }
+    // Builds one record (render thread). False: malformed.
+    bool PreloadOne(const std::vector<uint8_t>& r) {
+        size_t at = 0;
+        const auto get = [&](void* out, size_t n) {
+            if (at + n > r.size()) return false;
+            memcpy(out, r.data() + at, n);
+            at += n;
+            return true;
+        };
+        uint32_t vk[7], no_fs = 0, fk[7], topo = 0, dnvn = 0, dfmt = 0, nb = 0, na = 0, nc = 0;
+        if (!get(vk, sizeof(vk)) || !get(&no_fs, 4) || !get(fk, sizeof(fk)) || !get(&topo, 4) || !get(&dnvn, 4) ||
+            !get(&dfmt, 4) || !get(&nb, 4) || nb > 32)
+            return false;
+        VertexInput vin;
+        vin.bindings.resize(nb);
+        if (!get(vin.bindings.data(), nb * sizeof(VkVertexInputBindingDescription)) || !get(&na, 4) || na > 32)
+            return false;
+        vin.attributes.resize(na);
+        if (!get(vin.attributes.data(), na * sizeof(VkVertexInputAttributeDescription)) || !get(&nc, 4) || nc > 8)
+            return false;
+        std::vector<VkFormat> colors(nc);
+        PolygonStateObj poly;
+        DepthStencilStateObj depth;
+        ColorStateObj color;
+        ChannelMaskStateObj channel;
+        BlendStateObj blend[8];
+        if (!get(colors.data(), nc * sizeof(VkFormat)) || !get(&poly, sizeof(poly)) || !get(&depth, sizeof(depth)) ||
+            !get(&color, sizeof(color)) || !get(&channel, sizeof(channel)))
+            return false;
+        for (uint32_t i = 0; i < nc; i++)
+            if (!get(&blend[i], sizeof(BlendStateObj))) return false;
+        Shader* vs = PreloadShader(vk);
+        Shader* fs = no_fs ? &no_fragment_ : PreloadShader(fk);
+        if (!vs || !fs) {
+            preload_skipped_++;  // its shaders are not in the disk cache (yet)
+            return true;
+        }
+        VkDescriptorSetLayout vsl = SetLayout(VK_SHADER_STAGE_VERTEX_BIT, vs->info);
+        VkDescriptorSetLayout fsl = SetLayout(VK_SHADER_STAGE_FRAGMENT_BIT, fs->info);
+        VkPipelineLayout layout = PipelineLayout(vsl, fsl);
+        // The record's draw state in place of the current one for GetPipeline, then back.
+        const PolygonStateObj s_poly = st_.polygon;
+        const DepthStencilStateObj s_depth = st_.depth;
+        const ColorStateObj s_color = st_.color;
+        const ChannelMaskStateObj s_channel = st_.channel;
+        BlendStateObj s_blend[8];
+        memcpy(s_blend, st_.blend, sizeof(s_blend));
+        const bool s_pending = pipeline_pending_;
+        const uint64_t s_key = pending_key_;
+        st_.polygon = poly;
+        st_.depth = depth;
+        st_.color = color;
+        st_.channel = channel;
+        for (uint32_t i = 0; i < nc; i++) st_.blend[i] = blend[i];
+        preloading_ = true;
+        const size_t queued = compile_queue_size_;
+        GetPipeline(vs, fs, vin, VkPrimitiveTopology(topo), colors, int(dnvn), VkFormat(dfmt), layout);
+        preloading_ = false;
+        if (compile_queue_size_ != queued) preload_built_++;
+        else preload_known_++;
+        st_.polygon = s_poly;
+        st_.depth = s_depth;
+        st_.color = s_color;
+        st_.channel = s_channel;
+        memcpy(st_.blend, s_blend, sizeof(s_blend));
+        pipeline_pending_ = s_pending;
+        pending_key_ = s_key;
+        return true;
+    }
+    // Each present (render thread): a few records, for at most ~1.5 ms, while the compile queue is short.
+    void PreloadStep() {
+        if (!preload_loaded_) LoadPreload();
+        if (preload_next_ >= preload_queue_.size()) {
+            if (!preload_done_logged_ && !preload_queue_.empty()) {
+                bool idle;
+                {
+                    std::lock_guard<std::mutex> lk(compile_mutex_);
+                    idle = compile_queue_.empty();
+                }
+                if (idle) {
+                    preload_done_logged_ = true;
+                    LOGI(kTag, "pipeline preload: done in %.1f s: %llu built, %llu already there, %llu skipped (their "
+                         "shaders are not in the shader disk cache); %.0f ms of render-thread time",
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - preload_start_).count(),
+                         (unsigned long long)preload_built_, (unsigned long long)preload_known_,
+                         (unsigned long long)preload_skipped_, preload_render_ms_);
+                    preload_queue_.clear();
+                    preload_queue_.shrink_to_fit();
+                    preload_next_ = 0;
+                }
+            }
+            return;
+        }
+        StartCompilers();
+        const auto t0 = std::chrono::steady_clock::now();
+        const size_t max_queue = std::max<size_t>(2, compilers_.size() * 2);
+        while (preload_next_ < preload_queue_.size()) {
+            {
+                std::lock_guard<std::mutex> lk(compile_mutex_);
+                if (compile_queue_.size() + xlate_queue_.size() >= max_queue) break;
+            }
+            if (!PreloadOne(preload_queue_[preload_next_])) {
+                LOGW(kTag, "pipeline preload: a damaged record: the rest of the file is not used");
+                preload_next_ = preload_queue_.size();
+                break;
+            }
+            preload_next_++;
+            if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(1500)) break;
+        }
+        preload_render_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+    size_t compile_queue_size_ = 0;  // jobs pushed so far (PreloadOne tells a built record from a known one)
+
     VkPipeline GetPipeline(Shader* vs, Shader* fs, const VertexInput& vin, VkPrimitiveTopology topology,
                            const std::vector<VkFormat>& color_formats, int depth_nvn_format, VkFormat depth_format,
                            VkPipelineLayout layout) {
@@ -9200,6 +9484,7 @@ private:
         if (const VkPipeline* fast = pipelines_fast_.Find(fk.h)) return *fast;
         auto running = compiling_.find(fk.h);
         if (running != compiling_.end()) {
+            if (preloading_) return VK_NULL_HANDLE;  // already being built
             VkPipeline p = FinishCompile(fk.h, running->second);
             pipeline_pending_ = !p;
             if (!p) {
@@ -9289,8 +9574,12 @@ private:
         if (rp_fallback_) j.render_pass = CompatRenderPass(j.color_formats, j.depth_format, j.stencil_format);
         j.layout = layout;
         new_pipelines_++;
+        if (!preloading_) {
+            game_new_pipelines_++;
+            RecordPipeline(vs, fs, vin, topology, color_formats, depth_nvn_format, depth_format);
+        }
         // pvr_safe: the first pipelines named before the driver builds them (a driver crash names the last one).
-        if (dsr::GetRuntime().config.pvr_safe && ++pvr_logged_ <= 16)
+        if (dsr::GetRuntime().config.pvr_safe && !preloading_ && ++pvr_logged_ <= 16)
             LOGI(kTag, "pvr_safe: building pipeline %d: vs %016llx fs %016llx, %zu bindings, %zu attributes, "
                  "%zu targets (first format %d), depth format %d, topology %d, %s",
                  pvr_logged_, (unsigned long long)(st_.program[0] ? st_.program[0]->hash : 0),
@@ -9299,7 +9588,7 @@ private:
                  int(j.topology), j.render_pass ? "render pass object" : "dynamic rendering");
 
         VkPipeline pipeline = VK_NULL_HANDLE;
-        if (dsr::GetRuntime().config.async_pipelines) {
+        if (dsr::GetRuntime().config.async_pipelines || preloading_) {
             // Compile in the background. A pipeline the driver has cached comes back within a few ms: wait that
             // long, so it is used this frame. A genuinely new one skips its draws until ready (no frame hitch).
             StartCompilers();
@@ -9307,9 +9596,11 @@ private:
                 std::lock_guard<std::mutex> lk(compile_mutex_);
                 compile_queue_.push_back(job);
             }
+            compile_queue_size_++;
             compile_cv_.notify_one();
             auto& entry = compiling_[fk.h];
             entry = {std::move(key), job};
+            if (preloading_) return VK_NULL_HANDLE;  // taken in by FinishCompile when a draw asks for it
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(2500);
             while (!job->done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -10420,6 +10711,11 @@ private:
         one_shot_waits_ = 0;
         desc_reused_ = 0;
         if (new_pipelines_) SavePipelineCache();
+        if (game_new_pipelines_ && dsr::GetRuntime().config.pipeline_preload)
+            LOGI(kTag, "pipeline preload: %llu new pipelines the game asked for (recorded for the next start; %zu on disk)",
+                 (unsigned long long)game_new_pipelines_, preload_on_disk_ + preload_pending_.size());
+        game_new_pipelines_ = 0;
+        FlushPreload();
         SaveShaderCache();
         if (shaders_from_disk_ || shaders_async_ || shader_skips_ || shader_waits_) {
             LOGI(kTag, "shaders: %llu loaded from the disk cache, %llu translated in the background (%.0f ms), %llu "

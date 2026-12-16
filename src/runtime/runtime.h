@@ -32,6 +32,9 @@ struct RuntimeConfig {
     bool unlocked_fps = false;
     int display_hz = 60;          // the screen's highest refresh rate at its resolution (from the activity)
     bool async_pipelines = true;  // compile new GPU pipelines off the render thread (no hitch; the draw waits a frame)
+    // pipeline_preload: pipelines used in earlier sessions (cache folder, vk_preload_<driver>.bin) are built in the
+    // background from the first frames, so areas seen before do not skip draws while theirs compile. 0 = off.
+    bool pipeline_preload = true;
     bool auto_capture = false;    // diagnostics: save a few frame captures automatically during play
     // detailed_logs (settings menu "Detailed diagnostic files", off by default): on = also the shader dump,
     // auto_capture (and the L3 + R3 capture), and every file kept; off = the run log (Info level) and the logcat

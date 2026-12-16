@@ -274,6 +274,30 @@ final class Strings {
                 "Extra threads for loading textures and geometry. Auto uses fewer on phones with 4 or fewer fast cores.");
         put("cpuscale_full", "Full");
         put("cpuscale_light", "Light");
+        put("preload_t",
+                "Pipeline preloading",
+                "Préchargement des pipelines",
+                "Pipelines vorladen",
+                "Precaricamento pipeline",
+                "Precarga de pipelines",
+                "Pré-carregamento de pipelines",
+                "Предзагрузка конвейеров",
+                "パイプラインの事前読み込み",
+                "파이프라인 미리 불러오기",
+                "管线预加载",
+                "管線預先載入");
+        put("preload_n",
+                "Builds the graphics pipelines of areas you've already visited while the game starts, so objects don't flicker in the first time you see them again.",
+                "Prépare au démarrage les pipelines graphiques des zones déjà visitées, pour que les objets ne clignotent plus quand vous les revoyez.",
+                "Baut beim Start die Grafik-Pipelines bereits besuchter Gebiete, damit Objekte beim Wiedersehen nicht flackern.",
+                "Prepara all'avvio le pipeline grafiche delle aree già visitate, così gli oggetti non sfarfallano quando le rivedi.",
+                "Prepara al iniciar las pipelines gráficas de las zonas ya visitadas, para que los objetos no parpadeen al volver a verlas.",
+                "Prepara ao iniciar os pipelines gráficos das áreas já visitadas, para que os objetos não pisquem ao vê-las de novo.",
+                "При запуске готовит графические конвейеры уже посещённых мест, чтобы объекты не мерцали при повторном появлении.",
+                "起動中に訪れたことのあるエリアのグラフィックパイプラインを準備し、再訪時に物体がちらつかないようにします。",
+                "시작할 때 이미 방문한 지역의 그래픽 파이프라인을 준비해, 다시 볼 때 물체가 깜빡이지 않게 합니다.",
+                "启动时预先构建已去过区域的图形管线，再次看到时物体不会闪烁。",
+                "啟動時預先建立已去過區域的圖形管線，再次看到時物體不會閃爍。");
         put("hints_t",
                 "Performance hints",
                 "Indications de performance",
