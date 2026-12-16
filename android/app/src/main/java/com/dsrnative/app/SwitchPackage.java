@@ -40,8 +40,9 @@ final class SwitchPackage {
     static final String[] SUPPORTED_BUILD_IDS = {
             "5a797a3a5da6c4f3468cb7c84e4dde63",  // 1.0.0
             "6569410c91c398e78ec76b418ee4cca8",  // 1.0.3
+            "df3766a2bb651a3e822828abf10b6f7b",  // 1.0.3 of title 01004AB00A260000 (region DV, issue #155)
     };
-    static final String[] SUPPORTED_VERSIONS = {"1.0.0", "1.0.3"};
+    static final String[] SUPPORTED_VERSIONS = {"1.0.0", "1.0.3", "1.0.3"};
 
     static boolean supported(String buildId) {
         return version(buildId) != null;
