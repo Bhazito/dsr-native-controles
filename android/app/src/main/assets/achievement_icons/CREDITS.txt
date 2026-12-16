@@ -1,0 +1,8 @@
+Achievement icons (Trophies tab)
+
+Achievement icons by kvse (https://github.com/kvse), licensed under CC BY 4.0
+(https://creativecommons.org/licenses/by/4.0/).
+
+The 82 images are named <achievement>.jpg for unlocked achievements and
+<achievement>_locked.jpg for locked ones. The app reads its built-in icons from
+this folder; images the player imports into achievement_icons take precedence.

@@ -85,8 +85,7 @@ public final class SettingsMenu {
     /** Controllers.java: a controller's profile (name, ids, axes, remapping); "" when it is gone. */
     static native void nativeControllerProfile(int deviceId, String profile);
 
-    static final int REQ_DRIVER = 4101, REQ_FOLDER = 4102, REQ_CHEATS = 4103, REQ_MODS = 4106, REQ_ICON_FILES = 4107,
-            REQ_ICON_FOLDER = 4108;
+    static final int REQ_DRIVER = 4101, REQ_FOLDER = 4102, REQ_CHEATS = 4103, REQ_MODS = 4106;
 
     private static String sSettingsPath = "", sDriversDir = "", sRunningDriver = "system", sGameDir = "",
             sDefaultGameDir = "";
@@ -100,7 +99,7 @@ public final class SettingsMenu {
         sRunningDriver = runningDriver == null || runningDriver.isEmpty() ? "system" : runningDriver;
         sGameDir = gameDir;
         sDefaultGameDir = defaultGameDir;
-        Achievements.setDir(new File(settingsPath).getParentFile());
+        Achievements.setDir(new File(settingsPath).getParentFile(), activity.getAssets());
         Achievements.checkCompletion(activity);
         Map<String, String> v = readSettings();
         // Performance mode used to set the geometry cache to 64 MB, now 96 MB: a 64 it set (the value from before it
@@ -230,16 +229,6 @@ public final class SettingsMenu {
 
     /** From GameActivity.onActivityResult: true if the result was for the menu. */
     static boolean onActivityResult(Activity activity, int requestCode, int resultCode, Intent data) {
-        if (requestCode == REQ_ICON_FILES || requestCode == REQ_ICON_FOLDER) {
-            if (sOpen == null || resultCode != Activity.RESULT_OK || data == null) return true;
-            List<Uri> picked = new ArrayList<>();
-            if (data.getClipData() != null)
-                for (int i = 0; i < data.getClipData().getItemCount(); i++) picked.add(data.getClipData().getItemAt(i).getUri());
-            else if (data.getData() != null)
-                picked.add(data.getData());
-            if (!picked.isEmpty()) sOpen.importIcons(picked, requestCode == REQ_ICON_FOLDER);
-            return true;
-        }
         if (requestCode != REQ_DRIVER && requestCode != REQ_FOLDER && requestCode != REQ_CHEATS
                 && requestCode != REQ_MODS) return false;
         Uri uri = resultCode == Activity.RESULT_OK && data != null ? data.getData() : null;
@@ -385,10 +374,10 @@ public final class SettingsMenu {
     private Dialog mDialog;
     private LinearLayout mBody;
     private ScrollView mScroll;
-    private static final String[] TAB_KEYS = {"tab_settings", "tab_driver", "tab_graphics", "tab_touch", "tab_cheats",
-            "tab_mods", "tab_trophies", "tab_language"};
-    private static final int TAB_SETTINGS = 0, TAB_DRIVER = 1, TAB_GRAPHICS = 2, TAB_TOUCH = 3, TAB_CHEATS = 4,
-            TAB_MODS = 5, TAB_TROPHIES = 6, TAB_LANGUAGE = 7;
+    private static final String[] TAB_KEYS = {"tab_settings", "tab_trophies", "tab_driver", "tab_graphics",
+            "tab_touch", "tab_cheats", "tab_mods", "tab_language"};
+    private static final int TAB_SETTINGS = 0, TAB_TROPHIES = 1, TAB_DRIVER = 2, TAB_GRAPHICS = 3, TAB_TOUCH = 4,
+            TAB_CHEATS = 5, TAB_MODS = 6, TAB_LANGUAGE = 7;
     private final TextView[] mTabs = new TextView[TAB_KEYS.length];
     private TextView mHint, mClose, mQuit, mScaleLabel;
     private int mTab = 0;
@@ -552,34 +541,8 @@ public final class SettingsMenu {
 
     private void buildTrophiesTab() {
         Achievements.forgetIcons();  // icons copied in while the game runs show up
-        final int all = Achievements.COUNT, found = Achievements.iconsFound();
-        final boolean iconsDone = found >= 2 * all;
+        final int all = Achievements.COUNT;
         section(Strings.t("tab_trophies"));
-
-        // First visit without the icons: import them, or go on without (the import stays below until they are in).
-        if (!iconsDone && !"1".equals(mValues.get("trophy_icons_asked"))) {
-            mBody.addView(text(Strings.t("trophies_intro_t"), 15, TEXT, true));
-            note(Strings.t("trophies_intro"));
-            TextView imp = chip(Strings.t("trophies_import_zip"), false);
-            imp.setGravity(Gravity.CENTER);
-            imp.setOnClickListener(v -> pickIcons());
-            TextView skip = chip(Strings.t("trophies_continue"), false);
-            skip.setGravity(Gravity.CENTER);
-            skip.setOnClickListener(v -> {
-                writeSetting("trophy_icons_asked", "1");
-                showTab(TAB_TROPHIES);
-            });
-            LinearLayout.LayoutParams a1 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            a1.topMargin = dp(12);
-            mBody.addView(imp, a1);
-            LinearLayout.LayoutParams a2 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            a2.topMargin = dp(8);
-            mBody.addView(skip, a2);
-            imp.requestFocus();
-            return;
-        }
 
         // "N of 41 unlocked", and per tier: its trophy, unlocked / all.
         int got = Achievements.unlockedCount();
@@ -613,18 +576,6 @@ public final class SettingsMenu {
         blp.topMargin = dp(6);
         mBody.addView(bar, blp);
         note(Strings.t("trophies_n"));
-
-        if (!iconsDone) {  // gone once all 82 are in
-            File icons = Achievements.iconsDir();
-            if (icons != null) note(Strings.t("trophies_icons", found, 2 * all, icons.getPath()));
-            TextView imp = chip(Strings.t("trophies_import_zip"), false);
-            imp.setGravity(Gravity.CENTER);
-            imp.setOnClickListener(v -> pickIcons());
-            LinearLayout.LayoutParams implp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            implp.topMargin = dp(8);
-            mBody.addView(imp, implp);
-        }
 
         java.text.DateFormat when = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,
                 java.text.DateFormat.SHORT, Locale.getDefault());
@@ -720,50 +671,6 @@ public final class SettingsMenu {
             android.util.Log.w("DSRNative", "cheats: nativeApply failed", e);
         }
         showTab(TAB_CHEATS);
-    }
-
-    /** Android's file picker for the icons: a .zip (images work too). */
-    private void pickIcons() {
-        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        i.addCategory(Intent.CATEGORY_OPENABLE);
-        i.setType("*/*");
-        i.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"application/zip", "application/x-zip-compressed",
-                "application/octet-stream", "image/*"});
-        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-        try {
-            mA.startActivityForResult(i, REQ_ICON_FILES);
-        } catch (Exception e) {
-            popup(Strings.t("no_fm_t"), Strings.t("no_fm"));
-        }
-    }
-
-    /** Copies the icons from picked files or a folder (on a worker thread), then shows the Trophies tab again. */
-    private void importIcons(final List<Uri> picked, final boolean folder) {
-        toast(Strings.t("trophies_import_working"));
-        new Thread(() -> {
-            java.util.Set<String> done = new java.util.HashSet<>();
-            String error = null;
-            int n = 0;
-            try {
-                n = folder ? Achievements.importTree(mA, picked.get(0), done) : Achievements.importFiles(mA, picked, done);
-            } catch (Exception e) {
-                android.util.Log.w("DSRNative", "achievements: icon import failed", e);
-                error = e.getMessage();
-            }
-            android.util.Log.i("DSRNative", "achievements: " + n + " icon(s) imported (" + done.size() + " different)");
-            final int copied = done.size();
-            final String err = error;
-            mA.runOnUiThread(() -> {
-                if (copied > 0) writeSetting("trophy_icons_asked", "1");
-                Achievements.forgetIcons();
-                int found = Achievements.iconsFound();
-                if (mTab == TAB_TROPHIES && mDialog != null && mDialog.isShowing()) showTab(TAB_TROPHIES);
-                String title = Strings.t("trophies_import_t");
-                if (err != null) popup(title, Strings.t("trophies_import_failed", err));
-                else if (copied == 0) popup(title, Strings.t("trophies_import_none"));
-                else popup(title, Strings.t("trophies_imported", copied, found, 2 * Achievements.COUNT));
-            });
-        }, "dsr-icon-import").start();
     }
 
     // ---- Graphics tab -------------------------------------------------------------------------------------------
