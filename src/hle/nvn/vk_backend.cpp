@@ -22,10 +22,12 @@
 #include <vulkan/vulkan.h>
 #include <adrenotools/bcenabler.h>
 #include <adrenotools/driver.h>
+#include <sys/system_properties.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -111,6 +113,20 @@ std::atomic<const char*>& PendingNotice() {
 int g_vk_lib_state = 0;        // 0 = not tried, 1 = loaded, 2 = failed
 bool g_custom_driver = false;  // the Vulkan functions come from a custom driver (settings gpu_driver)
 bool g_system_driver_only = false;
+// Turnip (Mesa freedreno) drives Adreno GPUs only. On another GPU (issue #153: Turnip_Gen8_V39 chosen on a
+// Mali-G51) it finds no GPU of its own, and libadrenotools then ran the system driver from its hooked library space
+// instead: an old Mali driver crashed there. Adreno: the KGSL device node, or the Vulkan hardware property.
+bool IsTurnipDriver(const std::string& name, const std::string& lib) {
+    std::string n = name + " " + lib;
+    for (char& c : n) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return n.find("turnip") != std::string::npos || n.find("freedreno") != std::string::npos;
+}
+bool AdrenoDevice(std::string* what) {
+    char v[PROP_VALUE_MAX] = "";
+    __system_property_get("ro.hardware.vulkan", v);
+    *what = v[0] ? v : "unknown";
+    return access("/dev/kgsl-3d0", F_OK) == 0 || strcmp(v, "adreno") == 0;
+}
 bool LoadVulkanLibrary() {
     int& state = g_vk_lib_state;
     if (state) return state == 1;
@@ -118,6 +134,20 @@ bool LoadVulkanLibrary() {
     const RuntimeConfig& cfg = GetRuntime().config;
     void* lib = nullptr;
     g_custom_driver = false;
+    std::string hw;
+    if (!cfg.gpu_driver_lib.empty() && !g_system_driver_only && IsTurnipDriver(cfg.gpu_driver, cfg.gpu_driver_lib) &&
+        !AdrenoDevice(&hw)) {
+        LOGW(kTag, "custom GPU driver %s is for Adreno GPUs only and this GPU is not one (Vulkan hardware: %s): "
+             "using the system driver", cfg.gpu_driver.c_str(), hw.c_str());
+        g_system_driver_only = true;
+        if (dsr::platform::SaveSetting("gpu_driver", "system")) {
+            LOGW(kTag, "gpu_driver set back to system in settings.txt");
+            char notice[160];
+            snprintf(notice, sizeof(notice), "GPU driver %s is for Adreno GPUs only: switched to System",
+                     cfg.gpu_driver.c_str());
+            dsr::platform::ShowNotice(notice);
+        }
+    }
     if (!cfg.gpu_driver_lib.empty() && !g_system_driver_only) {
         lib = adrenotools_open_libvulkan(RTLD_NOW | RTLD_LOCAL, ADRENOTOOLS_DRIVER_CUSTOM, nullptr,
                                          (cfg.native_lib_dir + "/").c_str(), cfg.gpu_driver_dir.c_str(),
@@ -1735,6 +1765,11 @@ public:
             if (swapchain_) swapchain_dirty_ = true;
         }
         if (swapchain_ && WantFifoHold() != fifo_switched_) swapchain_dirty_ = true;  // the 30 cap was set or lifted
+        // No swapchain yet and no game frame to show: wait for one, so the first swapchain already has its size
+        // (made at the window's size first, it was remade a frame later; issue #153).
+        if (!swapchain_ && !src && frame_w_ == 0 &&
+            (dsr::GetRuntime().config.compositor_scaling || dsr::GetRuntime().config.adaptive_output))
+            return;
         if (swapchain_) UpdatePacingMode();
         if (!EnsureSwapchain()) return;
         // Acquire, copy and present run on the recorder after this frame's commands; the render thread goes on.
@@ -3716,9 +3751,13 @@ private:
     }
     // present_mode mailbox: the swapchain is made FIFO for that, once the screen's refresh times are known (without
     // them nothing is held and mailbox is better).
+    // With display timing the refresh times come once the first swapchain presents: counted as known already, so
+    // the first swapchain is FIFO and not remade a few frames later (each remake is a stall; on old Mali drivers it
+    // crashed, issues #139 / #153).
     bool WantFifoHold() const {
         int64_t vs, vp;
-        return dsr::GetRuntime().config.present_mode == "mailbox" && HoldWanted() && g_vsync.Get(&vs, &vp);
+        return dsr::GetRuntime().config.present_mode == "mailbox" && HoldWanted() &&
+               (display_timing_ || g_vsync.Get(&vs, &vp));
     }
     bool sc_fifo_ = false, sc_mailbox_ = false;  // the swapchain's present mode
     bool fifo_switched_ = false;                 // made FIFO instead of mailbox (WantFifoHold when it was made)
@@ -3862,6 +3901,17 @@ private:
         ci.compositeAlpha = alpha;
         ci.presentMode = ChoosePresentMode();
         ci.clipped = VK_TRUE;
+        // Mali (issues #139, #153: Huawei P30 Lite, Mali-G51, driver 18.0): destroying a swapchain retired by
+        // handing it to vkCreateSwapchainKHR as oldSwapchain crashed in the driver (null + 0x98 in
+        // vkDestroySwapchainKHR). There the old one is destroyed first (the GPU waited for) and none is handed over;
+        // a remake may then show no new frame for a moment. Other GPUs keep the handover.
+        if (is_mali_ && swapchain_) {
+            if (!mali_sc_logged_) {
+                mali_sc_logged_ = true;
+                LOGI(kTag, "swapchain remade on Mali: the old one destroyed first (not handed over)");
+            }
+            DestroySwapchain(false);
+        }
         ci.oldSwapchain = swapchain_;
         VkSwapchainKHR sc = VK_NULL_HANDLE;
         VkResult r = vkCreateSwapchainKHR(device_, &ci, nullptr, &sc);
@@ -11154,7 +11204,8 @@ private:
         hud_layout_draws_++;
     }
     bool bc_patched_ = false, bc_forced_ = false;
-    bool is_mali_ = false;       // a Mali GPU (vendor 0x13B5 or "Mali" in its name)
+    bool is_mali_ = false;
+    bool mali_sc_logged_ = false;       // a Mali GPU (vendor 0x13B5 or "Mali" in its name)
     int mali_bc_ = 0;            // settings mali_bc (Mali only): 0 auto, 1 tested + native, 2 never native
     bool mip_skip_ = false;      // settings texture_mip_skip
     uint64_t mip_skipped_ = 0;   // images created without their top level
