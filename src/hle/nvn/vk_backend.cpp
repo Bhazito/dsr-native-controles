@@ -1701,6 +1701,7 @@ public:
         ReportDraws();
         ProfCollect();
         occ_frame_++;
+        if (dsr::GetRuntime().config.skip_hidden) OccBudgetFrame();
         if (occ_still_ < 1000000) occ_still_++;  // OccCamera sets it back to 0 when the camera moves
         // skip_hidden: keys of draws the game no longer issues (streamed geometry gets new addresses) go.
         if (occ_state_.size() > 12000 && (occ_frame_ & 127) == 0)
@@ -5334,6 +5335,7 @@ private:
                 dsr::platform::PreferFastCores("recorder thread");  // also restored if the system resets it
             else
                 KeepOffSlowCores();
+            dsr::platform::PerfHintThread("recorder thread");
             // How long to wait awake for the next batch before sleeping: adapts to how often that wait pays off.
             // A fixed 250 us wait caught few batches (they come every ~0.8 ms on average, an AYN Thor log: 12600
             // batches per 10 s) and took ~1.5 s of CPU per 10 s, a third of it reading the clock.
@@ -7699,7 +7701,8 @@ private:
         // ---- skip_hidden (experimental; from PR #47): world draws that covered no pixel lately are left out ----------
         uint64_t occ_key = 0;
         bool occ_query = false;
-        if (dsr::GetRuntime().config.skip_hidden && !capture_active_ && OccCandidate(p, colors, depth, shader_depth_test)) {
+        if (dsr::GetRuntime().config.skip_hidden && !capture_active_ && !OccPaused() &&
+            OccCandidate(p, colors, depth, shader_depth_test)) {
             bool any_color = false;
             for (Image* c : colors) any_color |= c != nullptr;
             const bool colour_writes = any_color && (st_.channel.mask & 0xF) != 0;
@@ -7714,10 +7717,12 @@ private:
                 if (depth->width != depth->height && occ_cam_frame_ != occ_frame_) OccCamera();
             } else if (OccKey(p, vin, uint32_t(depth->width), &occ_key)) {
                 occ_judged_++;
+                occ_win_judged_++;
                 if (!colors.empty() && colors[0] && occ_cam_frame_ != occ_frame_) OccCamera();
                 const int act = OccDecide(occ_key, false);
                 if (act == 2) {
                     occ_skipped_++;
+                    occ_win_skipped_++;
                     return;
                 }
                 occ_query = act == 1;
@@ -10199,11 +10204,15 @@ private:
         if (dsr::GetRuntime().config.skip_hidden)
             LOGI(kTag, "skip_hidden %s: %llu draws judged, %llu left out, %llu drawn with a visibility query (%llu of them "
                  "hidden ones while the camera turned fast), %llu kept until their retest's result, %llu came back into view, "
-                 "%zu draws tracked; %llu left out while the camera moved slowly (depth-only draws always drawn) (last 10 s)",
+                 "%zu draws tracked; %llu left out while the camera moved slowly, %llu in-view draws drawn without a "
+                 "query (history), %u frames paused (depth-only draws always drawn) (last 10 s)",
                  dsr::GetRuntime().config.skip_hidden == 1 ? "gentle" : "aggressive",
                  (unsigned long long)occ_judged_, (unsigned long long)occ_skipped_, (unsigned long long)occ_queried_,
                  (unsigned long long)occ_moving_frames_, (unsigned long long)occ_kept_, (unsigned long long)occ_woke_,
-                 occ_state_.size(), (unsigned long long)occ_slow_left_);
+                 occ_state_.size(), (unsigned long long)occ_slow_left_, (unsigned long long)occ_sampled_out_,
+                 occ_paused_frames_);
+        occ_sampled_out_ = 0;
+        occ_paused_frames_ = 0;
         occ_judged_ = occ_skipped_ = occ_queried_ = occ_woke_ = occ_moving_frames_ = occ_kept_ = 0;
         occ_slow_left_ = 0;
         prehash_used_ = prehash_inline_ = 0;
@@ -12017,6 +12026,7 @@ private:
         uint32_t last_test = 0;  // frame of the last draw that had a query
         uint32_t last_seen = 0;
         uint8_t hidden = 0;      // consecutive tests with no samples
+        uint8_t visible = 0;     // consecutive tests with samples (history: stable ones are tested less often)
         bool veto = false;       // a draw of this key was drawn without a query: its visibility is unknown
         uint64_t test_seq = 0;   // gentle: the submission whose query result settles the last retest
     };
@@ -12026,6 +12036,48 @@ private:
     std::unordered_map<uint64_t, OccState> occ_state_;
     uint32_t occ_frame_ = 0;
     uint64_t occ_skipped_ = 0, occ_queried_ = 0, occ_judged_ = 0, occ_woke_ = 0;
+    // History (2026-12-15): most of the queries' cost was on draws that are plainly in view, frame after frame. A key
+    // with kOccStableTests visible results in a row is drawn without a query and tested again only every
+    // kOccVisibleRetest frames (staggered by key); its first empty result puts it back to a query every frame. A key
+    // hidden for kOccLongHidden tests while the camera is still is retested every kOccLongRetest frames instead.
+    static constexpr uint8_t kOccStableTests = 3;
+    static constexpr uint32_t kOccVisibleRetest = 4;
+    static constexpr uint8_t kOccLongHidden = 16;
+    static constexpr uint32_t kOccLongRetest = 6;
+    uint64_t occ_sampled_out_ = 0;  // stable visible draws drawn without a query
+    // Budget: over each kOccWindow frames, when less than kOccMinSaved of the judged draws were left out the checks
+    // cost more than they save (open areas, Adreno): skip_hidden pauses for kOccPause frames (everything drawn, no
+    // queries), then tries again with its history cleared.
+    static constexpr uint32_t kOccWindow = 300;
+    static constexpr uint32_t kOccPause = 900;
+    static constexpr float kOccMinSaved = 0.04f;
+    uint64_t occ_win_judged_ = 0, occ_win_skipped_ = 0;
+    uint32_t occ_win_start_ = 0, occ_paused_until_ = 0, occ_pauses_ = 0, occ_paused_frames_ = 0;
+    bool OccPaused() const { return occ_frame_ < occ_paused_until_; }
+    // Once a frame (present).
+    void OccBudgetFrame() {
+        if (OccPaused()) {
+            occ_paused_frames_++;
+            if (occ_frame_ + 1 == occ_paused_until_) {
+                occ_state_.clear();  // stale results: start again with every draw drawn and tested
+                occ_win_start_ = occ_frame_ + 1;
+                occ_win_judged_ = occ_win_skipped_ = 0;
+            }
+            return;
+        }
+        if (occ_frame_ - occ_win_start_ < kOccWindow) return;
+        const float saved = occ_win_judged_ ? float(occ_win_skipped_) / float(occ_win_judged_) : 0.0f;
+        if (occ_win_judged_ > 2000 && saved < kOccMinSaved) {
+            occ_paused_until_ = occ_frame_ + kOccPause;
+            occ_pauses_++;
+            if (occ_pauses_ <= 20)
+                LOGI(kTag, "skip_hidden: only %.1f%% of %llu draws left out in the last %u frames: paused for %u frames "
+                     "(its checks would cost more than they save here)", saved * 100.0f,
+                     (unsigned long long)occ_win_judged_, kOccWindow, kOccPause);
+        }
+        occ_win_start_ = occ_frame_;
+        occ_win_judged_ = occ_win_skipped_ = 0;
+    }
     std::vector<uint64_t> occ_results_;
     std::unordered_map<uint64_t, bool> occ_agg_;
     // Only opaque world geometry: indexed triangles (lists or strips), depth tested, into a depth target at least 256
@@ -12125,7 +12177,10 @@ private:
             // Retests staggered by key, so the hidden geometry does not all come back on the same frame. While the
             // camera moves slowly (gentle), hidden draws are still left out, retested every kOccSlowRetest frames.
             const bool slow = gentle && occ_frame_ - occ_moved_frame_ < kOccStillFrames;
-            const uint32_t retest = slow ? kOccSlowRetest : gentle ? kOccGentleRetest : kOccRetest;
+            const bool still = occ_frame_ - occ_moved_frame_ >= kOccStillFrames;
+            const uint32_t retest = slow ? kOccSlowRetest
+                                    : still && s.hidden >= kOccLongHidden ? kOccLongRetest
+                                    : gentle ? kOccGentleRetest : kOccRetest;
             const uint32_t since = occ_frame_ - s.last_test;
             if (since < retest || (occ_frame_ + uint32_t(key >> 7)) % retest != 0) {
                 if (!peek && slow) occ_slow_left_++;
@@ -12133,6 +12188,14 @@ private:
             }
             if (peek) return 1;
             s.test_seq = submit_seq_ + 1;
+        } else if (s.visible >= kOccStableTests && s.last_test != occ_frame_ && !s.veto) {
+            // In view the last few tests: drawn without a query, tested again every kOccVisibleRetest frames.
+            const uint32_t since = occ_frame_ - s.last_test;
+            if (since < 2 * kOccVisibleRetest &&
+                (since < kOccVisibleRetest || (occ_frame_ + uint32_t(key >> 9)) % kOccVisibleRetest != 0)) {
+                if (!peek) occ_sampled_out_++;
+                return 0;
+            }
         }
         if (peek) return 1;
         s.last_test = occ_frame_;
@@ -12163,9 +12226,12 @@ private:
                 if (kv.second || it->second.veto) {
                     if (kv.second && it->second.hidden >= kOccHiddenTests) occ_woke_++;
                     it->second.hidden = 0;
+                    if (kv.second && !it->second.veto && it->second.visible < 255) it->second.visible++;
+                    if (!kv.second) it->second.visible = 0;
                     it->second.veto = false;
-                } else if (it->second.hidden < 255) {
-                    it->second.hidden++;
+                } else {
+                    it->second.visible = 0;
+                    if (it->second.hidden < 255) it->second.hidden++;
                 }
             }
         }

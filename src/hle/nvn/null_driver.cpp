@@ -615,6 +615,21 @@ void QueuePresentTexture(void* queue, void* window, int index) {
     // delaying the frames after a slow one (the catch-up) by its own schedule put them late for their refreshes.
     // Where the game turns its limiter off (loading screens, some menus) this one caps the frames again (they ran
     // uncapped: ~100 fps on a Thor, frames the screen never showed).
+    // Performance hints: the frame's work, from its start (the game's frame limiter) to here; without the limiter's
+    // start, present to present less this pace's own wait.
+    {
+        static int64_t slept_ns = 0;
+        const int64_t now_ns = now.time_since_epoch().count(), fs_ns = dsr::LastFrameStartNs();
+        const int64_t target_ns = 1000000000ll / fps;
+        static int64_t prev_ns = now_ns;
+        int64_t work = now_ns - fs_ns;
+        if (fs_ns <= 0 || work <= 0 || work > target_ns * 4) work = now_ns - prev_ns - slept_ns;
+        prev_ns = now_ns;
+        if (!was_paused) dsr::platform::PerfHintFrame(work, target_ns);
+        slept_ns = 0;
+        if (!dsr::LimiterPacedRecently() && next > now)
+            slept_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(next - now).count();
+    }
     if (dsr::LimiterPacedRecently())
         next = now;
     else if (next > now)

@@ -274,6 +274,30 @@ final class Strings {
                 "Extra threads for loading textures and geometry. Auto uses fewer on phones with 4 or fewer fast cores.");
         put("cpuscale_full", "Full");
         put("cpuscale_light", "Light");
+        put("hints_t",
+                "Performance hints",
+                "Indications de performance",
+                "Leistungshinweise",
+                "Suggerimenti prestazioni",
+                "Indicaciones de rendimiento",
+                "Dicas de desempenho",
+                "Подсказки производительности",
+                "パフォーマンスヒント",
+                "성능 힌트",
+                "性能提示",
+                "效能提示");
+        put("hints_n",
+                "Tells Android how long each frame takes, so it speeds up the CPU before a frame runs late. Android 13 and newer.",
+                "Indique à Android la durée de chaque image pour qu'il accélère le processeur avant un retard. Android 13 et plus.",
+                "Teilt Android mit, wie lange jedes Bild dauert, damit die CPU hochtaktet, bevor ein Bild zu spät kommt. Ab Android 13.",
+                "Comunica ad Android quanto dura ogni fotogramma, così accelera la CPU prima che un fotogramma ritardi. Android 13 e successivi.",
+                "Indica a Android cuánto tarda cada fotograma para que acelere la CPU antes de que uno se retrase. Android 13 o posterior.",
+                "Informa ao Android quanto cada quadro demora, para acelerar a CPU antes que um quadro atrase. Android 13 ou mais recente.",
+                "Сообщает Android, сколько длится каждый кадр, чтобы процессор ускорялся до того, как кадр опоздает. Android 13 и новее.",
+                "各フレームの所要時間を Android に伝え、フレームが遅れる前に CPU を高速化させます。Android 13 以降。",
+                "각 프레임에 걸린 시간을 Android에 알려 프레임이 늦기 전에 CPU 속도를 높입니다. Android 13 이상.",
+                "告诉 Android 每帧耗时，让它在帧延迟之前提升 CPU 频率。Android 13 及以上。",
+                "告訴 Android 每幀耗時，讓它在幀延遲之前提升 CPU 頻率。Android 13 以上。");
         put("corelimit_t", "Fast core limit (experimental)");
         put("corelimit_n",
                 "Uses only this many fast CPU cores, for testing. Off uses all of them.");

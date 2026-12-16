@@ -152,6 +152,7 @@ void* GameThread(void*) {
     Runtime& rt = GetRuntime();
     hle::os::AdoptMainThread("MainThread", kMainThreadStack, kMainThreadPriority);
     platform::PreferFastCores("game main thread", true);
+    platform::PerfHintThread("game main thread");
 
     const uintptr_t init_startup = rt.main.Export("nninitStartup");
     const uintptr_t init = rt.main.Export("_init");
