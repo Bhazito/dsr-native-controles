@@ -92,6 +92,11 @@ public final class SettingsMenu {
             sDefaultGameDir = "";
     private static SettingsMenu sOpen;
 
+    /** The game folder in use (the one with dvdbnd0.bdt ...), for reading the game's own art. */
+    static String gameDir() {
+        return sGameDir;
+    }
+
     /** Called by native code at game start. */
     public static void configure(Activity activity, String settingsPath, String driversDir, String runningDriver,
             String gameDir, String defaultGameDir) {

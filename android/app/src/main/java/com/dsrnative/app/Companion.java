@@ -5,6 +5,8 @@ import android.app.Presentation;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.ColorMatrix;
+import android.graphics.ColorMatrixColorFilter;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
@@ -63,6 +65,10 @@ final class Companion {
     static void configure(final Activity a, Map<String, String> v) {
         sMode = mode(v.get("second_screen"));
         sFps = !"0".equals(v.get("second_screen_fps"));
+        // The game's own HUD pieces and Estus icon, from the player's game files (GameArt); redrawn once they are in.
+        GameArt.load(SettingsMenu.gameDir(), () -> sHandler.post(() -> {
+            if (sScreen != null && sScreen.mPage != null) sScreen.mPage.invalidate();
+        }));
         a.runOnUiThread(() -> {
             sActivity = a;
             sStarted = true;  // configured from a running activity
@@ -235,6 +241,10 @@ final class Companion {
         private final Typeface mSerif = Typeface.create("serif", Typeface.NORMAL),
                 mSerifBold = Typeface.create("serif", Typeface.BOLD);
         private final RectF mR = new RectF();
+        private final Paint mArt = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
+        private final android.graphics.Rect mSrc = new android.graphics.Rect();
+        // The HUD fills are drawn brighter by the game than their texture: a little gain brings them close.
+        private final ColorMatrixColorFilter mHpGain = gain(1.7f), mSpGain = gain(1.35f), mDimGain = gain(0.55f);
         private final Path mPath = new Path();
         private final NumberFormat mNumbers = NumberFormat.getIntegerInstance(Locale.getDefault());
         private Bitmap mBackground;
@@ -548,6 +558,10 @@ final class Companion {
         }
 
         private void drawStatus(Canvas c, long now) {
+            if (GameArt.ready()) {
+                drawStatusArt(c, now);
+                return;
+            }
             // Humanity: a dark orb with a soft glow, the number in the middle.
             final float cx = 200, cy = 300, r = 112;
             mFill.setShader(new RadialGradient(cx, cy, r * 1.5f, new int[] {mHumanity > 0 ? 0x40E9DFC7 : 0x18E9DFC7, 0x00000000},
@@ -580,6 +594,24 @@ final class Companion {
             bar(c, left, 364, right, 402, mSp / (float) mMaxSp, 0f, SP_LO, SP_HI, 0f);
         }
 
+        /** drawStatus with the game's own HUD pieces (GameArt). */
+        private void drawStatusArt(Canvas c, long now) {
+            final float cx = 200, cy = 300, r = 124;
+            humanityArt(c, cx, cy, r);
+            text(c, upper(Strings.t("cmp_humanity")), cx, cy + r + 50, 26, DIM, Paint.Align.CENTER, false, 0.14f);
+            final float left = 370, right = W - 62;
+            text(c, Strings.t("cmp_hp"), left + 12, 200, 32, GOLD, Paint.Align.LEFT, true, 0.06f);
+            text(c, mNumbers.format(mHp) + " / " + mNumbers.format(mMaxHp), right - 8, 200, 34, PARCHMENT,
+                    Paint.Align.RIGHT, false, 0.02f);
+            final boolean low = mHp > 0 && mHp < mMaxHp * 0.3f;
+            float pulse = low ? 0.5f + 0.5f * (float) Math.sin(now / 160.0) : 0f;
+            gauge(c, left, 206, right, 290, mHp / (float) mMaxHp, mTrail / mMaxHp, GameArt.sRed, mHpGain, pulse);
+            text(c, Strings.t("cmp_stamina"), left + 12, 352, 28, GOLD, Paint.Align.LEFT, true, 0.06f);
+            text(c, mNumbers.format(mSp) + " / " + mNumbers.format(mMaxSp), right - 8, 352, 30, PARCHMENT,
+                    Paint.Align.RIGHT, false, 0.02f);
+            gauge(c, left, 358, right, 428, mSp / (float) mMaxSp, 0f, GameArt.sGreen, mSpGain, 0f);
+        }
+
         /** A HUD bar: dark well, coloured fill, pale damage trail, thin gold frame. */
         private void bar(Canvas c, float l, float t, float r, float b, float frac, float trail, int lo, int hi, float glow) {
             frac = Math.max(0f, Math.min(1f, frac));
@@ -610,6 +642,66 @@ final class Companion {
             c.drawRoundRect(mR, rad, rad, mStroke);
         }
 
+        private static ColorMatrixColorFilter gain(float g) {
+            ColorMatrix m = new ColorMatrix();
+            m.setScale(g, g, g, 1f);
+            return new ColorMatrixColorFilter(m);
+        }
+
+        /** A bitmap into a rectangle, with an optional colour filter and alpha. */
+        private void art(Canvas c, android.graphics.Bitmap b, float l, float t, float r, float bt,
+                ColorMatrixColorFilter f, int alpha) {
+            if (b == null || r <= l || bt <= t) return;
+            mSrc.set(0, 0, b.getWidth(), b.getHeight());
+            mR.set(l, t, r, bt);
+            mArt.setColorFilter(f);
+            mArt.setAlpha(alpha);
+            c.drawBitmap(b, mSrc, mR, mArt);
+            mArt.setColorFilter(null);
+            mArt.setAlpha(255);
+        }
+
+        /**
+         * A HUD gauge from the game's pieces: the grey well, the fill (stretched to the value), the yellow damage
+         * trail, and the game's frame with its ticks over them. (l, t, r, b) is the frame's rectangle.
+         */
+        private void gauge(Canvas c, float l, float t, float r, float b, float frac, float trail,
+                android.graphics.Bitmap fill, ColorMatrixColorFilter gain, float glow) {
+            frac = Math.max(0f, Math.min(1f, frac));
+            trail = Math.max(frac, Math.min(1f, trail));
+            final float h = b - t, it = t + h * GameArt.FRAME_TOP, ib = t + h * GameArt.FRAME_BOTTOM;
+            final float x0 = l + h * 0.05f, x1 = r - h * 0.03f, w = x1 - x0;
+            art(c, GameArt.sGrey, x0, it, x1, ib, mDimGain, 200);
+            if (trail > frac) art(c, GameArt.sYellow, x0 + w * frac, it, x0 + w * trail, ib, null, 230);
+            if (frac > 0f) art(c, fill, x0, it, x0 + w * frac, ib, gain, 255);
+            if (glow > 0f) {  // low HP: the fill flares
+                mFill.setColor((Math.round(glow * 90) << 24) | 0xFF5A3C);
+                c.drawRect(x0, it, x0 + w * frac, ib, mFill);
+            }
+            art(c, GameArt.sFrame, l, t, r, b, null, 255);
+        }
+
+        /** The HUD's humanity counter: stone disc, dark ring, pale ring, two glowing digits. */
+        private void humanityArt(Canvas c, float cx, float cy, float r) {
+            art(c, GameArt.sDisc, cx - r * 0.9f, cy - r * 0.84f, cx + r * 0.9f, cy + r * 0.84f, null, 255);
+            art(c, GameArt.sRingBlack, cx - r, cy - r, cx + r, cy + r, null, 255);
+            art(c, GameArt.sRingWhite, cx - r, cy - r, cx + r, cy + r, null, 160);
+            String n = String.format(Locale.ROOT, "%02d", Math.max(0, Math.min(99, mHumanity)));
+            final float gh = r * 0.95f;  // glyph height (the glow above the digit included)
+            float total = 0;
+            float[] ws = new float[n.length()];
+            for (int i = 0; i < n.length(); i++) {
+                android.graphics.Bitmap g = GameArt.sDigits[n.charAt(i) - '0'];
+                ws[i] = g.getWidth() * gh / g.getHeight();
+                total += ws[i] * 0.82f;
+            }
+            float x = cx - total / 2f - ws[0] * 0.09f;
+            for (int i = 0; i < n.length(); i++) {
+                art(c, GameArt.sDigits[n.charAt(i) - '0'], x, cy - gh * 0.56f, x + ws[i], cy + gh * 0.44f, null, 255);
+                x += ws[i] * 0.82f;
+            }
+        }
+
         private static int blend(int a, int b, float t) {
             int ar = a >> 16 & 255, ag = a >> 8 & 255, ab = a & 255, br = b >> 16 & 255, bg = b >> 8 & 255, bb = b & 255;
             return 0xFF000000 | Math.round(ar + (br - ar) * t) << 16 | Math.round(ag + (bg - ag) * t) << 8
@@ -632,6 +724,26 @@ final class Companion {
             plaque(c, l, t, r, b, Strings.t("cmp_estus"));
             final float fx = l + 110, fy = t + 170;
             final boolean has = mEstus > 0;
+            if (GameArt.ready()) {
+                // The game's own icon: the filled flask, or the empty one at 0 (or before it is found).
+                android.graphics.Bitmap icon = has ? GameArt.sEstusFull : GameArt.sEstusEmpty;
+                float ih = 200, iw = ih * icon.getWidth() / icon.getHeight();
+                art(c, icon, fx - iw / 2f, t + 62, fx + iw / 2f, t + 62 + ih, null, 255);
+            } else {
+                drawFlask(c, fx, fy, has);
+            }
+            String count = mEstus < 0 ? "–" : String.valueOf(mEstus);
+            text(c, count, l + 250, t + 205, 120, mEstus == 0 ? DIM : PARCHMENT, Paint.Align.LEFT, false, 0f);
+            if (mEstusLevel > 0) {
+                mText.setTextSize(120);
+                mText.setTypeface(mSerif);
+                float cw = mText.measureText(count);
+                text(c, "+" + mEstusLevel, l + 250 + cw + 18, t + 205, 44, GOLD, Paint.Align.LEFT, false, 0f);
+            }
+        }
+
+        /** Our own flask drawing (before the game's icon is loaded, or without it). */
+        private void drawFlask(Canvas c, float fx, float fy, boolean has) {
             // Glow behind a filled flask.
             if (has) {
                 mFill.setShader(new RadialGradient(fx, fy + 20, 120, new int[] {0x55F2A43A, 0x00F2A43A}, null,
@@ -658,15 +770,6 @@ final class Companion {
             c.drawRect(fx - 17, fy - 58, fx + 17, fy - 26, mStroke);
             mFill.setColor(0xFF5E4630);  // cork
             c.drawRoundRect(new RectF(fx - 22, fy - 76, fx + 22, fy - 56), 6, 6, mFill);
-            // Count and level.
-            String count = mEstus < 0 ? "–" : String.valueOf(mEstus);
-            text(c, count, l + 250, t + 205, 120, mEstus == 0 ? DIM : PARCHMENT, Paint.Align.LEFT, false, 0f);
-            if (mEstusLevel > 0) {
-                mText.setTextSize(120);
-                mText.setTypeface(mSerif);
-                float cw = mText.measureText(count);
-                text(c, "+" + mEstusLevel, l + 250 + cw + 18, t + 205, 44, GOLD, Paint.Align.LEFT, false, 0f);
-            }
         }
 
         private void drawSouls(Canvas c, long now) {
