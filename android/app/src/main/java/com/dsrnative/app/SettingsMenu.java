@@ -602,9 +602,9 @@ public final class SettingsMenu {
             View tierCup = Achievements.tierView(mA, i, false, dp(18));  // its tier's colours, locked or not
             ((LinearLayout.LayoutParams) tierCup.getLayoutParams()).rightMargin = dp(6);
             nameRow.addView(tierCup);
-            nameRow.addView(text(Achievements.NAMES[i], 15, on ? TEXT : DIM, true));
+            nameRow.addView(text(Achievements.name(i), 15, on ? TEXT : DIM, true));
             texts.addView(nameRow);
-            TextView d = text(Achievements.DESCRIPTIONS[i], 13, DIM, false);
+            TextView d = text(Achievements.description(i), 13, DIM, false);
             d.setPadding(0, dp(2), 0, 0);
             texts.addView(d);
             if (on) {

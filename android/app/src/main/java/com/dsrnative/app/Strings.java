@@ -31,6 +31,9 @@ final class Strings {
 
     static void setLanguage(String code) { sLang = indexOf(code); }
 
+    /** The menu language in use (index into CODES). */
+    static int language() { return sLang; }
+
     /** Index into CODES for the device's language (before settings.txt can be read). */
     static int deviceLanguage() {
         Locale l = Locale.getDefault();

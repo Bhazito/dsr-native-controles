@@ -110,6 +110,20 @@ final class Achievements {
         "Defeat Crossbreed Priscilla, the Lifehunter.",
     };
 
+    /** An achievement's name in the menu language (issue #158; English for logs is NAMES). */
+    static String name(int i) {
+        int l = Strings.language();
+        String[] row = l >= 0 && l < AchievementText.NAMES.length ? AchievementText.NAMES[l] : null;
+        return row != null && i < row.length ? row[i] : NAMES[i];
+    }
+
+    /** An achievement's description in the menu language. */
+    static String description(int i) {
+        int l = Strings.language();
+        String[] row = l >= 0 && l < AchievementText.DESCRIPTIONS.length ? AchievementText.DESCRIPTIONS[l] : null;
+        return row != null && i < row.length ? row[i] : DESCRIPTIONS[i];
+    }
+
     /** Icon file names (without _locked and the extension). */
     static final String[] ICONS = {
         "the_dark_soul", "to_link_the_fire", "dark_lord", "knights_honor", "wisdom_of_a_sage",
@@ -694,14 +708,15 @@ final class Achievements {
         card.addView(iconView(a, index, false, Math.round(48 * dp)));
 
         TextView title = new TextView(a);
-        title.setText(NAMES[index]);
+        final String shownName = name(index), shownDesc = description(index);
+        title.setText(shownName);
         title.setTextSize(15);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(Color.WHITE);
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
         TextView desc = new TextView(a);
-        desc.setText(DESCRIPTIONS[index]);
+        desc.setText(shownDesc);
         desc.setTextSize(13);
         desc.setTextColor(0xFFD0D0D0);
         desc.setMaxLines(2);
@@ -710,8 +725,8 @@ final class Achievements {
         // The text column's width: the wider of the title row and the description, up to a limit.
         int cs = Math.round(16 * dp), gap = Math.round(6 * dp);
         int maxW = Math.min(Math.round(420 * dp), Math.round(a.getResources().getDisplayMetrics().widthPixels * 0.45f));
-        int titleW = cs + gap + (int) Math.ceil(title.getPaint().measureText(NAMES[index])) + Math.round(2 * dp);
-        int descW = (int) Math.ceil(desc.getPaint().measureText(DESCRIPTIONS[index])) + Math.round(2 * dp);
+        int titleW = cs + gap + (int) Math.ceil(title.getPaint().measureText(shownName)) + Math.round(2 * dp);
+        int descW = (int) Math.ceil(desc.getPaint().measureText(shownDesc)) + Math.round(2 * dp);
         int colW = Math.min(maxW, Math.max(titleW, descW));
 
         LinearLayout texts = new LinearLayout(a);
