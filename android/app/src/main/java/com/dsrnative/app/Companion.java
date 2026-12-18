@@ -387,7 +387,7 @@ final class Companion {
                 mClock = clock;
                 dirty = true;
             }
-            if (now - mLastBatteryAt >= 20000 || mLastBatteryAt == 0) {
+            if (now - mLastBatteryAt >= 5000 || mLastBatteryAt == 0) {
                 mLastBatteryAt = now;
                 BatteryManager bm = (BatteryManager) getContext().getSystemService(Context.BATTERY_SERVICE);
                 if (bm != null) {
@@ -456,10 +456,11 @@ final class Companion {
         private Bitmap background(int w, int h) {
             Bitmap b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
             Canvas c = new Canvas(b);
-            c.drawColor(0xFF050504);
+            // Near-black grey, a touch lighter in the middle (no warm tint: the game's menus are neutral).
+            c.drawColor(0xFF0B0B0B);
             Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
             p.setShader(new RadialGradient(w * 0.5f, h * 0.42f, Math.max(w, h) * 0.75f,
-                    new int[] {0xFF1D1813, 0xFF100D0A, 0xFF050504}, new float[] {0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
+                    new int[] {0xFF1A1A1A, 0xFF131313, 0xFF0A0A0A}, new float[] {0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
             c.drawRect(0, 0, w, h, p);
             // A thin inset frame, like the game's menus.
             c.translate(mOffX, mOffY);
@@ -467,7 +468,7 @@ final class Companion {
             Paint f = new Paint(Paint.ANTI_ALIAS_FLAG);
             f.setStyle(Paint.Style.STROKE);
             f.setStrokeWidth(2f);
-            f.setColor(0x553E3322);
+            f.setColor(0x55383838);
             c.drawRoundRect(new RectF(22, 22, W - 22, H - 22), 26, 26, f);
             f.setColor(0x22C9A55C);
             c.drawRoundRect(new RectF(30, 30, W - 30, H - 30), 22, 22, f);
@@ -523,6 +524,24 @@ final class Companion {
                 mFill.setColor(col);
                 float inner = (bw - 6 - 8) * Math.max(0, Math.min(100, mBatteryPct)) / 100f;
                 c.drawRect(left + 4, top + 4, left + 4 + inner, top + bh - 4, mFill);
+                if (mCharging) {
+                    // A small lightning bolt in the middle of the battery, outlined so it shows on any fill.
+                    float bx = left + (bw - 6) / 2f, by = top + bh / 2f, s = bh * 0.42f;
+                    mPath.reset();
+                    mPath.moveTo(bx + s * 0.15f, by - s);
+                    mPath.lineTo(bx - s * 0.55f, by + s * 0.12f);
+                    mPath.lineTo(bx - s * 0.02f, by + s * 0.12f);
+                    mPath.lineTo(bx - s * 0.18f, by + s);
+                    mPath.lineTo(bx + s * 0.55f, by - s * 0.15f);
+                    mPath.lineTo(bx + s * 0.02f, by - s * 0.15f);
+                    mPath.close();
+                    mStroke.setStrokeWidth(3f);
+                    mStroke.setStrokeJoin(Paint.Join.ROUND);
+                    mStroke.setColor(0xFF0B0B0B);
+                    c.drawPath(mPath, mStroke);
+                    mFill.setColor(0xFFFFF4D6);
+                    c.drawPath(mPath, mFill);
+                }
                 text(c, mBattery, left - 14, 84, 36, PARCHMENT, Paint.Align.RIGHT, false, 0.02f);
             }
             divider(c, 118);
@@ -599,11 +618,11 @@ final class Companion {
 
         private void plaque(Canvas c, float l, float t, float r, float b, String label) {
             mR.set(l, t, r, b);
-            mFill.setShader(new LinearGradient(0, t, 0, b, 0xFF1B1712, 0xFF0D0B09, Shader.TileMode.CLAMP));
+            mFill.setShader(new LinearGradient(0, t, 0, b, 0xFF1A1A1A, 0xFF101010, Shader.TileMode.CLAMP));
             c.drawRoundRect(mR, 20, 20, mFill);
             mFill.setShader(null);
             mStroke.setStrokeWidth(2f);
-            mStroke.setColor(0xFF4A3D22);
+            mStroke.setColor(0xFF3C3C3C);
             c.drawRoundRect(mR, 20, 20, mStroke);
             text(c, upper(label), l + 30, t + 50, 26, DIM, Paint.Align.LEFT, false, 0.14f);
         }
@@ -713,7 +732,7 @@ final class Companion {
         }
 
         private void drawButton(Canvas c, RectF r, String label, boolean pressed) {
-            mFill.setColor(pressed ? 0xFF3A3122 : 0xFF14110D);
+            mFill.setColor(pressed ? 0xFF2E2E2E : 0xFF151515);
             c.drawRoundRect(r, 24, 24, mFill);
             mStroke.setStrokeWidth(2.5f);
             mStroke.setColor(pressed ? GOLD : GOLD_DIM);

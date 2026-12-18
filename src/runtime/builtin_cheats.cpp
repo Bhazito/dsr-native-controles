@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <string>
 #include <unordered_map>
 
 #include "common/log.h"
@@ -92,11 +94,13 @@ enum { kHp, kMaxHp, kSp, kMaxSp, kSouls, kHumanity, kEstus, kEstusLevel, kStatus
 std::atomic<int32_t> g_status[kStatusFields];
 std::atomic<bool> g_status_valid{false};
 uint32_t g_status_frame = 0;
-int32_t g_estus_logged = -2;  // the Estus entry last logged (id * 100 + drinks), to log each change once
+int32_t g_estus_logged = -2;
+uint8_t* g_status_player = nullptr;  // the Estus entry last logged (id * 100 + drinks), to log each change once
 
 void UpdateStatus(uint8_t* player, uint8_t* pgd) {
     if (!player || !pgd) {
         g_status_valid.store(false, std::memory_order_relaxed);
+        g_status_player = nullptr;
         return;
     }
     const auto put = [](int f, int32_t v) { g_status[f].store(v, std::memory_order_relaxed); };
@@ -111,11 +115,25 @@ void UpdateStatus(uint8_t* player, uint8_t* pgd) {
     put(kMaxSp, max_sp);
     put(kSouls, std::clamp(*At<int32_t>(pgd, 0x94), 0, 999999999));
     put(kHumanity, std::clamp(*At<int32_t>(pgd, 0x84), 0, 99));
-    if (g_status_frame++ % 15 == 0) {
-        int32_t estus = -1, level = -1, seen = -1;
-        ForEachItem(pgd, [&](uint8_t* e, int32_t, bool key) {
+    if (player != g_status_player) {  // a character loaded: its low goods once in the log (Estus diagnostics)
+        g_status_player = player;
+        std::string list;
+        int n = 0;
+        ForEachItem(pgd, [&](uint8_t* e, int32_t i, bool key) {
             const int32_t id = *At<int32_t>(e, 4);
-            if (key || *At<uint32_t>(e, 0) != 0x40000000 || id < 200 || id > 215 || estus >= 0) return;
+            if (*At<uint32_t>(e, 0) != 0x40000000 || id >= 400 || n++ >= 40) return;
+            char b[48];
+            snprintf(b, sizeof b, " %d x%d%s@%d", id, *At<int32_t>(e, 8), key ? "k" : "", i);
+            list += b;
+        });
+        LOGI(kTag, "second screen: goods below 400 (id xqty, k = key items, @index):%s", list.c_str());
+    }
+    if (g_status_frame++ % 15 == 0) {
+        // The flask is a key item (it can't be dropped): both parts of the inventory are searched.
+        int32_t estus = -1, level = -1, seen = -1;
+        ForEachItem(pgd, [&](uint8_t* e, int32_t, bool) {
+            const int32_t id = *At<int32_t>(e, 4);
+            if (*At<uint32_t>(e, 0) != 0x40000000 || id < 200 || id > 215 || estus >= 0) return;
             const int32_t qty = *At<int32_t>(e, 8);
             level = (id - 200) / 2;
             estus = (id & 1) ? qty : 0;
