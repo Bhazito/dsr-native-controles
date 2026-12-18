@@ -380,11 +380,14 @@ public final class SettingsMenu {
     private LinearLayout mBody;
     private ScrollView mScroll;
     private static final String[] TAB_KEYS = {"tab_settings", "tab_trophies", "tab_driver", "tab_graphics",
-            "tab_touch", "tab_cheats", "tab_mods", "tab_language"};
+            "tab_touch", "tab_cheats", "tab_mods", "tab_language", "tab_menu"};
     private static final int TAB_SETTINGS = 0, TAB_TROPHIES = 1, TAB_DRIVER = 2, TAB_GRAPHICS = 3, TAB_TOUCH = 4,
-            TAB_CHEATS = 5, TAB_MODS = 6, TAB_LANGUAGE = 7;
+            TAB_CHEATS = 5, TAB_MODS = 6, TAB_LANGUAGE = 7, TAB_MENU = 8;
+    // Console-style tab order (the classic order puts Trophies second).
+    private static final int[] CONSOLE_TABS = {TAB_SETTINGS, TAB_GRAPHICS, TAB_DRIVER, TAB_TOUCH, TAB_TROPHIES,
+            TAB_CHEATS, TAB_MODS, TAB_LANGUAGE, TAB_MENU};
     private final TextView[] mTabs = new TextView[TAB_KEYS.length];
-    private TextView mScaleLabel;
+    private TextView mHint, mClose, mQuit, mScaleLabel;
     private int mTab = 0;
     private boolean mEditingLayout;
     private Map<String, String> mValues = new HashMap<>();
@@ -398,6 +401,603 @@ public final class SettingsMenu {
         return Math.round(v * mDp);
     }
 
+    // ---- menu styles (settings.txt menu_style: classic, sidebar, console; the Menu tab switches) -----------------
+    private static final int STYLE_CLASSIC = 0, STYLE_SIDEBAR = 1, STYLE_CONSOLE = 2;
+    private int mStyle = STYLE_CLASSIC;
+    private boolean mReopening;  // switching style: the game stays held between the two menus
+
+    private static int styleOf(String v) {
+        if ("sidebar".equals(v)) return STYLE_SIDEBAR;
+        if ("console".equals(v)) return STYLE_CONSOLE;
+        return STYLE_CLASSIC;
+    }
+
+    private void open(int tab) {
+        mValues = readSettings();
+        mStyle = styleOf(mValues.get("menu_style"));
+        if (mStyle == STYLE_SIDEBAR) openSidebar(tab);
+        else if (mStyle == STYLE_CONSOLE) openConsole(tab < 0 ? TAB_SETTINGS : tab);
+        else openClassic(tab < 0 ? TAB_SETTINGS : tab);
+    }
+
+    private void relabel() {
+        if (mStyle == STYLE_SIDEBAR) relabelSidebar();
+        else if (mStyle == STYLE_CONSOLE) relabelConsole();
+        else relabelClassic();
+    }
+
+    private void showTab(int tab) {
+        boolean[] newPage = {true};
+        if (mStyle == STYLE_SIDEBAR) showTabSidebar(tab, newPage);
+        else if (mStyle == STYLE_CONSOLE) {
+            newPage[0] = mTab != tab || mBody.getChildCount() == 0;
+            for (int t : CONSOLE_TABS) mTabs[t].setTypeface(t == tab ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            mConsoleHelp.setText("");
+        }
+        mTab = tab;
+        for (int i = 0; i < mTabs.length; i++) mTabs[i].setSelected(i == tab);
+        mBody.removeAllViews();
+        mScaleLabel = null;
+        mValues = readSettings();
+        switch (tab) {
+            case TAB_SETTINGS: buildSettingsTab(); break;
+            case TAB_DRIVER: buildDriverTab(); break;
+            case TAB_GRAPHICS: buildGraphicsTab(); break;
+            case TAB_TOUCH: buildTouchTab(); break;
+            case TAB_CHEATS: buildCheatsTab(); break;
+            case TAB_MODS: buildModsTab(); break;
+            case TAB_TROPHIES: buildTrophiesTab(); break;
+            case TAB_MENU: buildMenuTab(); break;
+            default: buildLanguageTab(); break;
+        }
+        mScroll.scrollTo(0, 0);
+        if (mStyle == STYLE_SIDEBAR && newPage[0]) focusSidebar(tab);
+        if (mStyle == STYLE_CONSOLE) mTabs[tab].post(() -> {
+            HorizontalScrollView hs = (HorizontalScrollView) mConsoleTabBar.getParent();
+            hs.smoothScrollTo(Math.max(0, mTabs[tab].getLeft() - dp(60)), 0);
+        });
+    }
+
+    /** Menu tab: the menu's look. The menu reopens in the chosen style, on this tab. */
+    private void buildMenuTab() {
+        section(Strings.t("menu_style"));
+        note(Strings.t("menu_style_n"));
+        final String[] values = {"classic", "sidebar", "console"};
+        final String[] labels = {Strings.t("menu_classic"), Strings.t("menu_sidebar"), Strings.t("menu_console")};
+        String cur = mValues.containsKey("menu_style") ? mValues.get("menu_style") : "classic";
+        for (int i = 0; i < values.length; i++) {
+            final String v = values[i];
+            final TextView c = chip(labels[i], false);
+            c.setSelected(v.equals(cur));
+            c.setOnClickListener(x -> {
+                if (c.isSelected()) return;
+                if (!writeSetting("menu_style", v)) {
+                    cantSave();
+                    return;
+                }
+                switchStyle();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(8);
+            mBody.addView(c, lp);
+        }
+    }
+
+    private void switchStyle() {
+        final Activity a = mA;
+        mReopening = true;
+        try {
+            mDialog.dismiss();
+        } catch (Exception ignored) {
+        }
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+            try {
+                new SettingsMenu(a).open(TAB_MENU);
+            } catch (Exception e) {
+                android.util.Log.w("DSRNative", "settings menu: could not reopen", e);
+                sOpen = null;
+                nativeMenuOpen(false);
+            }
+        });
+    }
+
+    // ---- console style: a large card over the game, flat tabs (L1 / R1), settings in two columns with
+    // ◀ value ▶ rows, the focused entry's description at the bottom ---------------------------------------------
+    private static final int CARD_BG = 0xF2202124, ROW_FOCUS = 0xFF46474B, ROW_IDLE = 0xFF2A2B2F, CONSOLE_DIM = 0xFF9AA0A6,
+            QUIT_RED = 0xFFF08A6E;
+    private LinearLayout mConsoleTabBar;
+    private TextView mConsoleHelp, mConsoleKeys, mConsoleSave, mConsoleQuit, mConsoleClose, mConsoleL1, mConsoleR1;
+    private final java.util.WeakHashMap<View, String> mHelpOf = new java.util.WeakHashMap<>();
+
+    /** A settings row whose value D-pad left / right changes (console style). */
+    private static final class CyclerRow extends LinearLayout {
+        java.util.function.IntConsumer step;
+
+        CyclerRow(Context c) {
+            super(c);
+        }
+    }
+
+    /** Two columns: the children flow down the first, then the second (balanced; a heading stays with its row). */
+    private static final class ColumnFlow extends LinearLayout {
+        private final int gap;
+        private int split;
+        private int[] heights = new int[0];
+
+        ColumnFlow(Context c, int gap) {
+            super(c);
+            this.gap = gap;
+            setOrientation(VERTICAL);
+        }
+
+        private int colWidth(int w) {
+            return Math.max(0, (w - getPaddingLeft() - getPaddingRight() - gap) / 2);
+        }
+
+        @Override
+        protected void onMeasure(int ws, int hs) {
+            final int w = MeasureSpec.getSize(ws), colW = colWidth(w), n = getChildCount();
+            heights = new int[n];
+            int total = 0;
+            for (int i = 0; i < n; i++) {
+                View c = getChildAt(i);
+                if (c.getVisibility() == GONE) continue;
+                LayoutParams lp = (LayoutParams) c.getLayoutParams();
+                int cw = Math.max(0, colW - lp.leftMargin - lp.rightMargin);
+                int cws = lp.width == ViewGroup.LayoutParams.WRAP_CONTENT
+                        ? MeasureSpec.makeMeasureSpec(cw, MeasureSpec.AT_MOST)
+                        : MeasureSpec.makeMeasureSpec(lp.width > 0 ? Math.min(lp.width, cw) : cw, MeasureSpec.EXACTLY);
+                c.measure(cws, MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+                heights[i] = c.getMeasuredHeight() + lp.topMargin + lp.bottomMargin;
+                total += heights[i];
+            }
+            int best = n, bestMax = total, acc = 0;
+            for (int k = 1; k < n; k++) {
+                acc += heights[k - 1];
+                if ("section".equals(getChildAt(k - 1).getTag())) continue;  // a heading stays with what follows
+                int m = Math.max(acc, total - acc);
+                if (m < bestMax) {
+                    bestMax = m;
+                    best = k;
+                }
+            }
+            split = best;
+            setMeasuredDimension(w, bestMax + getPaddingTop() + getPaddingBottom());
+        }
+
+        @Override
+        protected void onLayout(boolean changed, int l, int t, int r, int b) {
+            final int colW = colWidth(r - l);
+            int y = getPaddingTop();
+            for (int i = 0; i < getChildCount(); i++) {
+                if (i == split) y = getPaddingTop();
+                View c = getChildAt(i);
+                if (c.getVisibility() == GONE) continue;
+                LayoutParams lp = (LayoutParams) c.getLayoutParams();
+                int x = getPaddingLeft() + (i < split ? 0 : colW + gap) + lp.leftMargin;
+                c.layout(x, y + lp.topMargin, x + c.getMeasuredWidth(), y + lp.topMargin + c.getMeasuredHeight());
+                y += heights[i];
+            }
+        }
+    }
+
+    private void openConsole(int tab) {
+        sOpen = this;
+        nativeMenuOpen(true);
+        TouchControls.releaseForMenu();
+        mValues = readSettings();
+
+        FrameLayout root = new FrameLayout(mA);
+        root.setBackgroundColor(0x66000000);
+        root.setOnClickListener(v -> mDialog.dismiss());
+
+        LinearLayout card = new LinearLayout(mA);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setClickable(true);
+        card.setBackground(rounded(CARD_BG, 26, 0));
+        card.setPadding(dp(22), dp(10), dp(22), dp(12));
+
+        // Header: L1  tabs  R1 ... Save logs  Quit
+        LinearLayout header = new LinearLayout(mA);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        mConsoleL1 = text("L1", 13, CONSOLE_DIM, false);
+        mConsoleL1.setPadding(0, 0, dp(6), 0);
+        header.addView(mConsoleL1);
+        HorizontalScrollView tabScroll = new HorizontalScrollView(mA);
+        tabScroll.setHorizontalScrollBarEnabled(false);
+        mConsoleTabBar = new LinearLayout(mA);
+        mConsoleTabBar.setOrientation(LinearLayout.HORIZONTAL);
+        for (int t : CONSOLE_TABS) {
+            final int tt = t;
+            mTabs[t] = consoleTab();
+            mTabs[t].setOnClickListener(v -> showTab(tt));
+            mConsoleTabBar.addView(mTabs[t]);
+        }
+        tabScroll.addView(mConsoleTabBar);
+        header.addView(tabScroll, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        mConsoleR1 = text("R1", 13, CONSOLE_DIM, false);
+        mConsoleR1.setPadding(dp(6), 0, dp(12), 0);
+        header.addView(mConsoleR1);
+        mConsoleSave = consoleButton(GOLD);
+        mConsoleSave.setOnClickListener(v -> consoleSaveLogs());
+        header.addView(mConsoleSave);
+        mConsoleQuit = consoleButton(QUIT_RED);
+        mConsoleQuit.setOnClickListener(v -> confirmExit());
+        header.addView(mConsoleQuit);
+        card.addView(header);
+        card.addView(consoleDivider());
+
+        mScroll = new ScrollView(mA);
+        mScroll.setFillViewport(true);
+        mScroll.setVerticalScrollBarEnabled(false);
+        mBody = new ColumnFlow(mA, dp(28));
+        mBody.setPadding(0, dp(8), 0, dp(8));
+        mScroll.addView(mBody, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        card.addView(mScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+
+        // Footer: the focused entry's description and the buttons' uses ... Close
+        card.addView(consoleDivider());
+        LinearLayout footer = new LinearLayout(mA);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.CENTER_VERTICAL);
+        footer.setPadding(dp(6), dp(8), 0, 0);
+        LinearLayout notes = new LinearLayout(mA);
+        notes.setOrientation(LinearLayout.VERTICAL);
+        mConsoleHelp = text("", 15, TEXT, false);
+        mConsoleHelp.setMaxLines(2);
+        mConsoleHelp.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        notes.addView(mConsoleHelp);
+        mConsoleKeys = text("", 13, CONSOLE_DIM, false);
+        mConsoleKeys.setPadding(0, dp(2), 0, 0);
+        notes.addView(mConsoleKeys);
+        footer.addView(notes, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        mConsoleClose = consoleButton(GOLD);
+        mConsoleClose.setOnClickListener(v -> mDialog.dismiss());
+        footer.addView(mConsoleClose);
+        card.addView(footer);
+
+        FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT);
+        clp.setMargins(dp(20), dp(18), dp(20), dp(18));
+        root.addView(card, clp);
+        relabelConsole();
+        // The focused entry's description, in the footer.
+        root.getViewTreeObserver().addOnGlobalFocusChangeListener((oldF, newF) -> {
+            String h = null;
+            for (View v = newF; v != null && h == null; v = v.getParent() instanceof View ? (View) v.getParent() : null) {
+                h = mHelpOf.get(v);
+                if (v == mBody) break;
+            }
+            if (mConsoleHelp != null) mConsoleHelp.setText(h == null ? "" : h);
+        });
+
+        mDialog = new Dialog(mA, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen);
+        mDialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        mDialog.setContentView(root);
+        Window w = mDialog.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        }
+        mDialog.setOnDismissListener(d -> {
+            sOpen = null;
+            if (!mEditingLayout && !mReopening) nativeMenuOpen(false);
+        });
+        mDialog.setOnKeyListener((d, keyCode, e) -> {
+            boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
+            View f = mDialog.getCurrentFocus();
+            switch (keyCode) {
+                case KeyEvent.KEYCODE_BUTTON_B:
+                case KeyEvent.KEYCODE_BACK:
+                    if (down && e.getRepeatCount() == 0) mDialog.dismiss();
+                    return true;
+                case KeyEvent.KEYCODE_BUTTON_A:
+                    if (down && e.getRepeatCount() == 0 && f != null) f.performClick();
+                    return true;
+                case KeyEvent.KEYCODE_DPAD_LEFT:
+                case KeyEvent.KEYCODE_DPAD_RIGHT:
+                    if (f instanceof CyclerRow && ((CyclerRow) f).step != null) {
+                        if (down) ((CyclerRow) f).step.accept(keyCode == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : 1);
+                        return true;
+                    }
+                    return false;
+                case KeyEvent.KEYCODE_BUTTON_L1:
+                case KeyEvent.KEYCODE_BUTTON_R1:
+                    if (down && e.getRepeatCount() == 0) {
+                        int at = 0;
+                        for (int i = 0; i < CONSOLE_TABS.length; i++)
+                            if (CONSOLE_TABS[i] == mTab) at = i;
+                        int dir = keyCode == KeyEvent.KEYCODE_BUTTON_L1 ? -1 : 1;
+                        int next = CONSOLE_TABS[(at + dir + CONSOLE_TABS.length) % CONSOLE_TABS.length];
+                        showTab(next);
+                        mTabs[next].requestFocus();
+                    }
+                    return true;
+                case KeyEvent.KEYCODE_BUTTON_START:
+                case KeyEvent.KEYCODE_BUTTON_SELECT:
+                    return true;
+                default:
+                    return false;
+            }
+        });
+        showTab(tab);
+        GameActivity.showImmersive(mDialog);
+        if (w != null) w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        card.setAlpha(0f);
+        card.setScaleX(0.97f);
+        card.setScaleY(0.97f);
+        card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(160).setInterpolator(new DecelerateInterpolator())
+                .start();
+        mBody.post(() -> {
+            View first = mBody.focusSearch(View.FOCUS_DOWN);
+            if (first != null) first.requestFocus();
+            else mTabs[tab].requestFocus();
+        });
+    }
+
+    private void relabelConsole() {
+        for (int t : CONSOLE_TABS) mTabs[t].setText(Strings.t(TAB_KEYS[t]));
+        mConsoleSave.setText(Strings.t("m_save_logs"));
+        mConsoleQuit.setText(Strings.t("quit"));
+        mConsoleClose.setText(Strings.t("close"));
+        mConsoleKeys.setText(Strings.t("console_keys"));
+    }
+
+    private TextView consoleTab() {
+        TextView t = new TextView(mA);
+        t.setTextSize(19);
+        t.setTextColor(new ColorStateList(new int[][] {{android.R.attr.state_selected}, {}},
+                new int[] {Color.WHITE, CONSOLE_DIM}));
+        t.setGravity(Gravity.CENTER);
+        t.setPadding(dp(14), dp(14), dp(14), dp(12));
+        t.setFocusable(true);
+        t.setClickable(true);
+        GradientDrawable line = new GradientDrawable();
+        line.setColor(GOLD);
+        line.setCornerRadius(dp(2));
+        android.graphics.drawable.LayerDrawable under =
+                new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[] {line});
+        under.setLayerGravity(0, Gravity.BOTTOM | Gravity.FILL_HORIZONTAL);
+        under.setLayerHeight(0, dp(3));
+        android.graphics.drawable.LayerDrawable focusSel = new android.graphics.drawable.LayerDrawable(
+                new android.graphics.drawable.Drawable[] {rounded(ROW_FOCUS, 10, 0), line});
+        focusSel.setLayerGravity(1, Gravity.BOTTOM | Gravity.FILL_HORIZONTAL);
+        focusSel.setLayerHeight(1, dp(3));
+        StateListDrawable bg = new StateListDrawable();
+        bg.addState(new int[] {android.R.attr.state_selected, android.R.attr.state_focused}, focusSel);
+        bg.addState(new int[] {android.R.attr.state_selected}, under);
+        bg.addState(new int[] {android.R.attr.state_focused}, rounded(ROW_FOCUS, 10, 0));
+        bg.addState(new int[] {}, new ColorDrawable(Color.TRANSPARENT));
+        t.setBackground(bg);
+        return t;
+    }
+
+    private TextView consoleButton(int color) {
+        TextView t = new TextView(mA);
+        t.setTextSize(19);
+        t.setTextColor(color);
+        t.setPadding(dp(16), dp(10), dp(16), dp(10));
+        t.setFocusable(true);
+        t.setClickable(true);
+        StateListDrawable bg = new StateListDrawable();
+        bg.addState(new int[] {android.R.attr.state_focused}, rounded(ROW_FOCUS, 10, GOLD));
+        bg.addState(new int[] {android.R.attr.state_pressed}, rounded(ROW_FOCUS, 10, 0));
+        bg.addState(new int[] {}, new ColorDrawable(Color.TRANSPARENT));
+        t.setBackground(bg);
+        return t;
+    }
+
+    private View consoleDivider() {
+        View v = new View(mA);
+        v.setBackgroundColor(0xFF3C3D41);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                Math.max(1, dp(1)));
+        lp.topMargin = dp(2);
+        lp.bottomMargin = dp(2);
+        v.setLayoutParams(lp);
+        return v;
+    }
+
+    private void consoleSaveLogs() {
+        final String logs = new File(new File(sSettingsPath).getParentFile(), "logs").getPath();
+        mConsoleSave.setEnabled(false);
+        mConsoleSave.setText(Strings.t("share_working"));
+        LogShare.save(mA, logs, (ok, message) -> {
+            mConsoleSave.setEnabled(true);
+            mConsoleSave.setText(Strings.t("m_save_logs"));
+            popup(Strings.t("m_save_logs"), message);
+        });
+    }
+
+    /** Row background in the console style: flat, a gold outline when it has the controller's focus. */
+    private StateListDrawable consoleRowBg(boolean filled) {
+        StateListDrawable bg = new StateListDrawable();
+        bg.addState(new int[] {android.R.attr.state_focused}, rounded(ROW_FOCUS, 12, GOLD));
+        bg.addState(new int[] {android.R.attr.state_pressed}, rounded(ROW_FOCUS, 12, 0));
+        bg.addState(new int[] {}, filled ? rounded(ROW_IDLE, 12, 0) : new ColorDrawable(Color.TRANSPARENT));
+        return bg;
+    }
+
+    /** A "label  ◀ value ▶" row (console style) for a choice or a switch. */
+    private void consoleCycler(final String key, final String title, String noteText, final String[] values,
+            final String[] labels, String def) {
+        String cur = mValues.containsKey(key) ? mValues.get(key) : def;
+        int at = 0;
+        for (int i = 0; i < values.length; i++)
+            if (same(values[i], cur)) at = i;
+        final int[] idx = {at};
+        final CyclerRow row = new CyclerRow(mA);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(18), dp(12), dp(12), dp(12));
+        row.setFocusable(true);
+        row.setClickable(true);
+        row.setBackground(consoleRowBg(false));
+        TextView label = text(title, 18, TEXT, false);
+        label.setMaxLines(2);
+        row.addView(label, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        final TextView left = text("\u25C0", 12, CONSOLE_DIM, false), right = text("\u25B6", 12, CONSOLE_DIM, false);
+        left.setPadding(dp(10), dp(6), dp(8), dp(6));
+        right.setPadding(dp(8), dp(6), dp(6), dp(6));
+        final TextView value = text("", 18, TEXT, false);
+        value.setGravity(Gravity.CENTER);
+        value.setMinWidth(dp(96));
+        value.setMaxWidth(dp(240));
+        value.setSingleLine(true);
+        value.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        row.addView(left);
+        row.addView(value);
+        row.addView(right);
+        final Runnable paint = () -> value.setText(labels[idx[0]]);
+        paint.run();
+        row.step = dir -> {
+            int n = (idx[0] + dir + values.length) % values.length;
+            if (!writeSetting(key, values[n])) {
+                cantSave();
+                return;
+            }
+            idx[0] = n;
+            paint.run();
+            mValues.put(key, values[n]);
+            applyChoice(key, title, values[n]);
+        };
+        row.setOnClickListener(v -> row.step.accept(1));
+        left.setOnClickListener(v -> row.step.accept(-1));
+        right.setOnClickListener(v -> row.step.accept(1));
+        if (noteText != null) mHelpOf.put(row, noteText);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(4);
+        mBody.addView(row, lp);
+    }
+
+    // ---- classic style: the dialog with tabs along its top (the default) ----------------------------------------
+    private void openClassic(int tab) {
+        sOpen = this;
+        nativeMenuOpen(true);
+        TouchControls.releaseForMenu();
+        mValues = readSettings();
+
+        LinearLayout root = new LinearLayout(mA);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(18), dp(14), dp(18), dp(12));
+        root.setBackground(rounded(PANEL, 14, 0xFF4A3D22));
+
+        LinearLayout header = new LinearLayout(mA);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = text("DSR Native", 20, GOLD, true);
+        header.addView(title);
+        // Tabs: scroll sideways when the names do not fit (long words in some languages, small screens).
+        HorizontalScrollView tabScroll = new HorizontalScrollView(mA);
+        tabScroll.setHorizontalScrollBarEnabled(false);
+        tabScroll.setFillViewport(true);
+        LinearLayout tabs = new LinearLayout(mA);
+        tabs.setOrientation(LinearLayout.HORIZONTAL);
+        tabs.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        for (int i = 0; i < mTabs.length; i++) {
+            final int t = i;
+            mTabs[i] = chip("", true);
+            mTabs[i].setOnClickListener(v -> showTab(t));
+            narrow(mTabs[i]);
+            ((LinearLayout.LayoutParams) mTabs[i].getLayoutParams()).leftMargin = dp(6);
+            tabs.addView(mTabs[i]);
+        }
+        tabScroll.addView(tabs, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        tlp.leftMargin = dp(10);
+        header.addView(tabScroll, tlp);
+        mClose = chip("", true);
+        mClose.setOnClickListener(v -> mDialog.dismiss());
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.leftMargin = dp(12);
+        header.addView(mClose, clp);
+        // Quit: ends the game (TV boxes and controllers have no easy way to close the app). Asks first.
+        mQuit = chip("", true);
+        mQuit.setOnClickListener(v -> confirmExit());
+        narrow(mClose);
+        narrow(mQuit);
+        LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        qlp.leftMargin = dp(8);
+        header.addView(mQuit, qlp);
+        root.addView(header);
+
+        mHint = text("", 12, DIM, false);
+        mHint.setPadding(0, dp(4), 0, dp(8));
+        mHint.setVisibility(View.GONE);  // the controls hint is not shown any more (the first-launch tip has it)
+        root.addView(mHint);
+        View headGap = new View(mA);
+        root.addView(headGap, new LinearLayout.LayoutParams(1, dp(10)));
+        relabelClassic();
+
+        mScroll = new ScrollView(mA);
+        mScroll.setFillViewport(true);
+        mBody = new LinearLayout(mA);
+        mBody.setOrientation(LinearLayout.VERTICAL);
+        mScroll.addView(mBody, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(mScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+
+        mDialog = new Dialog(mA);
+        mDialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        mDialog.setContentView(root);
+        Window w = mDialog.getWindow();
+        if (w != null) w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        mDialog.setCanceledOnTouchOutside(true);
+        mDialog.setOnDismissListener(d -> {
+            sOpen = null;
+            if (!mEditingLayout && !mReopening) nativeMenuOpen(false);  // the layout editor keeps the game held
+        });
+        mDialog.setOnKeyListener((d, keyCode, e) -> {
+            boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
+            switch (keyCode) {
+                case KeyEvent.KEYCODE_BUTTON_B:
+                case KeyEvent.KEYCODE_BACK:
+                    if (down && e.getRepeatCount() == 0) mDialog.dismiss();
+                    return true;
+                case KeyEvent.KEYCODE_BUTTON_A: {
+                    if (down && e.getRepeatCount() == 0) {
+                        View f = mDialog.getCurrentFocus();
+                        if (f != null) f.performClick();
+                    }
+                    return true;
+                }
+                case KeyEvent.KEYCODE_BUTTON_L1:
+                    if (down && e.getRepeatCount() == 0) showTab((mTab + mTabs.length - 1) % mTabs.length);
+                    return true;
+                case KeyEvent.KEYCODE_BUTTON_R1:
+                    if (down && e.getRepeatCount() == 0) showTab((mTab + 1) % mTabs.length);
+                    return true;
+                case KeyEvent.KEYCODE_BUTTON_START:
+                case KeyEvent.KEYCODE_BUTTON_SELECT:
+                    return true;  // the - and + that opened the menu: nothing
+                default:
+                    return false;
+            }
+        });
+        showTab(tab);
+        GameActivity.showImmersive(mDialog);
+        if (w != null) {
+            DisplayMetrics m = mA.getResources().getDisplayMetrics();
+            w.setLayout(Math.round(m.widthPixels * 0.86f), Math.round(m.heightPixels * 0.92f));
+        }
+        mTabs[tab].requestFocus();
+    }
+
+    /** Texts of the tabs, Close and the hint, in the menu's language. */
+    private void relabelClassic() {
+        for (int i = 0; i < mTabs.length; i++) mTabs[i].setText(Strings.t(TAB_KEYS[i]));
+        mClose.setText(Strings.t("close"));
+        mQuit.setText(Strings.t("quit"));
+        mHint.setText(Strings.t("hint"));
+    }
+
     // ---- the menu: a drawer sliding in from the left over the game (menu2) --------------------------------------
     // Return / Settings / Graphics / Controls / Language / Save logs ... Exit, like Dolphin's in-game menu. A page
     // opens in a panel beside the drawer; pages with more than one part (Settings: general, trophies, cheats, mods;
@@ -406,7 +1006,7 @@ public final class SettingsMenu {
     private static final int DRAWER_BG = 0xF5000000, PAGE_BG = 0xF7121212, DIVIDER = 0xFF2E2E2E,
             ITEM_FOCUS = 0xFF262626;
     private static final int[][] PAGES = {
-            {TAB_SETTINGS, TAB_TROPHIES, TAB_CHEATS, TAB_MODS},
+            {TAB_SETTINGS, TAB_TROPHIES, TAB_CHEATS, TAB_MODS, TAB_MENU},
             {TAB_GRAPHICS, TAB_DRIVER},
             {TAB_TOUCH},
             {TAB_LANGUAGE}};
@@ -419,7 +1019,7 @@ public final class SettingsMenu {
     private int mDrawerW, mPageIndex = -1;
     private boolean mClosing;
 
-    private void open(int tab) {
+    private void openSidebar(int tab) {
         sOpen = this;
         nativeMenuOpen(true);
         TouchControls.releaseForMenu();
@@ -497,7 +1097,7 @@ public final class SettingsMenu {
                 ViewGroup.LayoutParams.MATCH_PARENT);
         plp.leftMargin = mDrawerW;
         mRoot.addView(mPage, plp);
-        relabel();
+        relabelSidebar();
 
         mDialog = new Dialog(mA, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen);
         mDialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -510,7 +1110,7 @@ public final class SettingsMenu {
         }
         mDialog.setOnDismissListener(d -> {
             sOpen = null;
-            if (!mEditingLayout) nativeMenuOpen(false);  // the layout editor keeps the game held
+            if (!mEditingLayout && !mReopening) nativeMenuOpen(false);  // the layout editor keeps the game held
         });
         mDialog.setOnKeyListener((d, keyCode, e) -> {
             boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
@@ -664,7 +1264,7 @@ public final class SettingsMenu {
     }
 
     /** Texts of the drawer, the page and its tabs, in the menu's language. */
-    private void relabel() {
+    private void relabelSidebar() {
         for (int i = 0; i < mTabs.length; i++) mTabs[i].setText(Strings.t(TAB_KEYS[i]));
         for (int i = 0; i < mItems.length; i++) mItems[i].setText(Strings.t(PAGE_KEYS[i]));
         mReturn.setText(Strings.t("m_return"));
@@ -680,10 +1280,10 @@ public final class SettingsMenu {
         return 0;
     }
 
-    private void showTab(int tab) {
+    private void showTabSidebar(int tab, boolean[] newPageOut) {
         final int page = pageOf(tab);
         final boolean newPage = page != mPageIndex;
-        mTab = tab;
+        newPageOut[0] = newPage;
         mPageIndex = page;
         for (int i = 0; i < mItems.length; i++) mItems[i].setSelected(i == page);
         if (newPage) {
@@ -692,34 +1292,20 @@ public final class SettingsMenu {
                 for (int t : PAGES[page]) mTabBar.addView(mTabs[t]);
             mPageTitle.setText(Strings.t(PAGE_KEYS[page]));
         }
-        for (int i = 0; i < mTabs.length; i++) mTabs[i].setSelected(i == tab);
         if (mPage.getVisibility() != View.VISIBLE) {
             mPage.setAlpha(0f);
             mPage.setVisibility(View.VISIBLE);
             mPage.animate().alpha(1f).setDuration(150).start();
         }
-        mBody.removeAllViews();
-        mScaleLabel = null;
-        mValues = readSettings();
-        switch (tab) {
-            case TAB_SETTINGS: buildSettingsTab(); break;
-            case TAB_DRIVER: buildDriverTab(); break;
-            case TAB_GRAPHICS: buildGraphicsTab(); break;
-            case TAB_TOUCH: buildTouchTab(); break;
-            case TAB_CHEATS: buildCheatsTab(); break;
-            case TAB_MODS: buildModsTab(); break;
-            case TAB_TROPHIES: buildTrophiesTab(); break;
-            default: buildLanguageTab(); break;
-        }
-        mScroll.scrollTo(0, 0);
-        // The controller's focus: on the tab when the page has tabs, else on the page's first entry.
-        if (newPage) {
-            if (PAGES[page].length > 1) mTabs[tab].requestFocus();
-            else mBody.post(() -> {
-                View f = mBody.focusSearch(View.FOCUS_DOWN);
-                if (f != null && f != mItems[page]) f.requestFocus();
-            });
-        }
+    }
+
+    private void focusSidebar(int tab) {
+        final int page = mPageIndex;
+        if (PAGES[page].length > 1) mTabs[tab].requestFocus();
+        else mBody.post(() -> {
+            View f = mBody.focusSearch(View.FOCUS_DOWN);
+            if (f != null && f != mItems[page]) f.requestFocus();
+        });
     }
 
     // ---- Trophies tab -------------------------------------------------------------------------------------------
@@ -2842,6 +3428,10 @@ public final class SettingsMenu {
     /** A row of choices for one settings.txt key. */
     private void choice(final String key, final String title, String noteText, final String[] values,
             String[] labels, String def) {
+        if (mStyle == STYLE_CONSOLE) {
+            consoleCycler(key, title, noteText, values, labels, def);
+            return;
+        }
         String cur = mValues.containsKey(key) ? mValues.get(key) : def;
         TextView t = text(title, 15, TEXT, true);
         t.setPadding(0, dp(10), 0, 0);
@@ -2883,6 +3473,11 @@ public final class SettingsMenu {
     /** An on / off switch for one settings.txt key. */
     private void toggle(final String key, final String title, String noteText, final String onValue,
             final String offValue, String def) {
+        if (mStyle == STYLE_CONSOLE) {
+            consoleCycler(key, title, noteText, new String[] {offValue, onValue},
+                    new String[] {Strings.t("off"), Strings.t("on")}, def);
+            return;
+        }
         String cur = mValues.containsKey(key) ? mValues.get(key) : def;
         LinearLayout row = new LinearLayout(mA);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -3064,6 +3659,14 @@ public final class SettingsMenu {
     }
 
     private void section(String title) {
+        if (mStyle == STYLE_CONSOLE) {
+            TextView t = text(title.toUpperCase(Locale.getDefault()), 14, CONSOLE_DIM, false);
+            t.setLetterSpacing(0.1f);
+            t.setPadding(dp(18), dp(mBody.getChildCount() == 0 ? 6 : 18), 0, dp(4));
+            t.setTag("section");
+            mBody.addView(t);
+            return;
+        }
         TextView t = text(title.toUpperCase(Locale.getDefault()), 13, GOLD, true);
         t.setLetterSpacing(0.08f);
         t.setPadding(0, dp(mBody.getChildCount() == 0 ? 2 : 18), 0, dp(2));
@@ -3121,6 +3724,12 @@ public final class SettingsMenu {
     }
 
     private void note(String s) {
+        if (mStyle == STYLE_CONSOLE) {
+            TextView n = text(s, 14, CONSOLE_DIM, false);
+            n.setPadding(dp(18), dp(2), dp(12), dp(4));
+            mBody.addView(n);
+            return;
+        }
         TextView n = text(s, 12, DIM, false);
         n.setPadding(0, dp(4), 0, 0);
         mBody.addView(n);
@@ -3150,6 +3759,24 @@ public final class SettingsMenu {
 
     /** A focusable, clickable choice: gold when chosen, outlined when it has the controller's focus. */
     private TextView chip(String label, boolean compact) {
+        if (mStyle == STYLE_CONSOLE && mBody != null) {
+            TextView c = new TextView(mA);
+            c.setText(label);
+            c.setTextSize(compact ? 16 : 18);
+            c.setPadding(dp(18), dp(compact ? 10 : 12), dp(18), dp(compact ? 10 : 12));
+            c.setFocusable(true);
+            c.setClickable(true);
+            c.setBackground(consoleRowBg(true));
+            c.setTextColor(new ColorStateList(new int[][] {{android.R.attr.state_selected}, {}},
+                    new int[] {GOLD, TEXT}));
+            if (compact) {
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.leftMargin = dp(8);
+                c.setLayoutParams(lp);
+            }
+            return c;
+        }
         TextView c = new TextView(mA);
         c.setText(label);
         c.setTextSize(compact ? 14 : 15);
