@@ -85,7 +85,66 @@ std::unordered_map<int32_t, Worn> g_worn;  // inventory index -> item and its hi
 uint8_t* g_last_player = nullptr;
 int32_t g_alive_souls = -1, g_alive_humanity = -1;
 bool g_was_dead = false;
+
+// The second screen's snapshot (GetStatus): written on the game's main thread, read by the UI thread. A torn
+// read across fields only lasts one poll; each field is whole.
+enum { kHp, kMaxHp, kSp, kMaxSp, kSouls, kHumanity, kEstus, kEstusLevel, kStatusFields };
+std::atomic<int32_t> g_status[kStatusFields];
+std::atomic<bool> g_status_valid{false};
+uint32_t g_status_frame = 0;
+int32_t g_estus_logged = -2;  // the Estus entry last logged (id * 100 + drinks), to log each change once
+
+void UpdateStatus(uint8_t* player, uint8_t* pgd) {
+    if (!player || !pgd) {
+        g_status_valid.store(false, std::memory_order_relaxed);
+        return;
+    }
+    const auto put = [](int f, int32_t v) { g_status[f].store(v, std::memory_order_relaxed); };
+    const int32_t max_hp = *At<int32_t>(player, 0x38c), max_sp = *At<int32_t>(player, 0x39c);
+    if (max_hp <= 0 || max_hp >= 100000 || max_sp <= 0 || max_sp >= 10000) {  // not a loaded character yet
+        g_status_valid.store(false, std::memory_order_relaxed);
+        return;
+    }
+    put(kHp, std::clamp(*At<int32_t>(player, 0x388), 0, max_hp));
+    put(kMaxHp, max_hp);
+    put(kSp, std::clamp(*At<int32_t>(player, 0x398), 0, max_sp));
+    put(kMaxSp, max_sp);
+    put(kSouls, std::clamp(*At<int32_t>(pgd, 0x94), 0, 999999999));
+    put(kHumanity, std::clamp(*At<int32_t>(pgd, 0x84), 0, 99));
+    if (g_status_frame++ % 15 == 0) {
+        int32_t estus = -1, level = -1, seen = -1;
+        ForEachItem(pgd, [&](uint8_t* e, int32_t, bool key) {
+            const int32_t id = *At<int32_t>(e, 4);
+            if (key || *At<uint32_t>(e, 0) != 0x40000000 || id < 200 || id > 215 || estus >= 0) return;
+            const int32_t qty = *At<int32_t>(e, 8);
+            level = (id - 200) / 2;
+            estus = (id & 1) ? qty : 0;
+            seen = id * 100 + std::min(qty, 99);
+        });
+        put(kEstus, estus);
+        put(kEstusLevel, level);
+        if (seen != g_estus_logged) {  // to check the id layout on a device: one line per change
+            g_estus_logged = seen;
+            if (seen >= 0) LOGI(kTag, "second screen: Estus Flask entry id %d, quantity %d", seen / 100, seen % 100);
+        }
+    }
+    g_status_valid.store(true, std::memory_order_release);
+}
 }  // namespace
+
+bool GetStatus(PlayerStatus* out) {
+    if (!g_status_valid.load(std::memory_order_acquire)) return false;
+    const auto get = [](int f) { return g_status[f].load(std::memory_order_relaxed); };
+    out->hp = get(kHp);
+    out->max_hp = get(kMaxHp);
+    out->sp = get(kSp);
+    out->max_sp = get(kMaxSp);
+    out->souls = get(kSouls);
+    out->humanity = get(kHumanity);
+    out->estus = get(kEstus);
+    out->estus_level = get(kEstusLevel);
+    return true;
+}
 
 const char* const kKeys[kToggles] = {"cheat_inf_hp",     "cheat_inf_stamina", "cheat_items_kept", "cheat_inf_spells",
                                      "cheat_durability", "cheat_humanity99",  "cheat_keep_souls"};
@@ -165,6 +224,7 @@ void Tick() {
         g_last_player = player;
         g_worn.clear();
     }
+    UpdateStatus(player, pgd);  // before any switch changes them: the second screen shows the game's own numbers
     if (player) {
         int32_t& hp = *At<int32_t>(player, 0x388);
         const int32_t max_hp = *At<int32_t>(player, 0x38c);

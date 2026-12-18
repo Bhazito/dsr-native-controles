@@ -1,0 +1,808 @@
+package com.dsrnative.app;
+
+import android.app.Activity;
+import android.app.Presentation;
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.LinearGradient;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RadialGradient;
+import android.graphics.RectF;
+import android.graphics.Shader;
+import android.graphics.Typeface;
+import android.hardware.display.DisplayManager;
+import android.os.BatteryManager;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.view.Display;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowManager;
+
+import java.text.NumberFormat;
+import java.util.Calendar;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * The second screen of dual-screen handhelds (AYN Thor, Retroid Pocket Duo, AYANEO Pocket DS, Retroid Dual Screen
+ * Add-on): a companion page on the screen the game is not on, shown with Android's Presentation API.
+ *
+ * It shows the player's HP, stamina, humanity, souls and Estus Flask (native code reads them once a game frame:
+ * runtime/builtin_cheats.cpp GetStatus), the time, the battery and the frame rate, and has buttons to open the
+ * settings menu on that screen or to turn the screen black. It is drawn on the CPU like the other overlays and
+ * only redrawn when something on it changes, a few times a second at most outside short animations.
+ *
+ * settings.txt: second_screen = companion (default) | black (kept black) | off (left to Android);
+ * second_screen_fps = 1 (default) | 0; game_screen = main (default) | other (GameActivity moves the game to the
+ * other screen at start: for devices where Android puts apps on the small screen).
+ *
+ * The page window is not focusable, so a controller keeps driving the game; touching it still works.
+ */
+final class Companion {
+    private Companion() {}
+
+    static final String MODE_COMPANION = "companion", MODE_BLACK = "black", MODE_OFF = "off";
+
+    private static final Handler sHandler = new Handler(Looper.getMainLooper());
+    private static Activity sActivity;
+    private static Screen sScreen;
+    private static String sMode = MODE_COMPANION;
+    private static boolean sFps = true, sStarted = true, sListening;
+
+    static String mode(String v) {
+        return MODE_BLACK.equals(v) ? MODE_BLACK : MODE_OFF.equals(v) ? MODE_OFF : MODE_COMPANION;
+    }
+
+    /** From SettingsMenu.configure (game start, and each new activity). */
+    static void configure(final Activity a, Map<String, String> v) {
+        sMode = mode(v.get("second_screen"));
+        sFps = !"0".equals(v.get("second_screen_fps"));
+        a.runOnUiThread(() -> {
+            sActivity = a;
+            sStarted = true;  // configured from a running activity
+            listen(a);
+            update();
+        });
+    }
+
+    /** A second-screen setting changed in the menu. */
+    static void apply(Activity a, String key, String value) {
+        if (key.equals("second_screen")) sMode = mode(value);
+        else if (key.equals("second_screen_fps")) sFps = !"0".equals(value);
+        sActivity = a;
+        update();
+    }
+
+    /** The activity was stopped (home screen, another app) or started again. */
+    static void setStarted(Activity a, boolean started) {
+        if (sActivity != null && a != sActivity) return;
+        sStarted = started;
+        update();
+    }
+
+    static void activityDestroyed(Activity a) {
+        if (a != sActivity) return;
+        dismiss();
+        sActivity = null;
+    }
+
+    /** The screen the game is not on, if there is one (preferably one Android offers for presentations). */
+    static Display target(Activity a) {
+        if (a == null) return null;
+        DisplayManager dm = (DisplayManager) a.getSystemService(Context.DISPLAY_SERVICE);
+        if (dm == null) return null;
+        final int game = gameDisplay(a);
+        for (String category : new String[] {DisplayManager.DISPLAY_CATEGORY_PRESENTATION, null}) {
+            Display[] list = category == null ? dm.getDisplays() : dm.getDisplays(category);
+            for (Display d : list)
+                if (d.getDisplayId() != game && d.isValid() && (d.getFlags() & Display.FLAG_PRIVATE) == 0
+                        && d.getState() != Display.STATE_OFF)
+                    return d;
+        }
+        return null;
+    }
+
+    /** The screen the game (the activity) is on. */
+    static int gameDisplay(Activity a) {
+        Display d = null;
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            try {
+                d = a.getDisplay();
+            } catch (Exception ignored) {
+                // not attached yet
+            }
+        }
+        if (d == null) d = a.getWindowManager().getDefaultDisplay();
+        return d.getDisplayId();
+    }
+
+    /** The activity's configuration changed (it may have moved to the other screen). */
+    static void refresh(Activity a) {
+        if (a == sActivity) update();
+    }
+
+    /** Opens the settings menu on the second screen (the page's Menu button). */
+    private static void openMenu() {
+        if (sActivity == null || sScreen == null) return;
+        SettingsMenu.showOnDisplay(sActivity, sScreen.getDisplay());
+    }
+
+    private static void listen(Activity a) {
+        if (sListening) return;
+        DisplayManager dm = (DisplayManager) a.getApplicationContext().getSystemService(Context.DISPLAY_SERVICE);
+        if (dm == null) return;
+        dm.registerDisplayListener(new DisplayManager.DisplayListener() {
+            @Override
+            public void onDisplayAdded(int id) {
+                update();
+            }
+
+            @Override
+            public void onDisplayRemoved(int id) {
+                update();
+            }
+
+            @Override
+            public void onDisplayChanged(int id) {
+                update();
+            }
+        }, sHandler);
+        sListening = true;
+    }
+
+    private static void dismiss() {
+        Screen s = sScreen;
+        sScreen = null;
+        if (s == null) return;
+        try {
+            s.dismiss();
+        } catch (Exception ignored) {
+            // the display or the activity is already gone
+        }
+    }
+
+    private static void update() {
+        final Activity a = sActivity;
+        Display d = a == null || a.isFinishing() || !sStarted || MODE_OFF.equals(sMode) ? null : target(a);
+        if (sScreen != null && (d == null || sScreen.getDisplay().getDisplayId() != d.getDisplayId()
+                || sScreen.mOwner != a))
+            dismiss();
+        if (d == null) return;
+        if (sScreen == null) {
+            Screen s = new Screen(a, d);
+            try {
+                s.show();
+                sScreen = s;
+                android.util.Log.i("DSRNative", "second screen: companion on display " + d.getDisplayId() + " ("
+                        + d.getName() + "), the game on display " + gameDisplay(a));
+            } catch (Exception e) {  // WindowManager.InvalidDisplayException and the like
+                android.util.Log.w("DSRNative", "second screen: could not show the companion", e);
+                return;
+            }
+        }
+        sScreen.mPage.setMode(sMode, sFps);
+    }
+
+    // ---- the window -------------------------------------------------------------------------------------------
+
+    private static final class Screen extends Presentation {
+        final Activity mOwner;
+        Page mPage;
+
+        Screen(Activity owner, Display display) {
+            super(owner, display);
+            mOwner = owner;
+        }
+
+        @Override
+        protected void onCreate(Bundle savedInstanceState) {
+            super.onCreate(savedInstanceState);
+            mPage = new Page(getContext());
+            setContentView(mPage);
+            Window w = getWindow();
+            if (w != null) {
+                w.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_FULLSCREEN);
+                w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xFF000000));
+                GameActivity.hideBars(w, true);
+            }
+            setOnDismissListener(x -> {
+                if (sScreen == this) sScreen = null;
+            });
+        }
+    }
+
+    // ---- the page ---------------------------------------------------------------------------------------------
+
+    /**
+     * Laid out in a 1240 x 1080 design space (the Thor's lower screen), scaled to fit and centred; the background
+     * fills the whole screen. Colours follow the settings menu (gold on near-black) and the game's own HUD (red
+     * HP, green stamina).
+     */
+    private static final class Page extends View {
+        private static final float W = 1240f, H = 1080f;
+        private static final int GOLD = 0xFFC9A55C, GOLD_DIM = 0xFF6B5A36, PARCHMENT = 0xFFE9DFC7, DIM = 0xFF8E846F,
+                HP_LO = 0xFF7A1710, HP_HI = 0xFFC23A22, SP_LO = 0xFF35602A, SP_HI = 0xFF6FA24D, BLOOD = 0xFFA3170F;
+
+        private final Paint mText = new Paint(Paint.ANTI_ALIAS_FLAG), mFill = new Paint(Paint.ANTI_ALIAS_FLAG),
+                mStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Typeface mSerif = Typeface.create("serif", Typeface.NORMAL),
+                mSerifBold = Typeface.create("serif", Typeface.BOLD);
+        private final RectF mR = new RectF();
+        private final Path mPath = new Path();
+        private final NumberFormat mNumbers = NumberFormat.getIntegerInstance(Locale.getDefault());
+        private Bitmap mBackground;
+        private float mScale = 1f, mOffX, mOffY;
+
+        private String mMode = MODE_COMPANION;
+        private boolean mFps = true, mSleeping;
+        private final int[] mSt = new int[8];
+        private boolean mInGame;
+        private int mHp, mMaxHp = 1, mSp, mMaxSp = 1, mSouls, mHumanity, mEstus = -1, mEstusLevel = -1;
+        private float mTrail;           // HP a moment ago: the pale part of the bar that follows damage
+        private long mHitAt;            // when HP last dropped
+        private int mSoulDelta;         // souls gained (+) or lost / spent (-) lately, shown above the counter
+        private long mSoulDeltaAt;
+        private String mClock = "", mFpsText = "", mBattery = "";
+        private int mBatteryPct = -1;
+        private boolean mCharging;
+        private long mLastFrames, mLastFramesAt, mLastBatteryAt;
+        private int mPressed = -1;      // button held down: 0 menu, 1 screen off
+
+        // Buttons in design space.
+        private final RectF mMenuBtn = new RectF(330, 880, 610, 990), mSleepBtn = new RectF(630, 880, 910, 990);
+
+        Page(Context c) {
+            super(c);
+            mStroke.setStyle(Paint.Style.STROKE);
+            mText.setTypeface(mSerif);
+        }
+
+        void setMode(String mode, boolean fps) {
+            boolean changed = !mode.equals(mMode) || fps != mFps;
+            mMode = mode;
+            mFps = fps;
+            if (changed) {
+                mSleeping = false;
+                invalidate();
+            }
+        }
+
+        private final Runnable mTick = new Runnable() {
+            @Override
+            public void run() {
+                poll();
+                sHandler.postDelayed(this, mAnimating ? 50 : 100);  // smoother while something moves
+            }
+        };
+
+        @Override
+        protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            sHandler.removeCallbacks(mTick);
+            mLastFramesAt = 0;
+            mLastBatteryAt = 0;
+            sHandler.post(mTick);
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            sHandler.removeCallbacks(mTick);
+            super.onDetachedFromWindow();
+        }
+
+        @Override
+        protected void onSizeChanged(int w, int h, int ow, int oh) {
+            mScale = Math.min(w / W, h / H);
+            mOffX = (w - W * mScale) / 2f;
+            mOffY = (h - H * mScale) / 2f;
+            mBackground = null;  // drawn again at the new size
+        }
+
+        // ---- data ---------------------------------------------------------------------------------------------
+
+        private boolean dark() {
+            return MODE_BLACK.equals(mMode) || mSleeping;
+        }
+
+        private void poll() {
+            if (dark()) return;  // nothing to show: no work
+            final long now = SystemClock.uptimeMillis();
+            boolean dirty = false;
+            int got = 0;
+            try {
+                got = SettingsMenu.nativeStatus(mSt);
+            } catch (Throwable ignored) {
+                // not registered yet (before the game starts)
+            }
+            final boolean inGame = got == 1;
+            boolean fresh = false;  // a character just came in: its numbers are not changes
+            if (inGame != mInGame) {
+                mInGame = inGame;
+                mSoulDelta = 0;
+                fresh = true;
+                dirty = true;
+            }
+            if (inGame) {
+                final int hp = mSt[0], souls = mSt[4];
+                if (fresh) {
+                    mHp = hp;
+                    mTrail = hp;
+                    mSouls = souls;
+                }
+                if (hp < mHp && mHp > 0) {
+                    if (mTrail < mHp) mTrail = mHp;  // the trail starts where the bar was
+                    mHitAt = now;
+                }
+                if (souls != mSouls) {
+                    // A big jump is a character loaded or a save restored, not souls earned: no counter for it.
+                    int d = souls - mSouls;
+                    if (Math.abs(d) < 5_000_000) {
+                        mSoulDelta = (now - mSoulDeltaAt < 2500 && Integer.signum(d) == Integer.signum(mSoulDelta))
+                                ? mSoulDelta + d : d;
+                        mSoulDeltaAt = now;
+                    }
+                }
+                if (hp != mHp || mSt[1] != mMaxHp || mSt[2] != mSp || mSt[3] != mMaxSp || souls != mSouls
+                        || mSt[5] != mHumanity || mSt[6] != mEstus || mSt[7] != mEstusLevel)
+                    dirty = true;
+                mHp = hp;
+                mMaxHp = Math.max(1, mSt[1]);
+                mSp = mSt[2];
+                mMaxSp = Math.max(1, mSt[3]);
+                mSouls = souls;
+                mHumanity = mSt[5];
+                mEstus = mSt[6];
+                mEstusLevel = mSt[7];
+                if (mTrail < mHp) mTrail = mHp;
+            }
+            // Frame rate, twice a second.
+            if (now - mLastFramesAt >= 500) {
+                long frames = 0;
+                try {
+                    frames = SettingsMenu.nativeFrames();
+                } catch (Throwable ignored) {
+                }
+                String f = "";
+                if (mLastFramesAt != 0 && frames >= mLastFrames)
+                    f = String.format(Locale.ROOT, "%d FPS", Math.round((frames - mLastFrames) * 1000.0 / (now - mLastFramesAt)));
+                mLastFrames = frames;
+                mLastFramesAt = now;
+                if (mFps && !f.equals(mFpsText)) dirty = true;
+                mFpsText = f;
+            }
+            // Clock and battery.
+            Calendar cal = Calendar.getInstance();
+            String clock = android.text.format.DateFormat.is24HourFormat(getContext())
+                    ? String.format(Locale.ROOT, "%02d:%02d", cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE))
+                    : String.format(Locale.ROOT, "%d:%02d %s", (cal.get(Calendar.HOUR) + 11) % 12 + 1,
+                            cal.get(Calendar.MINUTE), cal.get(Calendar.AM_PM) == Calendar.AM ? "AM" : "PM");
+            if (!clock.equals(mClock)) {
+                mClock = clock;
+                dirty = true;
+            }
+            if (now - mLastBatteryAt >= 20000 || mLastBatteryAt == 0) {
+                mLastBatteryAt = now;
+                BatteryManager bm = (BatteryManager) getContext().getSystemService(Context.BATTERY_SERVICE);
+                if (bm != null) {
+                    int pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+                    if (pct < 0 || pct > 100) pct = -1;
+                    boolean charging = bm.isCharging();
+                    if (pct != mBatteryPct || charging != mCharging) dirty = true;
+                    mBatteryPct = pct;
+                    mCharging = charging;
+                    mBattery = pct < 0 ? "" : pct + "%";
+                }
+            }
+            mAnimating = animating(now);
+            if (dirty || mAnimating) invalidate();
+        }
+
+        private boolean mAnimating;
+
+        /** Something moves: the damage trail, the souls counter fading, low HP pulsing, the idle flame. */
+        private boolean animating(long now) {
+            if (!mInGame) return true;  // the flame
+            if (mTrail > mHp) return true;
+            if (mSoulDelta != 0 && now - mSoulDeltaAt < 3000) return true;
+            return mHp > 0 && mHp < mMaxHp * 0.3f;
+        }
+
+        // ---- drawing ------------------------------------------------------------------------------------------
+
+        @Override
+        protected void onDraw(Canvas c) {
+            if (dark()) {
+                c.drawColor(0xFF000000);
+                return;
+            }
+            final long now = SystemClock.uptimeMillis();
+            if (mBackground == null && getWidth() > 0 && getHeight() > 0) mBackground = background(getWidth(), getHeight());
+            if (mBackground != null) c.drawBitmap(mBackground, 0, 0, null);
+            else c.drawColor(0xFF090807);
+
+            // The damage trail shrinks to the HP after a short hold.
+            if (mTrail > mHp) {
+                long since = now - mHitAt;
+                if (since > 450) mTrail = Math.max(mHp, mTrail - mMaxHp * 0.045f);
+            }
+
+            c.save();
+            c.translate(mOffX, mOffY);
+            c.scale(mScale, mScale);
+            drawTopBar(c);
+            if (mInGame) {
+                drawStatus(c, now);
+                divider(c, 492);
+                drawEstus(c);
+                drawSouls(c, now);
+                if (mHp <= 0) drawDied(c);
+            } else {
+                drawIdle(c, now);
+            }
+            drawButton(c, mMenuBtn, Strings.t("cmp_menu"), mPressed == 0);
+            drawButton(c, mSleepBtn, Strings.t("cmp_sleep"), mPressed == 1);
+            c.restore();
+            if (mInGame && mHp > 0 && mHp < mMaxHp * 0.3f) lowHpEdges(c, now);
+        }
+
+        /** The still background: warm dark centre, darker edges, faint ornament lines. Drawn once per size. */
+        private Bitmap background(int w, int h) {
+            Bitmap b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            Canvas c = new Canvas(b);
+            c.drawColor(0xFF050504);
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            p.setShader(new RadialGradient(w * 0.5f, h * 0.42f, Math.max(w, h) * 0.75f,
+                    new int[] {0xFF1D1813, 0xFF100D0A, 0xFF050504}, new float[] {0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
+            c.drawRect(0, 0, w, h, p);
+            // A thin inset frame, like the game's menus.
+            c.translate(mOffX, mOffY);
+            c.scale(mScale, mScale);
+            Paint f = new Paint(Paint.ANTI_ALIAS_FLAG);
+            f.setStyle(Paint.Style.STROKE);
+            f.setStrokeWidth(2f);
+            f.setColor(0x553E3322);
+            c.drawRoundRect(new RectF(22, 22, W - 22, H - 22), 26, 26, f);
+            f.setColor(0x22C9A55C);
+            c.drawRoundRect(new RectF(30, 30, W - 30, H - 30), 22, 22, f);
+            return b;
+        }
+
+        private void text(Canvas c, String s, float x, float y, float size, int color, Paint.Align align, boolean bold,
+                float spacing) {
+            mText.setTypeface(bold ? mSerifBold : mSerif);
+            mText.setTextSize(size);
+            mText.setColor(color);
+            mText.setTextAlign(align);
+            mText.setLetterSpacing(spacing);
+            mText.setShadowLayer(size * 0.12f, 0, size * 0.05f, 0xC0000000);
+            c.drawText(s, x, y, mText);
+            mText.clearShadowLayer();
+        }
+
+        private String upper(String s) {
+            return s.toUpperCase(Locale.getDefault());
+        }
+
+        /** A gold hairline fading out at both ends, with a small diamond in the middle. */
+        private void divider(Canvas c, float y) {
+            mFill.setShader(new LinearGradient(120, 0, W - 120, 0, new int[] {0x00C9A55C, 0x99C9A55C, 0x00C9A55C},
+                    null, Shader.TileMode.CLAMP));
+            c.drawRect(120, y - 1f, W - 120, y + 1f, mFill);
+            mFill.setShader(null);
+            mPath.reset();
+            mPath.moveTo(W / 2, y - 9);
+            mPath.lineTo(W / 2 + 9, y);
+            mPath.lineTo(W / 2, y + 9);
+            mPath.lineTo(W / 2 - 9, y);
+            mPath.close();
+            mFill.setColor(GOLD);
+            c.drawPath(mPath, mFill);
+        }
+
+        private void drawTopBar(Canvas c) {
+            text(c, mClock, 70, 84, 40, PARCHMENT, Paint.Align.LEFT, false, 0.02f);
+            if (mFps && !mFpsText.isEmpty()) text(c, mFpsText, W / 2, 84, 32, GOLD, Paint.Align.CENTER, false, 0.08f);
+            if (!mBattery.isEmpty()) {
+                // Battery outline, fill and percentage, right-aligned.
+                float right = W - 70, top = 56, bw = 54, bh = 28;
+                float left = right - bw;
+                mStroke.setStrokeWidth(3f);
+                mStroke.setColor(DIM);
+                mR.set(left, top, right - 6, top + bh);
+                c.drawRoundRect(mR, 5, 5, mStroke);
+                mFill.setColor(DIM);
+                c.drawRect(right - 6, top + 8, right, top + bh - 8, mFill);
+                int col = mCharging ? SP_HI : mBatteryPct <= 15 ? HP_HI : PARCHMENT;
+                mFill.setColor(col);
+                float inner = (bw - 6 - 8) * Math.max(0, Math.min(100, mBatteryPct)) / 100f;
+                c.drawRect(left + 4, top + 4, left + 4 + inner, top + bh - 4, mFill);
+                text(c, mBattery, left - 14, 84, 36, PARCHMENT, Paint.Align.RIGHT, false, 0.02f);
+            }
+            divider(c, 118);
+        }
+
+        private void drawStatus(Canvas c, long now) {
+            // Humanity: a dark orb with a soft glow, the number in the middle.
+            final float cx = 200, cy = 300, r = 112;
+            mFill.setShader(new RadialGradient(cx, cy, r * 1.5f, new int[] {mHumanity > 0 ? 0x40E9DFC7 : 0x18E9DFC7, 0x00000000},
+                    null, Shader.TileMode.CLAMP));
+            c.drawCircle(cx, cy, r * 1.5f, mFill);
+            mFill.setShader(new RadialGradient(cx - r * 0.35f, cy - r * 0.4f, r * 1.4f,
+                    new int[] {0xFF4A4238, 0xFF1A1612, 0xFF060505}, new float[] {0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
+            c.drawCircle(cx, cy, r, mFill);
+            mFill.setShader(null);
+            mStroke.setStrokeWidth(3f);
+            mStroke.setColor(GOLD_DIM);
+            c.drawCircle(cx, cy, r, mStroke);
+            mStroke.setStrokeWidth(1.5f);
+            mStroke.setColor(0x55C9A55C);
+            c.drawCircle(cx, cy, r - 10, mStroke);
+            text(c, String.valueOf(mHumanity), cx, cy + 36, 104, PARCHMENT, Paint.Align.CENTER, false, 0f);
+            text(c, upper(Strings.t("cmp_humanity")), cx, cy + r + 54, 26, DIM, Paint.Align.CENTER, false, 0.14f);
+
+            // HP and stamina bars.
+            final float left = 380, right = W - 70;
+            text(c, Strings.t("cmp_hp"), left, 206, 32, GOLD, Paint.Align.LEFT, true, 0.06f);
+            text(c, mNumbers.format(mHp) + " / " + mNumbers.format(mMaxHp), right, 206, 34, PARCHMENT, Paint.Align.RIGHT,
+                    false, 0.02f);
+            final boolean low = mHp > 0 && mHp < mMaxHp * 0.3f;
+            float pulse = low ? 0.5f + 0.5f * (float) Math.sin(now / 160.0) : 0f;
+            bar(c, left, 226, right, 280, mHp / (float) mMaxHp, mTrail / mMaxHp, HP_LO, HP_HI, pulse);
+            text(c, Strings.t("cmp_stamina"), left, 346, 28, GOLD, Paint.Align.LEFT, true, 0.06f);
+            text(c, mNumbers.format(mSp) + " / " + mNumbers.format(mMaxSp), right, 346, 30, PARCHMENT, Paint.Align.RIGHT,
+                    false, 0.02f);
+            bar(c, left, 364, right, 402, mSp / (float) mMaxSp, 0f, SP_LO, SP_HI, 0f);
+        }
+
+        /** A HUD bar: dark well, coloured fill, pale damage trail, thin gold frame. */
+        private void bar(Canvas c, float l, float t, float r, float b, float frac, float trail, int lo, int hi, float glow) {
+            frac = Math.max(0f, Math.min(1f, frac));
+            trail = Math.max(frac, Math.min(1f, trail));
+            final float rad = (b - t) * 0.22f;
+            mR.set(l, t, r, b);
+            mFill.setColor(0xFF0C0A08);
+            c.drawRoundRect(mR, rad, rad, mFill);
+            final float w = r - l - 8;
+            if (trail > frac) {
+                mFill.setColor(0xCCD9B27A);
+                mR.set(l + 4 + w * frac, t + 4, l + 4 + w * trail, b - 4);
+                c.drawRect(mR, mFill);
+            }
+            if (frac > 0f) {
+                mFill.setShader(new LinearGradient(0, t, 0, b, new int[] {hi, lo, lo}, new float[] {0f, 0.6f, 1f},
+                        Shader.TileMode.CLAMP));
+                mR.set(l + 4, t + 4, l + 4 + w * frac, b - 4);
+                c.drawRoundRect(mR, rad * 0.6f, rad * 0.6f, mFill);
+                mFill.setShader(null);
+                // Shine along the top edge.
+                mFill.setColor(0x30FFFFFF);
+                c.drawRect(l + 6, t + 6, l + 4 + w * frac - 2, t + 6 + (b - t) * 0.16f, mFill);
+            }
+            mR.set(l, t, r, b);
+            mStroke.setStrokeWidth(2.5f);
+            mStroke.setColor(glow > 0f ? blend(GOLD_DIM, 0xFFFF5A3C, glow) : GOLD_DIM);
+            c.drawRoundRect(mR, rad, rad, mStroke);
+        }
+
+        private static int blend(int a, int b, float t) {
+            int ar = a >> 16 & 255, ag = a >> 8 & 255, ab = a & 255, br = b >> 16 & 255, bg = b >> 8 & 255, bb = b & 255;
+            return 0xFF000000 | Math.round(ar + (br - ar) * t) << 16 | Math.round(ag + (bg - ag) * t) << 8
+                    | Math.round(ab + (bb - ab) * t);
+        }
+
+        private void plaque(Canvas c, float l, float t, float r, float b, String label) {
+            mR.set(l, t, r, b);
+            mFill.setShader(new LinearGradient(0, t, 0, b, 0xFF1B1712, 0xFF0D0B09, Shader.TileMode.CLAMP));
+            c.drawRoundRect(mR, 20, 20, mFill);
+            mFill.setShader(null);
+            mStroke.setStrokeWidth(2f);
+            mStroke.setColor(0xFF4A3D22);
+            c.drawRoundRect(mR, 20, 20, mStroke);
+            text(c, upper(label), l + 30, t + 50, 26, DIM, Paint.Align.LEFT, false, 0.14f);
+        }
+
+        private void drawEstus(Canvas c) {
+            final float l = 70, t = 540, r = 590, b = 830;
+            plaque(c, l, t, r, b, Strings.t("cmp_estus"));
+            final float fx = l + 110, fy = t + 170;
+            final boolean has = mEstus > 0;
+            // Glow behind a filled flask.
+            if (has) {
+                mFill.setShader(new RadialGradient(fx, fy + 20, 120, new int[] {0x55F2A43A, 0x00F2A43A}, null,
+                        Shader.TileMode.CLAMP));
+                c.drawCircle(fx, fy + 20, 120, mFill);
+                mFill.setShader(null);
+            }
+            // The flask: round body, neck, lip.
+            mPath.reset();
+            mPath.addCircle(fx, fy + 30, 58, Path.Direction.CW);
+            mPath.addRect(fx - 17, fy - 58, fx + 17, fy - 10, Path.Direction.CW);
+            if (has) {
+                c.save();
+                c.clipPath(mPath);
+                mFill.setShader(new LinearGradient(0, fy - 20, 0, fy + 90, new int[] {0xFFF6C35A, 0xFFD27A22, 0xFF8A3E12},
+                        null, Shader.TileMode.CLAMP));
+                c.drawRect(fx - 60, fy - 2, fx + 60, fy + 90, mFill);
+                mFill.setShader(null);
+                c.restore();
+            }
+            mStroke.setStrokeWidth(4f);
+            mStroke.setColor(0xFF7C8A63);
+            c.drawCircle(fx, fy + 30, 58, mStroke);
+            c.drawRect(fx - 17, fy - 58, fx + 17, fy - 26, mStroke);
+            mFill.setColor(0xFF5E4630);  // cork
+            c.drawRoundRect(new RectF(fx - 22, fy - 76, fx + 22, fy - 56), 6, 6, mFill);
+            // Count and level.
+            String count = mEstus < 0 ? "–" : String.valueOf(mEstus);
+            text(c, count, l + 250, t + 205, 120, mEstus == 0 ? DIM : PARCHMENT, Paint.Align.LEFT, false, 0f);
+            if (mEstusLevel > 0) {
+                mText.setTextSize(120);
+                mText.setTypeface(mSerif);
+                float cw = mText.measureText(count);
+                text(c, "+" + mEstusLevel, l + 250 + cw + 18, t + 205, 44, GOLD, Paint.Align.LEFT, false, 0f);
+            }
+        }
+
+        private void drawSouls(Canvas c, long now) {
+            final float l = 630, t = 540, r = W - 70, b = 830;
+            plaque(c, l, t, r, b, Strings.t("cmp_souls"));
+            // A soul's wisp beside the label.
+            mFill.setShader(new RadialGradient(r - 60, t + 40, 26, new int[] {0xCCF4EEDC, 0x00F4EEDC}, null,
+                    Shader.TileMode.CLAMP));
+            c.drawCircle(r - 60, t + 40, 26, mFill);
+            mFill.setShader(null);
+            text(c, mNumbers.format(mSouls), r - 34, t + 225, mSouls >= 10_000_000 ? 84 : 104, PARCHMENT,
+                    Paint.Align.RIGHT, false, 0.01f);
+            final long since = now - mSoulDeltaAt;
+            if (mSoulDelta != 0 && since < 3000) {
+                float a = since < 2000 ? 1f : 1f - (since - 2000) / 1000f;
+                int base = mSoulDelta > 0 ? GOLD : 0xFFB0574A;
+                int col = (Math.round(a * 255) << 24) | (base & 0xFFFFFF);
+                String s = (mSoulDelta > 0 ? "+" : "−") + mNumbers.format(Math.abs(mSoulDelta));
+                text(c, s, r - 34, t + 112 - Math.min(1f, since / 2000f) * 14, 40, col, Paint.Align.RIGHT, false, 0.02f);
+            }
+        }
+
+        private void drawDied(Canvas c) {
+            mFill.setShader(new LinearGradient(0, 380, 0, 640, new int[] {0x00000000, 0xE0000000, 0xE0000000, 0x00000000},
+                    new float[] {0f, 0.3f, 0.7f, 1f}, Shader.TileMode.CLAMP));
+            c.drawRect(0, 380, W, 640, mFill);
+            mFill.setShader(null);
+            text(c, upper(Strings.t("cmp_died")), W / 2, 548, 120, BLOOD, Paint.Align.CENTER, false, 0.12f);
+        }
+
+        /** Title screen and loading: a small bonfire flame, and a line of text. */
+        private void drawIdle(Canvas c, long now) {
+            final float cx = W / 2, base = 640;
+            double t = now / 1000.0;
+            // Embers glow on the ground.
+            mFill.setShader(new RadialGradient(cx, base, 230, new int[] {0x66E07A2A, 0x00E07A2A}, null, Shader.TileMode.CLAMP));
+            c.drawCircle(cx, base, 230, mFill);
+            mFill.setShader(null);
+            mFill.setColor(0xFF1E1914);
+            c.drawOval(new RectF(cx - 150, base - 18, cx + 150, base + 30), mFill);
+            // Three tongues of flame, swaying out of step.
+            int[][] cols = {{0xFFB3401A, 0x00B3401A}, {0xFFE8822C, 0x00E8822C}, {0xFFFFD27A, 0x00FFD27A}};
+            float[] hs = {250, 190, 120}, ws = {95, 70, 42};
+            for (int i = 0; i < 3; i++) {
+                float sway = (float) Math.sin(t * (2.1 + i * 0.7) + i) * (10 - i * 2);
+                float h = hs[i] * (1f + 0.06f * (float) Math.sin(t * (3.3 + i) + i * 2));
+                mPath.reset();
+                mPath.moveTo(cx - ws[i], base);
+                mPath.cubicTo(cx - ws[i] * 1.1f, base - h * 0.45f, cx + sway - ws[i] * 0.2f, base - h * 0.7f, cx + sway, base - h);
+                mPath.cubicTo(cx + sway + ws[i] * 0.2f, base - h * 0.7f, cx + ws[i] * 1.1f, base - h * 0.45f, cx + ws[i], base);
+                mPath.close();
+                mFill.setShader(new LinearGradient(0, base, 0, base - h, cols[i][0], cols[i][1], Shader.TileMode.CLAMP));
+                c.drawPath(mPath, mFill);
+            }
+            mFill.setShader(null);
+            // A sword thrust into the embers: a plain blade and hilt (our own drawing).
+            mFill.setColor(0xFF3A342D);
+            c.drawRect(cx - 7, base - 300, cx + 7, base + 6, mFill);
+            mFill.setColor(0xFF2A2520);
+            c.drawRect(cx - 46, base - 300, cx + 46, base - 286, mFill);
+            c.drawRect(cx - 9, base - 360, cx + 9, base - 300, mFill);
+            text(c, Strings.t("cmp_waiting"), cx, 790, 38, DIM, Paint.Align.CENTER, false, 0.04f);
+        }
+
+        private void drawButton(Canvas c, RectF r, String label, boolean pressed) {
+            mFill.setColor(pressed ? 0xFF3A3122 : 0xFF14110D);
+            c.drawRoundRect(r, 24, 24, mFill);
+            mStroke.setStrokeWidth(2.5f);
+            mStroke.setColor(pressed ? GOLD : GOLD_DIM);
+            c.drawRoundRect(r, 24, 24, mStroke);
+            text(c, label, r.centerX(), r.centerY() + 13, 36, pressed ? GOLD : PARCHMENT, Paint.Align.CENTER, false, 0.04f);
+        }
+
+        /** Low HP: a slow red pulse around the screen edges. */
+        private void lowHpEdges(Canvas c, long now) {
+            float a = 0.35f + 0.25f * (float) Math.sin(now / 220.0);
+            int edge = (Math.round(a * 255) << 24) | 0x8A0F08;
+            float w = getWidth(), h = getHeight(), d = Math.min(w, h) * 0.12f;
+            mFill.setShader(new LinearGradient(0, 0, 0, d, edge, 0x008A0F08, Shader.TileMode.CLAMP));
+            c.drawRect(0, 0, w, d, mFill);
+            mFill.setShader(new LinearGradient(0, h, 0, h - d, edge, 0x008A0F08, Shader.TileMode.CLAMP));
+            c.drawRect(0, h - d, w, h, mFill);
+            mFill.setShader(new LinearGradient(0, 0, d, 0, edge, 0x008A0F08, Shader.TileMode.CLAMP));
+            c.drawRect(0, 0, d, h, mFill);
+            mFill.setShader(new LinearGradient(w, 0, w - d, 0, edge, 0x008A0F08, Shader.TileMode.CLAMP));
+            c.drawRect(w - d, 0, w, h, mFill);
+            mFill.setShader(null);
+        }
+
+        // ---- touch --------------------------------------------------------------------------------------------
+
+        private int hit(MotionEvent e) {
+            float x = (e.getX() - mOffX) / mScale, y = (e.getY() - mOffY) / mScale;
+            if (inflate(mMenuBtn).contains(x, y)) return 0;
+            if (inflate(mSleepBtn).contains(x, y)) return 1;
+            return -1;
+        }
+
+        private final RectF mHit = new RectF();
+
+        private RectF inflate(RectF r) {
+            mHit.set(r.left - 16, r.top - 16, r.right + 16, r.bottom + 16);
+            return mHit;
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent e) {
+            if (MODE_BLACK.equals(mMode)) return true;  // kept black: touches do nothing
+            if (mSleeping) {
+                if (e.getActionMasked() == MotionEvent.ACTION_UP) {
+                    mSleeping = false;  // a tap wakes the page
+                    mLastBatteryAt = 0;
+                    invalidate();
+                }
+                return true;
+            }
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    mPressed = hit(e);
+                    invalidate();
+                    return true;
+                case MotionEvent.ACTION_MOVE: {
+                    int h = hit(e);
+                    if (h != mPressed && mPressed >= 0) {
+                        mPressed = -1;
+                        invalidate();
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_UP: {
+                    int h = hit(e), was = mPressed;
+                    mPressed = -1;
+                    invalidate();
+                    if (h >= 0 && h == was) {
+                        performClick();
+                        if (h == 0) openMenu();
+                        else {
+                            mSleeping = true;
+                            invalidate();
+                        }
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_CANCEL:
+                    mPressed = -1;
+                    invalidate();
+                    return true;
+                default:
+                    return true;
+            }
+        }
+
+        @Override
+        public boolean performClick() {
+            return super.performClick();
+        }
+    }
+}

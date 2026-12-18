@@ -68,6 +68,7 @@ public final class SettingsMenu {
     /** 1: the GPU samples BC textures itself, 0: it does not (converted on the CPU), -1: not known yet. */
     static native int nativeGpuHasBc();
     static native String nativeBuildId();
+    static native int nativeStatus(int[] out);  // second screen: the player's numbers (Companion), 0 without a player
     static native float nativeFrameAspect();  // the game frame's width / height while it runs (0 before)  // the commit this build was made from (7 characters)
 
     // Cheats (native runtime/cheats.h); text as UTF-8 bytes.
@@ -120,6 +121,7 @@ public final class SettingsMenu {
         TouchControls.setSkin(activity, v.get("touch_skin"), settingsPath);
         TouchControls.logSettings();
         FpsCounter.apply(activity, FpsCounter.mode(v.get("fps_counter")));
+        Companion.configure(activity, v);
         if (!"0".equals(v.get("keep_alive"))) {  // on unless turned off
             KeepAliveService.apply(activity, true);
             KeepAliveService.askNotificationPermission(activity);
@@ -221,6 +223,20 @@ public final class SettingsMenu {
                 new SettingsMenu(activity).open(TAB_SETTINGS);
             } catch (Exception e) {
                 android.util.Log.w("DSRNative", "settings menu: could not open", e);
+                sOpen = null;
+                nativeMenuOpen(false);
+            }
+        });
+    }
+
+    /** The second screen's Menu button: the menu on that screen (touch; the game stays visible on the other). */
+    static void showOnDisplay(final Activity activity, final android.view.Display display) {
+        activity.runOnUiThread(() -> {
+            if (sOpen != null || TouchControls.sEditing) return;
+            try {
+                new SettingsMenu(activity, display).open(TAB_SETTINGS);
+            } catch (Exception e) {
+                android.util.Log.w("DSRNative", "settings menu: could not open on the second screen", e);
                 sOpen = null;
                 nativeMenuOpen(false);
             }
@@ -370,6 +386,9 @@ public final class SettingsMenu {
             DIM = 0xFF9A9A9A;
 
     private final Activity mA;
+    // Where the menu's views live: the activity, or the second screen (its own window and screen density).
+    private final Context mC;
+    private final android.app.Presentation mPresentation;
     private final float mDp;
     private Dialog mDialog;
     private LinearLayout mBody;
@@ -385,8 +404,14 @@ public final class SettingsMenu {
     private Map<String, String> mValues = new HashMap<>();
 
     private SettingsMenu(Activity a) {
+        this(a, null);
+    }
+
+    private SettingsMenu(Activity a, android.view.Display display) {
         mA = a;
-        mDp = a.getResources().getDisplayMetrics().density;
+        mPresentation = display != null ? new android.app.Presentation(a, display) : null;
+        mC = mPresentation != null ? mPresentation.getContext() : a;
+        mDp = mC.getResources().getDisplayMetrics().density;
     }
 
     private int dp(float v) {
@@ -399,21 +424,21 @@ public final class SettingsMenu {
         TouchControls.releaseForMenu();
         mValues = readSettings();
 
-        LinearLayout root = new LinearLayout(mA);
+        LinearLayout root = new LinearLayout(mC);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(18), dp(14), dp(18), dp(12));
         root.setBackground(rounded(PANEL, 14, 0xFF4A3D22));
 
-        LinearLayout header = new LinearLayout(mA);
+        LinearLayout header = new LinearLayout(mC);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = text("DSR Native", 20, GOLD, true);
         header.addView(title);
         // Tabs: scroll sideways when the names do not fit (long words in some languages, small screens).
-        HorizontalScrollView tabScroll = new HorizontalScrollView(mA);
+        HorizontalScrollView tabScroll = new HorizontalScrollView(mC);
         tabScroll.setHorizontalScrollBarEnabled(false);
         tabScroll.setFillViewport(true);
-        LinearLayout tabs = new LinearLayout(mA);
+        LinearLayout tabs = new LinearLayout(mC);
         tabs.setOrientation(LinearLayout.HORIZONTAL);
         tabs.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         for (int i = 0; i < mTabs.length; i++) {
@@ -450,19 +475,19 @@ public final class SettingsMenu {
         mHint.setPadding(0, dp(4), 0, dp(8));
         mHint.setVisibility(View.GONE);  // the controls hint is not shown any more (the first-launch tip has it)
         root.addView(mHint);
-        View headGap = new View(mA);
+        View headGap = new View(mC);
         root.addView(headGap, new LinearLayout.LayoutParams(1, dp(10)));
         relabel();
 
-        mScroll = new ScrollView(mA);
+        mScroll = new ScrollView(mC);
         mScroll.setFillViewport(true);
-        mBody = new LinearLayout(mA);
+        mBody = new LinearLayout(mC);
         mBody.setOrientation(LinearLayout.VERTICAL);
         mScroll.addView(mBody, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(mScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
-        mDialog = new Dialog(mA);
+        mDialog = mPresentation != null ? mPresentation : new Dialog(mA);
         mDialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         mDialog.setContentView(root);
         Window w = mDialog.getWindow();
@@ -502,8 +527,9 @@ public final class SettingsMenu {
         showTab(tab);
         GameActivity.showImmersive(mDialog);
         if (w != null) {
-            DisplayMetrics m = mA.getResources().getDisplayMetrics();
-            w.setLayout(Math.round(m.widthPixels * 0.86f), Math.round(m.heightPixels * 0.92f));
+            DisplayMetrics m = mC.getResources().getDisplayMetrics();
+            float fw = mPresentation != null ? 0.97f : 0.86f, fh = mPresentation != null ? 0.96f : 0.92f;
+            w.setLayout(Math.round(m.widthPixels * fw), Math.round(m.heightPixels * fh));
         }
         mTabs[tab].requestFocus();
     }
@@ -546,11 +572,11 @@ public final class SettingsMenu {
 
         // "N of 41 unlocked", and per tier: its trophy, unlocked / all.
         int got = Achievements.unlockedCount();
-        LinearLayout head = new LinearLayout(mA);
+        LinearLayout head = new LinearLayout(mC);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
         head.addView(text(Strings.t("trophies_count", got, all), 15, TEXT, true));
-        View gap = new View(mA);
+        View gap = new View(mC);
         head.addView(gap, new LinearLayout.LayoutParams(0, 1, 1));
         final int[] tierExample = {26, 38, 1, 0};  // one achievement of each tier, for its trophy
         for (int t = Achievements.BRONZE; t <= Achievements.PLATINUM; t++) {
@@ -565,12 +591,12 @@ public final class SettingsMenu {
         mBody.addView(head, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         // Progress bar.
-        LinearLayout bar = new LinearLayout(mA);
+        LinearLayout bar = new LinearLayout(mC);
         bar.setBackground(rounded(0xFF333333, 4, 0));
-        View fill = new View(mA);
+        View fill = new View(mC);
         fill.setBackground(rounded(GOLD, 4, 0));
         bar.addView(fill, new LinearLayout.LayoutParams(0, dp(8), Math.max(got, 0)));
-        View rest = new View(mA);
+        View rest = new View(mC);
         bar.addView(rest, new LinearLayout.LayoutParams(0, dp(8), Math.max(all - got, 0)));
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8));
         blp.topMargin = dp(6);
@@ -581,7 +607,7 @@ public final class SettingsMenu {
                 java.text.DateFormat.SHORT, Locale.getDefault());
         for (int i : Achievements.byTier()) {
             boolean on = Achievements.unlocked(i);
-            LinearLayout row = new LinearLayout(mA);
+            LinearLayout row = new LinearLayout(mC);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(dp(10), dp(8), dp(12), dp(8));
@@ -591,12 +617,12 @@ public final class SettingsMenu {
             bg.addState(new int[] {}, rounded(CARD, 10, 0));
             row.setBackground(bg);
             row.addView(Achievements.iconView(mA, i, !on, dp(52)));
-            LinearLayout texts = new LinearLayout(mA);
+            LinearLayout texts = new LinearLayout(mC);
             texts.setOrientation(LinearLayout.VERTICAL);
             LinearLayout.LayoutParams xlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
             xlp.leftMargin = dp(12);
             row.addView(texts, xlp);
-            LinearLayout nameRow = new LinearLayout(mA);
+            LinearLayout nameRow = new LinearLayout(mC);
             nameRow.setOrientation(LinearLayout.HORIZONTAL);
             nameRow.setGravity(Gravity.CENTER_VERTICAL);
             View tierCup = Achievements.tierView(mA, i, false, dp(18));  // its tier's colours, locked or not
@@ -630,7 +656,8 @@ public final class SettingsMenu {
             int i = order[sTestTrophy % order.length];
             sTestTrophy++;
             Window w = mDialog.getWindow();
-            Achievements.showNow(mA, i, w != null ? w.getDecorView().getWindowToken() : null);
+            // On the second screen the toast shows over the game (its window belongs to the game's screen).
+            Achievements.showNow(mA, i, w != null && mPresentation == null ? w.getDecorView().getWindowToken() : null);
         });
         addFull(test);
         TextView reset = chip(Strings.t("trophies_reset"), false);
@@ -953,7 +980,7 @@ public final class SettingsMenu {
             });
         });
         // The two side by side, half the width each.
-        LinearLayout logRow = new LinearLayout(mA);
+        LinearLayout logRow = new LinearLayout(mC);
         logRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams half = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
         half.rightMargin = dp(4);
@@ -971,6 +998,18 @@ public final class SettingsMenu {
         toggle("keep_alive", Strings.t("keep_t"), Strings.t("keep_n"), "1", "0", "1");
         toggle("detailed_logs", Strings.t("logs_t"), Strings.t("logs_n") + " " + Strings.t("changes_next"), "1", "0",
                 "0");
+
+        // Dual-screen devices (Companion.java): what the screen without the game shows.
+        section(Strings.t("sec_second"));
+        if (Companion.target(mA) == null) note(Strings.t("second_none"));
+        choice("second_screen", Strings.t("second_t"), Strings.t("second_n"),
+                new String[] {Companion.MODE_COMPANION, Companion.MODE_BLACK, Companion.MODE_OFF},
+                new String[] {Strings.t("second_companion"), Strings.t("second_black"), Strings.t("second_off")},
+                Companion.MODE_COMPANION);
+        toggle("second_screen_fps", Strings.t("second_fps_t"), null, "1", "0", "1");
+        choice("game_screen", Strings.t("game_screen_t"), Strings.t("game_screen_n") + " " + Strings.t("changes_next"),
+                new String[] {"main", "other"}, new String[] {Strings.t("game_screen_main"), Strings.t("game_screen_other")},
+                "main");
 
         section(Strings.t("sec_folder"));
         String custom = mValues.containsKey("game_dir") ? mValues.get("game_dir") : "";
@@ -1116,7 +1155,7 @@ public final class SettingsMenu {
         final TextView label = text(cur + "%", 14, GOLD, true);
         label.setPadding(0, dp(6), 0, 0);
         mBody.addView(label);
-        final SeekBar bar = new SeekBar(mA);
+        final SeekBar bar = new SeekBar(mC);
         bar.setMax((max - min) / step);
         bar.setProgress((cur - min) / step);
         bar.setFocusable(true);
@@ -1177,7 +1216,7 @@ public final class SettingsMenu {
         mBody.addView(mScaleLabel);
         updateScaleLabel(cur);
 
-        final SeekBar bar = new SeekBar(mA);
+        final SeekBar bar = new SeekBar(mC);
         bar.setMax(SCALE_STEPS);
         bar.setProgress(Math.round((cur - SCALE_MIN) / SCALE_STEP));
         bar.setFocusable(true);
@@ -1345,12 +1384,12 @@ public final class SettingsMenu {
     }
 
     private void savePresetDialog() {
-        final EditText name = new EditText(mA);
+        final EditText name = new EditText(mC);
         name.setSingleLine(true);
         name.setHint(Strings.t("preset_name"));
         name.setTextColor(TEXT);
         name.setHintTextColor(DIM);
-        LinearLayout box = new LinearLayout(mA);
+        LinearLayout box = new LinearLayout(mC);
         box.setPadding(dp(20), dp(8), dp(20), 0);
         box.addView(name, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -1535,7 +1574,7 @@ public final class SettingsMenu {
         TextView souls = chip(Strings.t("bc_souls_any_t"), false);
         souls.setGravity(Gravity.CENTER);
         souls.setOnClickListener(v -> {
-            final android.widget.EditText in = new android.widget.EditText(mA);
+            final android.widget.EditText in = new android.widget.EditText(mC);
             in.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
             in.setHint("1 - 10000000");
             in.setText("10000");
@@ -1563,7 +1602,7 @@ public final class SettingsMenu {
         TextView hum = chip(Strings.t("bc_sethum_t"), false);
         hum.setGravity(Gravity.CENTER);
         hum.setOnClickListener(v -> {
-            final android.widget.EditText in = new android.widget.EditText(mA);
+            final android.widget.EditText in = new android.widget.EditText(mC);
             in.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
             in.setHint("0 - 99");
             in.setText("10");
@@ -1593,7 +1632,7 @@ public final class SettingsMenu {
     private void buildCheatsTab() {
         // The heading with the switch for all cheats at its right. Off: nothing below runs, nothing below shows.
         final boolean cheatsOn = "1".equals(mValues.get("cheats_on"));
-        LinearLayout cheatsHead = new LinearLayout(mA);
+        LinearLayout cheatsHead = new LinearLayout(mC);
         cheatsHead.setOrientation(LinearLayout.HORIZONTAL);
         cheatsHead.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = text(Strings.t("sec_cheats").toUpperCase(Locale.getDefault()), 13, GOLD, true);
@@ -1672,7 +1711,7 @@ public final class SettingsMenu {
         final String name = f.length > 2 ? f[2] : "?";
         final boolean master = f.length > 1 && "1".equals(f[1]);
         final String error = f.length > 3 ? f[3] : "";
-        LinearLayout row = new LinearLayout(mA);
+        LinearLayout row = new LinearLayout(mC);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(14), dp(10), dp(14), dp(10));
@@ -1684,7 +1723,7 @@ public final class SettingsMenu {
         bg.addState(new int[] {android.R.attr.state_pressed}, rounded(0xFF3A3A3A, 10, 0));
         bg.addState(new int[] {}, rounded(CARD, 10, 0));
         row.setBackground(bg);
-        LinearLayout texts = new LinearLayout(mA);
+        LinearLayout texts = new LinearLayout(mC);
         texts.setOrientation(LinearLayout.VERTICAL);
         texts.addView(text(name, 15, TEXT, true));
         if (!error.isEmpty())
@@ -1692,7 +1731,7 @@ public final class SettingsMenu {
         else if (master)
             texts.addView(text(Strings.t("cheat_master"), 12, DIM, false));
         row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        final TextView state = new TextView(mA);
+        final TextView state = new TextView(mC);
         state.setTextSize(14);
         state.setTypeface(Typeface.DEFAULT_BOLD);
         state.setGravity(Gravity.CENTER);
@@ -1749,7 +1788,7 @@ public final class SettingsMenu {
         t.setTypeface(Typeface.MONOSPACE);
         t.setTextIsSelectable(true);
         t.setPadding(dp(20), dp(8), dp(20), dp(8));
-        ScrollView sv = new ScrollView(mA);
+        ScrollView sv = new ScrollView(mC);
         sv.addView(t);
         AlertDialog d = new AlertDialog.Builder(mA, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(name)
@@ -1772,13 +1811,13 @@ public final class SettingsMenu {
 
     /** Name and codes typed in; checked before they are saved (the dialog comes back with the problem). */
     private void typeCheatDialog(String nameText, String codesText) {
-        final EditText name = new EditText(mA);
+        final EditText name = new EditText(mC);
         name.setSingleLine(true);
         name.setHint(Strings.t("cheat_name"));
         name.setText(nameText);
         name.setTextColor(TEXT);
         name.setHintTextColor(DIM);
-        final EditText codes = new EditText(mA);
+        final EditText codes = new EditText(mC);
         codes.setHint(Strings.t("cheat_codes"));
         codes.setText(codesText);
         codes.setTypeface(Typeface.MONOSPACE);
@@ -1789,14 +1828,14 @@ public final class SettingsMenu {
                 | android.text.InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS);
         codes.setTextColor(TEXT);
         codes.setHintTextColor(DIM);
-        LinearLayout box = new LinearLayout(mA);
+        LinearLayout box = new LinearLayout(mC);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(20), dp(8), dp(20), 0);
         box.addView(name, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         box.addView(codes, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
-        ScrollView sv = new ScrollView(mA);
+        ScrollView sv = new ScrollView(mC);
         sv.addView(box);
         AlertDialog d = new AlertDialog.Builder(mA, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(Strings.t("cheat_type"))
@@ -2014,7 +2053,7 @@ public final class SettingsMenu {
     /** One mod: name, what it holds, up / down, ON / OFF. Long press: its files, Delete. */
     private void modRow(final List<ModEntry> mods, final int index) {
         final ModEntry m = mods.get(index);
-        LinearLayout row = new LinearLayout(mA);
+        LinearLayout row = new LinearLayout(mC);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(14), dp(10), dp(10), dp(10));
@@ -2026,7 +2065,7 @@ public final class SettingsMenu {
         bg.addState(new int[] {android.R.attr.state_pressed}, rounded(0xFF3A3A3A, 10, 0));
         bg.addState(new int[] {}, rounded(CARD, 10, 0));
         row.setBackground(bg);
-        LinearLayout texts = new LinearLayout(mA);
+        LinearLayout texts = new LinearLayout(mC);
         texts.setOrientation(LinearLayout.VERTICAL);
         texts.addView(text((index + 1) + ".  " + m.id, 15, TEXT, true));
         List<String> what = new ArrayList<>();
@@ -2053,7 +2092,7 @@ public final class SettingsMenu {
             alp.leftMargin = dp(6);
             row.addView(arrow, alp);
         }
-        final TextView state = new TextView(mA);
+        final TextView state = new TextView(mC);
         state.setTextSize(14);
         state.setTypeface(Typeface.DEFAULT_BOLD);
         state.setGravity(Gravity.CENTER);
@@ -2111,7 +2150,7 @@ public final class SettingsMenu {
         t.setTypeface(Typeface.MONOSPACE);
         t.setTextIsSelectable(true);
         t.setPadding(dp(20), dp(8), dp(20), dp(8));
-        ScrollView sv = new ScrollView(mA);
+        ScrollView sv = new ScrollView(mC);
         sv.addView(t);
         AlertDialog d = new AlertDialog.Builder(mA, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(m.id)
@@ -2525,7 +2564,7 @@ public final class SettingsMenu {
         }
         TextView t = text(sb.toString(), 13, TEXT, false);
         t.setPadding(dp(20), dp(8), dp(20), dp(8));
-        ScrollView sv = new ScrollView(mA);
+        ScrollView sv = new ScrollView(mC);
         sv.addView(t);
         AlertDialog d = new AlertDialog.Builder(mA, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(plan.modName)
@@ -2663,9 +2702,9 @@ public final class SettingsMenu {
             TextView n = text(noteText, 12, DIM, false);
             mBody.addView(n);
         }
-        HorizontalScrollView hs = new HorizontalScrollView(mA);
+        HorizontalScrollView hs = new HorizontalScrollView(mC);
         hs.setHorizontalScrollBarEnabled(false);
-        LinearLayout row = new LinearLayout(mA);
+        LinearLayout row = new LinearLayout(mC);
         row.setOrientation(LinearLayout.HORIZONTAL);
         hs.addView(row);
         final List<TextView> chips = new ArrayList<>();
@@ -2697,7 +2736,7 @@ public final class SettingsMenu {
     private void toggle(final String key, final String title, String noteText, final String onValue,
             final String offValue, String def) {
         String cur = mValues.containsKey(key) ? mValues.get(key) : def;
-        LinearLayout row = new LinearLayout(mA);
+        LinearLayout row = new LinearLayout(mC);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(14), dp(10), dp(14), dp(10));
@@ -2708,12 +2747,12 @@ public final class SettingsMenu {
         bg.addState(new int[] {android.R.attr.state_pressed}, rounded(0xFF3A3A3A, 10, 0));
         bg.addState(new int[] {}, rounded(CARD, 10, 0));
         row.setBackground(bg);
-        LinearLayout texts = new LinearLayout(mA);
+        LinearLayout texts = new LinearLayout(mC);
         texts.setOrientation(LinearLayout.VERTICAL);
         texts.addView(text(title, 15, TEXT, true));
         if (noteText != null) texts.addView(text(noteText, 12, DIM, false));
         row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        final TextView state = new TextView(mA);
+        final TextView state = new TextView(mC);
         state.setTextSize(14);
         state.setTypeface(Typeface.DEFAULT_BOLD);
         state.setGravity(Gravity.CENTER);
@@ -2829,6 +2868,9 @@ public final class SettingsMenu {
         if (key.equals("fps_counter")) {
             FpsCounter.apply(mA, FpsCounter.mode(value));
             now = true;
+        } else if (key.equals("second_screen") || key.equals("second_screen_fps")) {
+            Companion.apply(mA, key, value);
+            now = true;
         } else if (key.equals("keep_alive")) {
             boolean on = "1".equals(value);
             KeepAliveService.apply(mA, on);
@@ -2940,7 +2982,7 @@ public final class SettingsMenu {
     }
 
     private TextView text(String s, float sp, int color, boolean bold) {
-        TextView t = new TextView(mA);
+        TextView t = new TextView(mC);
         t.setText(s);
         t.setTextSize(sp);
         t.setTextColor(color);
@@ -2963,7 +3005,7 @@ public final class SettingsMenu {
 
     /** A focusable, clickable choice: gold when chosen, outlined when it has the controller's focus. */
     private TextView chip(String label, boolean compact) {
-        TextView c = new TextView(mA);
+        TextView c = new TextView(mC);
         c.setText(label);
         c.setTextSize(compact ? 14 : 15);
         c.setPadding(dp(compact ? 14 : 16), dp(compact ? 8 : 12), dp(compact ? 14 : 16), dp(compact ? 8 : 12));

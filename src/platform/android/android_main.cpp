@@ -1565,6 +1565,15 @@ jint JNICALL MenuFrameGraph(JNIEnv* env, jclass, jint series, jfloatArray out) {
     if (n > 0) env->SetFloatArrayRegion(out, 0, n, buf);
     return n;
 }
+// Second screen (Companion.java): the player's numbers into `out` (hp, max hp, stamina, max stamina, souls, humanity,
+// Estus drinks, Estus level); returns 0 when there is no player (title screen, loading).
+jint JNICALL MenuStatus(JNIEnv* env, jclass, jintArray out) {
+    dsr::cheats::builtin::PlayerStatus st{};
+    if (!out || env->GetArrayLength(out) < 8 || !g_game_started || !dsr::cheats::builtin::GetStatus(&st)) return 0;
+    const jint v[8] = {st.hp, st.max_hp, st.sp, st.max_sp, st.souls, st.humanity, st.estus, st.estus_level};
+    env->SetIntArrayRegion(out, 0, 8, v);
+    return 1;
+}
 // 1: the GPU samples BC textures itself, 0: it does not (converted on the CPU), -1: not known yet.
 jint JNICALL MenuGpuHasBc(JNIEnv*, jclass) { return jint(dsr::GpuHasBc()); }
 jstring JNICALL MenuBuildId(JNIEnv* env, jclass) { return env->NewStringUTF(DSR_BUILD_ID); }
@@ -1689,6 +1698,7 @@ void StartSettingsMenu(android_app* app, const std::string& base, const dsr::Run
         {const_cast<char*>("nativeGpuHasBc"), const_cast<char*>("()I"), reinterpret_cast<void*>(&MenuGpuHasBc)},
         {const_cast<char*>("nativeBuildId"), const_cast<char*>("()Ljava/lang/String;"), reinterpret_cast<void*>(&MenuBuildId)},
         {const_cast<char*>("nativeFrameAspect"), const_cast<char*>("()F"), reinterpret_cast<void*>(&MenuFrameAspect)},
+        {const_cast<char*>("nativeStatus"), const_cast<char*>("([I)I"), reinterpret_cast<void*>(&MenuStatus)},
         {const_cast<char*>("nativeCheats"), const_cast<char*>("()[B"), reinterpret_cast<void*>(&CheatList)},
         {const_cast<char*>("nativeCheatSet"), const_cast<char*>("(IZ)Z"), reinterpret_cast<void*>(&CheatSet)},
         {const_cast<char*>("nativeCheatAdd"), const_cast<char*>("([B)[B"), reinterpret_cast<void*>(&CheatAdd)},

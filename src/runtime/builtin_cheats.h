@@ -14,6 +14,7 @@
 //   ChrDbg flags (a global block of bytes, the debug menu's "Player No Dead", "All No Arrow Consume", ...):
 //     + 0 player no dead, + 4 no arrow consume, + 5 no spell-use consume
 
+#include <cstdint>
 #include <string>
 
 namespace dsr::cheats::builtin {
@@ -34,5 +35,16 @@ void AddSouls(int souls);
 void SetHumanity(int humanity);
 // Once a game frame, on the game's main thread.
 void Tick();
+
+// The player's numbers for the second screen (dual-screen devices), as of the last game frame. Read from any
+// thread. Estus: the inventory's Estus Flask entry (goods ids 200-215: an even id is the empty flask, an odd id
+// the filled one; (id - 200) / 2 is its reinforcement level), looked at every 15 frames.
+struct PlayerStatus {
+    int32_t hp, max_hp, sp, max_sp, souls, humanity;
+    int32_t estus;        // drinks left; -1: no flask found
+    int32_t estus_level;  // +0..+7; -1: no flask found
+};
+// False when there is no player (title screen, loading); `out` is then left as it was.
+bool GetStatus(PlayerStatus* out);
 
 }  // namespace dsr::cheats::builtin
