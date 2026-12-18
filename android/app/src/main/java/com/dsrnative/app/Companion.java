@@ -244,7 +244,7 @@ final class Companion {
         private final Paint mArt = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
         private final android.graphics.Rect mSrc = new android.graphics.Rect();
         // The HUD fills are drawn brighter by the game than their texture: a little gain brings them close.
-        private final ColorMatrixColorFilter mHpGain = gain(1.7f), mSpGain = gain(1.35f), mDimGain = gain(0.55f);
+        private final ColorMatrixColorFilter mHpGain = gain(1.45f), mSpGain = gain(1.3f), mDimGain = gain(0.55f);
         private final Path mPath = new Path();
         private final NumberFormat mNumbers = NumberFormat.getIntegerInstance(Locale.getDefault());
         private Bitmap mBackground;
@@ -693,12 +693,12 @@ final class Companion {
             for (int i = 0; i < n.length(); i++) {
                 android.graphics.Bitmap g = GameArt.sDigits[n.charAt(i) - '0'];
                 ws[i] = g.getWidth() * gh / g.getHeight();
-                total += ws[i] * 0.82f;
+                total += ws[i] * 0.92f;
             }
             float x = cx - total / 2f - ws[0] * 0.09f;
             for (int i = 0; i < n.length(); i++) {
                 art(c, GameArt.sDigits[n.charAt(i) - '0'], x, cy - gh * 0.56f, x + ws[i], cy + gh * 0.44f, null, 255);
-                x += ws[i] * 0.82f;
+                x += ws[i] * 0.92f;
             }
         }
 
@@ -727,8 +727,8 @@ final class Companion {
             if (GameArt.ready()) {
                 // The game's own icon: the filled flask, or the empty one at 0 (or before it is found).
                 android.graphics.Bitmap icon = has ? GameArt.sEstusFull : GameArt.sEstusEmpty;
-                float ih = 200, iw = ih * icon.getWidth() / icon.getHeight();
-                art(c, icon, fx - iw / 2f, t + 62, fx + iw / 2f, t + 62 + ih, null, 255);
+                float ih = 184, iw = ih * icon.getWidth() / icon.getHeight();
+                art(c, icon, fx - iw / 2f, t + 84, fx + iw / 2f, t + 84 + ih, null, 255);
             } else {
                 drawFlask(c, fx, fy, has);
             }
