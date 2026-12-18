@@ -1,6 +1,11 @@
 package com.dsrnative.app;
 
 import android.app.Activity;
+import android.view.animation.AccelerateInterpolator;
+import android.view.animation.DecelerateInterpolator;
+import android.graphics.drawable.RippleDrawable;
+import android.view.WindowManager;
+import android.widget.FrameLayout;
 import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.Context;
@@ -218,7 +223,7 @@ public final class SettingsMenu {
         activity.runOnUiThread(() -> {
             if (sOpen != null || TouchControls.sEditing) return;
             try {
-                new SettingsMenu(activity).open(TAB_SETTINGS);
+                new SettingsMenu(activity).open(-1);
             } catch (Exception e) {
                 android.util.Log.w("DSRNative", "settings menu: could not open", e);
                 sOpen = null;
@@ -379,7 +384,7 @@ public final class SettingsMenu {
     private static final int TAB_SETTINGS = 0, TAB_TROPHIES = 1, TAB_DRIVER = 2, TAB_GRAPHICS = 3, TAB_TOUCH = 4,
             TAB_CHEATS = 5, TAB_MODS = 6, TAB_LANGUAGE = 7;
     private final TextView[] mTabs = new TextView[TAB_KEYS.length];
-    private TextView mHint, mClose, mQuit, mScaleLabel;
+    private TextView mScaleLabel;
     private int mTab = 0;
     private boolean mEditingLayout;
     private Map<String, String> mValues = new HashMap<>();
@@ -393,81 +398,116 @@ public final class SettingsMenu {
         return Math.round(v * mDp);
     }
 
+    // ---- the menu: a drawer sliding in from the left over the game (menu2) --------------------------------------
+    // Return / Settings / Graphics / Controls / Language / Save logs ... Exit, like Dolphin's in-game menu. A page
+    // opens in a panel beside the drawer; pages with more than one part (Settings: general, trophies, cheats, mods;
+    // Graphics: graphics, GPU driver) have tabs at its top (L1 / R1 on a controller). B / Back closes the page, then
+    // the drawer.
+    private static final int DRAWER_BG = 0xF5000000, PAGE_BG = 0xF7121212, DIVIDER = 0xFF2E2E2E,
+            ITEM_FOCUS = 0xFF262626;
+    private static final int[][] PAGES = {
+            {TAB_SETTINGS, TAB_TROPHIES, TAB_CHEATS, TAB_MODS},
+            {TAB_GRAPHICS, TAB_DRIVER},
+            {TAB_TOUCH},
+            {TAB_LANGUAGE}};
+    private static final String[] PAGE_KEYS = {"tab_settings", "tab_graphics", "tab_touch", "tab_language"};
+    private FrameLayout mRoot;
+    private LinearLayout mDrawer, mPage, mTabBar;
+    private TextView mPageTitle;
+    private final TextView[] mItems = new TextView[PAGES.length];
+    private TextView mReturn, mSaveLogs, mExit, mDrawerTitle;
+    private int mDrawerW, mPageIndex = -1;
+    private boolean mClosing;
+
     private void open(int tab) {
         sOpen = this;
         nativeMenuOpen(true);
         TouchControls.releaseForMenu();
         mValues = readSettings();
+        DisplayMetrics dm = mA.getResources().getDisplayMetrics();
+        mDrawerW = Math.max(dp(260), Math.min(dp(380), Math.round(dm.widthPixels * 0.30f)));
 
-        LinearLayout root = new LinearLayout(mA);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(18), dp(14), dp(18), dp(12));
-        root.setBackground(rounded(PANEL, 14, 0xFF4A3D22));
+        mRoot = new FrameLayout(mA);
+        mRoot.setOnClickListener(v -> close());  // a tap on the game beside the drawer: back to the game
+        mRoot.setFocusable(false);
 
-        LinearLayout header = new LinearLayout(mA);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = text("DSR Native", 20, GOLD, true);
-        header.addView(title);
-        // Tabs: scroll sideways when the names do not fit (long words in some languages, small screens).
+        // The drawer.
+        mDrawer = new LinearLayout(mA);
+        mDrawer.setOrientation(LinearLayout.VERTICAL);
+        mDrawer.setBackgroundColor(DRAWER_BG);
+        mDrawer.setClickable(true);  // taps on it do not reach the root
+        mDrawerTitle = text("Dark Souls Remastered", 24, Color.WHITE, false);
+        mDrawerTitle.setPadding(dp(28), dp(26), dp(20), dp(22));
+        mDrawerTitle.setMaxLines(2);
+        mDrawer.addView(mDrawerTitle);
+        mDrawer.addView(divider());
+        ScrollView listScroll = new ScrollView(mA);
+        listScroll.setVerticalScrollBarEnabled(false);
+        LinearLayout list = new LinearLayout(mA);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(0, dp(6), 0, dp(6));
+        mReturn = drawerItem(list, v -> close());
+        for (int i = 0; i < PAGES.length; i++) {
+            final int page = i;
+            mItems[i] = drawerItem(list, v -> showTab(PAGES[page][0]));
+        }
+        mSaveLogs = drawerItem(list, v -> saveLogs());
+        listScroll.addView(list);
+        mDrawer.addView(listScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        mDrawer.addView(divider());
+        LinearLayout bottom = new LinearLayout(mA);
+        bottom.setOrientation(LinearLayout.VERTICAL);
+        bottom.setPadding(0, dp(6), 0, dp(10));
+        mExit = drawerItem(bottom, v -> confirmExit());
+        mDrawer.addView(bottom);
+        mRoot.addView(mDrawer, new FrameLayout.LayoutParams(mDrawerW, ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.START));
+
+        // The page beside it (hidden until one is chosen).
+        mPage = new LinearLayout(mA);
+        mPage.setOrientation(LinearLayout.VERTICAL);
+        mPage.setBackgroundColor(PAGE_BG);
+        mPage.setClickable(true);
+        mPage.setVisibility(View.GONE);
+        mPageTitle = text("", 22, Color.WHITE, false);
+        mPageTitle.setPadding(dp(24), dp(20), dp(24), dp(4));
+        mPage.addView(mPageTitle);
         HorizontalScrollView tabScroll = new HorizontalScrollView(mA);
         tabScroll.setHorizontalScrollBarEnabled(false);
-        tabScroll.setFillViewport(true);
-        LinearLayout tabs = new LinearLayout(mA);
-        tabs.setOrientation(LinearLayout.HORIZONTAL);
-        tabs.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        mTabBar = new LinearLayout(mA);
+        mTabBar.setOrientation(LinearLayout.HORIZONTAL);
+        mTabBar.setPadding(dp(12), 0, dp(12), 0);
+        tabScroll.addView(mTabBar);
+        mPage.addView(tabScroll);
         for (int i = 0; i < mTabs.length; i++) {
             final int t = i;
-            mTabs[i] = chip("", true);
+            mTabs[i] = pageTab();
             mTabs[i].setOnClickListener(v -> showTab(t));
-            narrow(mTabs[i]);
-            ((LinearLayout.LayoutParams) mTabs[i].getLayoutParams()).leftMargin = dp(6);
-            tabs.addView(mTabs[i]);
         }
-        tabScroll.addView(tabs, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        tlp.leftMargin = dp(10);
-        header.addView(tabScroll, tlp);
-        mClose = chip("", true);
-        mClose.setOnClickListener(v -> mDialog.dismiss());
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        clp.leftMargin = dp(12);
-        header.addView(mClose, clp);
-        // Quit: ends the game (TV boxes and controllers have no easy way to close the app). Asks first.
-        mQuit = chip("", true);
-        mQuit.setOnClickListener(v -> confirmExit());
-        narrow(mClose);
-        narrow(mQuit);
-        LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        qlp.leftMargin = dp(8);
-        header.addView(mQuit, qlp);
-        root.addView(header);
-
-        mHint = text("", 12, DIM, false);
-        mHint.setPadding(0, dp(4), 0, dp(8));
-        mHint.setVisibility(View.GONE);  // the controls hint is not shown any more (the first-launch tip has it)
-        root.addView(mHint);
-        View headGap = new View(mA);
-        root.addView(headGap, new LinearLayout.LayoutParams(1, dp(10)));
-        relabel();
-
+        mPage.addView(divider());
         mScroll = new ScrollView(mA);
         mScroll.setFillViewport(true);
         mBody = new LinearLayout(mA);
         mBody.setOrientation(LinearLayout.VERTICAL);
+        mBody.setPadding(dp(24), dp(14), dp(24), dp(18));
         mScroll.addView(mBody, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
-        root.addView(mScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        mPage.addView(mScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT);
+        plp.leftMargin = mDrawerW;
+        mRoot.addView(mPage, plp);
+        relabel();
 
-        mDialog = new Dialog(mA);
+        mDialog = new Dialog(mA, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen);
         mDialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        mDialog.setContentView(root);
+        mDialog.setContentView(mRoot);
         Window w = mDialog.getWindow();
-        if (w != null) w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-        mDialog.setCanceledOnTouchOutside(true);
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            w.setWindowAnimations(0);  // the drawer slides itself
+        }
         mDialog.setOnDismissListener(d -> {
             sOpen = null;
             if (!mEditingLayout) nativeMenuOpen(false);  // the layout editor keeps the game held
@@ -477,7 +517,7 @@ public final class SettingsMenu {
             switch (keyCode) {
                 case KeyEvent.KEYCODE_BUTTON_B:
                 case KeyEvent.KEYCODE_BACK:
-                    if (down && e.getRepeatCount() == 0) mDialog.dismiss();
+                    if (down && e.getRepeatCount() == 0) back();
                     return true;
                 case KeyEvent.KEYCODE_BUTTON_A: {
                     if (down && e.getRepeatCount() == 0) {
@@ -487,10 +527,10 @@ public final class SettingsMenu {
                     return true;
                 }
                 case KeyEvent.KEYCODE_BUTTON_L1:
-                    if (down && e.getRepeatCount() == 0) showTab((mTab + mTabs.length - 1) % mTabs.length);
+                    if (down && e.getRepeatCount() == 0) stepTab(-1);
                     return true;
                 case KeyEvent.KEYCODE_BUTTON_R1:
-                    if (down && e.getRepeatCount() == 0) showTab((mTab + 1) % mTabs.length);
+                    if (down && e.getRepeatCount() == 0) stepTab(1);
                     return true;
                 case KeyEvent.KEYCODE_BUTTON_START:
                 case KeyEvent.KEYCODE_BUTTON_SELECT:
@@ -499,26 +539,165 @@ public final class SettingsMenu {
                     return false;
             }
         });
-        showTab(tab);
         GameActivity.showImmersive(mDialog);
-        if (w != null) {
-            DisplayMetrics m = mA.getResources().getDisplayMetrics();
-            w.setLayout(Math.round(m.widthPixels * 0.86f), Math.round(m.heightPixels * 0.92f));
-        }
-        mTabs[tab].requestFocus();
+        if (w != null) w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        // Slide in.
+        mDrawer.setTranslationX(-mDrawerW);
+        mDrawer.animate().translationX(0).setDuration(220).setInterpolator(new DecelerateInterpolator()).start();
+        if (tab >= 0) showTab(tab);
+        else mReturn.requestFocus();
     }
 
-    /** Texts of the tabs, Close and the hint, in the menu's language. */
+    /** A drawer entry: large white text, a ripple when touched, a grey band when it has the controller's focus. */
+    private TextView drawerItem(LinearLayout into, View.OnClickListener click) {
+        TextView t = new TextView(mA);
+        t.setTextSize(19);
+        t.setTextColor(new ColorStateList(new int[][] {{android.R.attr.state_selected}, {}},
+                new int[] {GOLD, Color.WHITE}));
+        t.setGravity(Gravity.CENTER_VERTICAL);
+        t.setPadding(dp(28), 0, dp(20), 0);
+        t.setMinHeight(dp(58));
+        t.setSingleLine(true);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        t.setFocusable(true);
+        t.setClickable(true);
+        StateListDrawable bg = new StateListDrawable();
+        bg.addState(new int[] {android.R.attr.state_focused}, new ColorDrawable(ITEM_FOCUS));
+        bg.addState(new int[] {android.R.attr.state_selected}, new ColorDrawable(0xFF161616));
+        bg.addState(new int[] {}, new ColorDrawable(Color.TRANSPARENT));
+        t.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), bg, new ColorDrawable(Color.WHITE)));
+        t.setOnClickListener(click);
+        into.addView(t, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        return t;
+    }
+
+    /** A tab at the top of a page: its name, underlined in gold when shown (Material style). */
+    private TextView pageTab() {
+        TextView t = new TextView(mA);
+        t.setTextSize(14);
+        t.setAllCaps(true);
+        t.setLetterSpacing(0.04f);
+        t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        t.setTextColor(new ColorStateList(new int[][] {{android.R.attr.state_selected}, {}},
+                new int[] {GOLD, 0xFFB0B0B0}));
+        t.setGravity(Gravity.CENTER);
+        t.setPadding(dp(16), dp(12), dp(16), dp(12));
+        t.setFocusable(true);
+        t.setClickable(true);
+        GradientDrawable line = new GradientDrawable();
+        line.setColor(GOLD);
+        android.graphics.drawable.LayerDrawable under =
+                new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[] {line});
+        under.setLayerGravity(0, Gravity.BOTTOM | Gravity.FILL_HORIZONTAL);
+        under.setLayerHeight(0, dp(3));
+        StateListDrawable bg = new StateListDrawable();
+        GradientDrawable focus = new GradientDrawable();
+        focus.setColor(ITEM_FOCUS);
+        android.graphics.drawable.LayerDrawable focusSel = new android.graphics.drawable.LayerDrawable(
+                new android.graphics.drawable.Drawable[] {focus, line});
+        focusSel.setLayerGravity(1, Gravity.BOTTOM | Gravity.FILL_HORIZONTAL);
+        focusSel.setLayerHeight(1, dp(3));
+        bg.addState(new int[] {android.R.attr.state_selected, android.R.attr.state_focused}, focusSel);
+        bg.addState(new int[] {android.R.attr.state_selected}, under);
+        bg.addState(new int[] {android.R.attr.state_focused}, focus);
+        bg.addState(new int[] {}, new ColorDrawable(Color.TRANSPARENT));
+        t.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), bg, new ColorDrawable(Color.WHITE)));
+        return t;
+    }
+
+    private View divider() {
+        View v = new View(mA);
+        v.setBackgroundColor(DIVIDER);
+        v.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
+        return v;
+    }
+
+    /** B / Back: a page closes first (focus back on its drawer entry), then the drawer. */
+    private void back() {
+        if (mPage != null && mPage.getVisibility() == View.VISIBLE) {
+            final int page = mPageIndex;
+            mPage.animate().alpha(0f).setDuration(120).withEndAction(() -> {
+                mPage.setVisibility(View.GONE);
+                mPage.setAlpha(1f);
+            }).start();
+            mPageIndex = -1;
+            for (TextView it : mItems) it.setSelected(false);
+            if (page >= 0) mItems[page].requestFocus();
+            return;
+        }
+        close();
+    }
+
+    /** Return: the drawer slides out, then the menu closes and the game goes on. */
+    private void close() {
+        if (mClosing || mDialog == null) return;
+        mClosing = true;
+        mPage.setVisibility(View.GONE);
+        mDrawer.animate().translationX(-mDrawerW).setDuration(180).setInterpolator(new AccelerateInterpolator())
+                .withEndAction(() -> {
+                    try {
+                        mDialog.dismiss();
+                    } catch (Exception ignored) {
+                    }
+                }).start();
+    }
+
+    private void stepTab(int dir) {
+        if (mPageIndex < 0) return;
+        int[] tabs = PAGES[mPageIndex];
+        int at = 0;
+        for (int i = 0; i < tabs.length; i++)
+            if (tabs[i] == mTab) at = i;
+        if (tabs.length > 1) showTab(tabs[(at + dir + tabs.length) % tabs.length]);
+    }
+
+    private void saveLogs() {
+        final String logs = new File(new File(sSettingsPath).getParentFile(), "logs").getPath();
+        mSaveLogs.setEnabled(false);
+        mSaveLogs.setText(Strings.t("share_working"));
+        LogShare.save(mA, logs, (ok, message) -> {
+            mSaveLogs.setEnabled(true);
+            mSaveLogs.setText(Strings.t("m_save_logs"));
+            popup(Strings.t("m_save_logs"), message);
+        });
+    }
+
+    /** Texts of the drawer, the page and its tabs, in the menu's language. */
     private void relabel() {
         for (int i = 0; i < mTabs.length; i++) mTabs[i].setText(Strings.t(TAB_KEYS[i]));
-        mClose.setText(Strings.t("close"));
-        mQuit.setText(Strings.t("quit"));
-        mHint.setText(Strings.t("hint"));
+        for (int i = 0; i < mItems.length; i++) mItems[i].setText(Strings.t(PAGE_KEYS[i]));
+        mReturn.setText(Strings.t("m_return"));
+        mSaveLogs.setText(Strings.t("m_save_logs"));
+        mExit.setText(Strings.t("m_exit"));
+        if (mPageIndex >= 0) mPageTitle.setText(Strings.t(PAGE_KEYS[mPageIndex]));
+    }
+
+    private static int pageOf(int tab) {
+        for (int p = 0; p < PAGES.length; p++)
+            for (int t : PAGES[p])
+                if (t == tab) return p;
+        return 0;
     }
 
     private void showTab(int tab) {
+        final int page = pageOf(tab);
+        final boolean newPage = page != mPageIndex;
         mTab = tab;
+        mPageIndex = page;
+        for (int i = 0; i < mItems.length; i++) mItems[i].setSelected(i == page);
+        if (newPage) {
+            mTabBar.removeAllViews();
+            if (PAGES[page].length > 1)
+                for (int t : PAGES[page]) mTabBar.addView(mTabs[t]);
+            mPageTitle.setText(Strings.t(PAGE_KEYS[page]));
+        }
         for (int i = 0; i < mTabs.length; i++) mTabs[i].setSelected(i == tab);
+        if (mPage.getVisibility() != View.VISIBLE) {
+            mPage.setAlpha(0f);
+            mPage.setVisibility(View.VISIBLE);
+            mPage.animate().alpha(1f).setDuration(150).start();
+        }
         mBody.removeAllViews();
         mScaleLabel = null;
         mValues = readSettings();
@@ -533,6 +712,14 @@ public final class SettingsMenu {
             default: buildLanguageTab(); break;
         }
         mScroll.scrollTo(0, 0);
+        // The controller's focus: on the tab when the page has tabs, else on the page's first entry.
+        if (newPage) {
+            if (PAGES[page].length > 1) mTabs[tab].requestFocus();
+            else mBody.post(() -> {
+                View f = mBody.focusSearch(View.FOCUS_DOWN);
+                if (f != null && f != mItems[page]) f.requestFocus();
+            });
+        }
     }
 
     // ---- Trophies tab -------------------------------------------------------------------------------------------
