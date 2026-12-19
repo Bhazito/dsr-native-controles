@@ -48,6 +48,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -1025,6 +1026,10 @@ public final class SettingsMenu {
     private LinearLayout mDrawer, mPage, mTabBar;
     private View mScrim;
     private TextView mPageTitle, mDrawerTitle;
+    private LinearLayout mTitleExtra;  // right of the page title (the Trophies page's per-tier counts)
+    // Scroll positions of the last 2 tabs left ("page:part:title" -> y), oldest first.
+    private final LinkedHashMap<String, Integer> mScrollMem = new LinkedHashMap<>();
+    private String mCurKey;
     private final LinearLayout[] mItems = new LinearLayout[PAGES.length];
     private LinearLayout mReturn, mExit, mMenuButton;
     private final List<TextView> mItemLabels = new ArrayList<>();
@@ -1056,7 +1061,17 @@ public final class SettingsMenu {
         mPage.setVisibility(View.GONE);
         mPageTitle = text("", 22, ON_SURFACE, false);
         mPageTitle.setPadding(dp(24), dp(22), dp(24), dp(6));
-        mPage.addView(mPageTitle);
+        LinearLayout titleRow = new LinearLayout(mA);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.BOTTOM);
+        titleRow.addView(mPageTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        mTitleExtra = new LinearLayout(mA);
+        mTitleExtra.setOrientation(LinearLayout.HORIZONTAL);
+        mTitleExtra.setGravity(Gravity.CENTER_VERTICAL);
+        mTitleExtra.setPadding(0, 0, dp(24), dp(8));
+        titleRow.addView(mTitleExtra, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        mPage.addView(titleRow);
         HorizontalScrollView tabScroll = new HorizontalScrollView(mA);
         tabScroll.setHorizontalScrollBarEnabled(false);
         mTabBar = new LinearLayout(mA);
@@ -1544,6 +1559,7 @@ public final class SettingsMenu {
             mPageIndex = page;
             mSubs.clear();
             mTabBodies.clear();
+            mTitleExtra.removeAllViews();
             mValues = readSettings();
             for (int t : PAGES[page]) {
                 if (eagerTab(t) || t == tab) {
@@ -1595,6 +1611,20 @@ public final class SettingsMenu {
                 }
             sub = mSubs.get(i);
         }
+        // Scroll memory: the tab left keeps its place (the last 2 tabs left are remembered), the tab shown gets
+        // its place back; tapping the tab already shown keeps the place too.
+        final String key = mPageIndex + ":" + sub.tab + ":" + sub.title;
+        Integer back = null;
+        if (key.equals(mCurKey)) keepScroll = true;
+        else if (!keepScroll) {
+            back = mScrollMem.remove(key);
+            if (mCurKey != null) {
+                mScrollMem.remove(mCurKey);
+                mScrollMem.put(mCurKey, mScroll.getScrollY());
+                while (mScrollMem.size() > 2) mScrollMem.remove(mScrollMem.keySet().iterator().next());
+            }
+        }
+        mCurKey = key;
         mSub = i;
         LinearLayout body = mTabBodies.get(sub.tab);
         for (int k = 0; k < body.getChildCount(); k++)
@@ -1607,7 +1637,13 @@ public final class SettingsMenu {
         }
         mBody = body;
         mTab = sub.tab;
-        if (!keepScroll) mScroll.scrollTo(0, 0);
+        if (!keepScroll) {
+            mScroll.scrollTo(0, 0);
+            if (back != null) {
+                final int y = back;
+                mScroll.post(() -> mScroll.scrollTo(0, y));  // once the tab is laid out
+            }
+        }
         for (int k = 0; k < mSubViews.size(); k++) mSubViews.get(k).setSelected(k == i);
         final TextView tv = mSubViews.get(i);
         tv.post(() -> ((HorizontalScrollView) mTabBar.getParent()).smoothScrollTo(Math.max(0, tv.getLeft() - dp(48)), 0));
@@ -1746,18 +1782,22 @@ public final class SettingsMenu {
         LinearLayout head = new LinearLayout(mA);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        head.addView(text(Strings.t("trophies_count", got, all), 15, TEXT, true));
+        final boolean side = mStyle == STYLE_SIDEBAR;
+        head.addView(text(Strings.t("trophies_count", got, all), side ? 20 : 15, TEXT, true));
         View gap = new View(mA);
         head.addView(gap, new LinearLayout.LayoutParams(0, 1, 1));
+        // Sidebar: the per-tier counts sit right of the page title.
+        LinearLayout tiers = side ? mTitleExtra : head;
+        if (side) tiers.removeAllViews();
         final int[] tierExample = {26, 38, 1, 0};  // one achievement of each tier, for its trophy
         for (int t = Achievements.BRONZE; t <= Achievements.PLATINUM; t++) {
             int[] c = Achievements.tierCount(t);
             View cup = Achievements.tierView(mA, tierExample[t], false, dp(18));
             ((LinearLayout.LayoutParams) cup.getLayoutParams()).leftMargin = dp(t == 0 ? 0 : 16);
-            head.addView(cup);
+            tiers.addView(cup);
             TextView n = text(c[0] + "/" + c[1], 14, TEXT, true);
             n.setPadding(dp(5), 0, 0, 0);
-            head.addView(n);
+            tiers.addView(n);
         }
         head.setPadding(ind(), dp(mStyle == STYLE_SIDEBAR ? 12 : 0), ind(), 0);
         mBody.addView(head, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1771,11 +1811,16 @@ public final class SettingsMenu {
         View rest = new View(mA);
         bar.addView(rest, new LinearLayout.LayoutParams(0, dp(8), Math.max(all - got, 0)));
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8));
-        blp.topMargin = dp(6);
+        blp.topMargin = dp(side ? 12 : 6);
         blp.leftMargin = ind();
         blp.rightMargin = ind();
         mBody.addView(bar, blp);
-        note(Strings.t("trophies_n"));
+        if (side) {  // room before the list (no note here)
+            View sp = new View(mA);
+            mBody.addView(sp, new LinearLayout.LayoutParams(1, dp(12)));
+        } else {
+            note(Strings.t("trophies_n"));
+        }
 
         java.text.DateFormat when = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM,
                 java.text.DateFormat.SHORT, Locale.getDefault());
