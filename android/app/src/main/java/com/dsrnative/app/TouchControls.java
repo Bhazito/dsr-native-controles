@@ -119,6 +119,16 @@ public final class TouchControls extends View implements InputManager.InputDevic
         return Integer.bitCount(mask) >= 2 ? mask : 0;
     }
 
+    /** At most this many combo buttons in a layout. */
+    static final int MAX_COMBOS = 3;
+
+    private int comboCount() {
+        int n = 0;
+        for (String g : mEditLayout.keySet())
+            if (comboMask(g) != 0) n++;
+        return n;
+    }
+
     /** The name of a new combo group for these buttons (a bit mask of DUP_BITS), without the copy number. */
     private static String comboBase(int mask) {
         StringBuilder k = new StringBuilder("cb+");
@@ -1317,6 +1327,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
         mComboPick = false;
         mComboMask = 0;
         if (Integer.bitCount(mask) < 2 || mU <= 0) return;
+        if (comboCount() >= MAX_COMBOS) return;
         int count = 0;
         for (String g : mEditLayout.keySet())
             if (isDupGroup(g)) count++;
@@ -1499,9 +1510,11 @@ public final class TouchControls extends View implements InputManager.InputDevic
                     toggleSplit(DSPLIT);
                     break;
                 }
-                if (mTool2[4].contains(x, y)) {  // new combo: open the picker
-                    mComboPick = true;
-                    mComboMask = 0;
+                if (mTool2[4].contains(x, y)) {  // new combo: open the picker (3 at most)
+                    if (comboCount() < MAX_COMBOS) {
+                        mComboPick = true;
+                        mComboMask = 0;
+                    }
                     break;
                 }
                 String g = groupAt(x, y);
@@ -1585,8 +1598,8 @@ public final class TouchControls extends View implements InputManager.InputDevic
         // Second row: duplicate the touched button, delete a copy, split / join A B X Y.
         final boolean split = mEditLayout.containsKey(SPLIT), dsplit = mEditLayout.containsKey(DSPLIT);
         final String[] labels2 = {Strings.t("dup"), Strings.t("dup_del"), Strings.t(split ? "face_join" : "face_split"),
-                Strings.t(dsplit ? "dpad_join" : "dpad_split"), Strings.t("combo_new")};
-        final boolean[] on2 = {mSelButton != null && !bitKey(mSelButton.bit).isEmpty(), isDupGroup(mSelGroup), !sMobile, true, true};
+                Strings.t(dsplit ? "dpad_join" : "dpad_split"), Strings.t("combo_new") + " " + comboCount() + "/" + MAX_COMBOS};
+        final boolean[] on2 = {mSelButton != null && !bitKey(mSelButton.bit).isEmpty(), isDupGroup(mSelGroup), !sMobile, true, comboCount() < MAX_COMBOS};
         for (int i = 0; i < 5; i++) {
             RectF r = mTool2[i];
             mFill.setColor(on2[i] ? 0xF0242424 : 0x90242424);
