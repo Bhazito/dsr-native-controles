@@ -56,6 +56,13 @@ final class Companion {
     private static Screen sScreen;
     private static String sMode = MODE_COMPANION;
     private static boolean sFps = true, sStarted = true, sListening;
+    // settings.txt hide_hud: off (default) | companion (the gauges and souls the page shows) | all (also the item
+    // slots and status bars). Only while the companion page is on screen.
+    private static int sHideLevel = 0, sHudSent = -1;
+
+    static int hideLevel(String v) {
+        return "all".equals(v) ? 2 : "companion".equals(v) ? 1 : 0;
+    }
 
     static String mode(String v) {
         return MODE_BLACK.equals(v) ? MODE_BLACK : MODE_OFF.equals(v) ? MODE_OFF : MODE_COMPANION;
@@ -65,6 +72,8 @@ final class Companion {
     static void configure(final Activity a, Map<String, String> v) {
         sMode = mode(v.get("second_screen"));
         sFps = !"0".equals(v.get("second_screen_fps"));
+        sHideLevel = hideLevel(v.get("hide_hud"));
+        sHudSent = -1;  // a new game start: send it again
         // The game's own HUD pieces and Estus icon, from the player's game files (GameArt); redrawn once they are in.
         GameArt.load(SettingsMenu.gameDir(), () -> sHandler.post(() -> {
             if (sScreen != null && sScreen.mPage != null) sScreen.mPage.invalidate();
@@ -81,6 +90,7 @@ final class Companion {
     static void apply(Activity a, String key, String value) {
         if (key.equals("second_screen")) sMode = mode(value);
         else if (key.equals("second_screen_fps")) sFps = !"0".equals(value);
+        else if (key.equals("hide_hud")) sHideLevel = hideLevel(value);
         sActivity = a;
         update();
     }
@@ -171,6 +181,7 @@ final class Companion {
         } catch (Exception ignored) {
             // the display or the activity is already gone
         }
+        updateHud();  // no page: the game's HUD back
     }
 
     private static void update() {
@@ -179,7 +190,10 @@ final class Companion {
         if (sScreen != null && (d == null || sScreen.getDisplay().getDisplayId() != d.getDisplayId()
                 || sScreen.mOwner != a))
             dismiss();
-        if (d == null) return;
+        if (d == null) {
+            updateHud();
+            return;
+        }
         if (sScreen == null) {
             Screen s = new Screen(a, d);
             try {
@@ -193,6 +207,21 @@ final class Companion {
             }
         }
         sScreen.mPage.setMode(sMode, sFps);
+        updateHud();
+    }
+
+    /** The game's HUD: hidden (per hide_hud) only while the companion page is showing its numbers. */
+    static void updateHud() {
+        Screen s = sScreen;
+        boolean showing = s != null && s.mPage != null && MODE_COMPANION.equals(sMode) && !s.mPage.mSleeping;
+        int level = showing ? sHideLevel : 0;
+        if (level == sHudSent) return;
+        try {
+            SettingsMenu.nativeSetHudLevel(level);
+            sHudSent = level;
+        } catch (Throwable ignored) {
+            // not registered yet (before the game starts): sent at the next update
+        }
     }
 
     // ---- the window -------------------------------------------------------------------------------------------
@@ -244,15 +273,18 @@ final class Companion {
         private final Paint mArt = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
         private final android.graphics.Rect mSrc = new android.graphics.Rect();
         // The HUD fills are drawn brighter by the game than their texture: a little gain brings them close.
-        private final ColorMatrixColorFilter mHpGain = gain(1.45f), mSpGain = gain(1.3f), mDimGain = gain(0.55f);
+        private final ColorMatrixColorFilter mHpGain = gain(1.45f), mSpGain = gain(1.3f), mDimGain = gain(0.55f),
+                mHollowGain = gain(0.62f);
         private final Path mPath = new Path();
         private final NumberFormat mNumbers = NumberFormat.getIntegerInstance(Locale.getDefault());
         private Bitmap mBackground;
         private float mScale = 1f, mOffX, mOffY;
 
         private String mMode = MODE_COMPANION;
-        private boolean mFps = true, mSleeping;
-        private final int[] mSt = new int[8];
+        private boolean mFps = true;
+        boolean mSleeping;  // "Screen off": the game's HUD comes back meanwhile
+        private final int[] mSt = new int[9];
+        private boolean mHollow = true;  // ChrType 8: the counter's digits are grey, as in the HUD
         private boolean mInGame;
         private int mHp, mMaxHp = 1, mSp, mMaxSp = 1, mSouls, mHumanity, mEstus = -1, mEstusLevel = -1;
         private float mTrail;           // HP a moment ago: the pale part of the bar that follows damage
@@ -262,7 +294,9 @@ final class Companion {
         private String mClock = "", mFpsText = "", mBattery = "";
         private int mBatteryPct = -1;
         private boolean mCharging;
-        private long mLastFrames, mLastFramesAt, mLastBatteryAt;
+        private long mLastFramesAt, mLastBatteryAt;
+        private final long[] mFrameT = new long[48], mFrameN = new long[48];  // poll samples: time, frame count
+        private int mFrameHead, mFrameCount, mShownFps = -1;
         private int mPressed = -1;      // button held down: 0 menu, 1 screen off
 
         // Buttons in design space.
@@ -282,6 +316,7 @@ final class Companion {
                 mSleeping = false;
                 invalidate();
             }
+            updateHud();
         }
 
         private final Runnable mTick = new Runnable() {
@@ -298,6 +333,8 @@ final class Companion {
             sHandler.removeCallbacks(mTick);
             mLastFramesAt = 0;
             mLastBatteryAt = 0;
+            mFrameCount = 0;
+            mShownFps = -1;
             sHandler.post(mTick);
         }
 
@@ -370,20 +407,47 @@ final class Companion {
                 mHumanity = mSt[5];
                 mEstus = mSt[6];
                 mEstusLevel = mSt[7];
+                boolean hollow = mSt[8] == 8;
+                if (hollow != mHollow) {
+                    mHollow = hollow;
+                    dirty = true;
+                }
                 if (mTrail < mHp) mTrail = mHp;
             }
-            // Frame rate, twice a second.
+            // Frame rate: frames counted over the last 2 seconds (a sample each poll), so a steady 60 does not
+            // flicker between 59 and 61 from where a short window happens to cut; the number only changes when the
+            // rate moves a whole frame per second away from what is shown.
+            long frames = -1;
+            try {
+                frames = SettingsMenu.nativeFrames();
+            } catch (Throwable ignored) {
+            }
+            if (frames >= 0) {
+                if (mFrameCount > 0 && frames < mFrameN[(mFrameHead + mFrameN.length - 1) % mFrameN.length])
+                    mFrameCount = 0;  // the counter started over (renderer restart)
+                mFrameT[mFrameHead] = now;
+                mFrameN[mFrameHead] = frames;
+                mFrameHead = (mFrameHead + 1) % mFrameN.length;
+                mFrameCount = Math.min(mFrameCount + 1, mFrameN.length);
+            }
             if (now - mLastFramesAt >= 500) {
-                long frames = 0;
-                try {
-                    frames = SettingsMenu.nativeFrames();
-                } catch (Throwable ignored) {
-                }
-                String f = "";
-                if (mLastFramesAt != 0 && frames >= mLastFrames)
-                    f = String.format(Locale.ROOT, "%d FPS", Math.round((frames - mLastFrames) * 1000.0 / (now - mLastFramesAt)));
-                mLastFrames = frames;
                 mLastFramesAt = now;
+                String f = "";
+                int newest = (mFrameHead + mFrameN.length - 1) % mFrameN.length, oldest = -1;
+                for (int k = mFrameCount - 1; k >= 1; k--) {  // the oldest sample no more than 2 s old
+                    int idx = (mFrameHead + mFrameN.length - 1 - k) % mFrameN.length;
+                    if (now - mFrameT[idx] <= 2050) {
+                        oldest = idx;
+                        break;
+                    }
+                }
+                if (oldest >= 0 && mFrameT[newest] - mFrameT[oldest] >= 900) {
+                    double fps = (mFrameN[newest] - mFrameN[oldest]) * 1000.0 / (mFrameT[newest] - mFrameT[oldest]);
+                    if (mShownFps < 0 || Math.abs(fps - mShownFps) >= 1.0) mShownFps = (int) Math.round(fps);
+                    f = mShownFps + " FPS";
+                } else if (mShownFps >= 0) {
+                    f = mShownFps + " FPS";
+                }
                 if (mFps && !f.equals(mFpsText)) dirty = true;
                 mFpsText = f;
             }
@@ -435,7 +499,7 @@ final class Companion {
             final long now = SystemClock.uptimeMillis();
             if (mBackground == null && getWidth() > 0 && getHeight() > 0) mBackground = background(getWidth(), getHeight());
             if (mBackground != null) c.drawBitmap(mBackground, 0, 0, null);
-            else c.drawColor(0xFF090807);
+            else c.drawColor(0xFF000000);
 
             // The damage trail shrinks to the HP after a short hold.
             if (mTrail > mHp) {
@@ -466,12 +530,8 @@ final class Companion {
         private Bitmap background(int w, int h) {
             Bitmap b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
             Canvas c = new Canvas(b);
-            // Near-black grey, a touch lighter in the middle (no warm tint: the game's menus are neutral).
-            c.drawColor(0xFF0B0B0B);
-            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-            p.setShader(new RadialGradient(w * 0.5f, h * 0.42f, Math.max(w, h) * 0.75f,
-                    new int[] {0xFF1A1A1A, 0xFF131313, 0xFF0A0A0A}, new float[] {0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
-            c.drawRect(0, 0, w, h, p);
+            // Pure black, like the game's title screen and menus.
+            c.drawColor(0xFF000000);
             // A thin inset frame, like the game's menus.
             c.translate(mOffX, mOffY);
             c.scale(mScale, mScale);
@@ -687,18 +747,20 @@ final class Companion {
             art(c, GameArt.sRingBlack, cx - r, cy - r, cx + r, cy + r, null, 255);
             art(c, GameArt.sRingWhite, cx - r, cy - r, cx + r, cy + r, null, 160);
             String n = String.format(Locale.ROOT, "%02d", Math.max(0, Math.min(99, mHumanity)));
-            final float gh = r * 0.95f;  // glyph height (the glow above the digit included)
+            final float gh = r * 1.34f;  // glyph height (the glow above the digit included): as big as the HUD's
             float total = 0;
             float[] ws = new float[n.length()];
             for (int i = 0; i < n.length(); i++) {
                 android.graphics.Bitmap g = GameArt.sDigits[n.charAt(i) - '0'];
                 ws[i] = g.getWidth() * gh / g.getHeight();
-                total += ws[i] * 0.92f;
+                total += ws[i] * 0.84f;
             }
-            float x = cx - total / 2f - ws[0] * 0.09f;
+            float x = cx - total / 2f - ws[ws.length - 1] * 0.08f;
+            // Grey while hollow, white once human, like the HUD.
+            ColorMatrixColorFilter tint = mHollow ? mHollowGain : null;
             for (int i = 0; i < n.length(); i++) {
-                art(c, GameArt.sDigits[n.charAt(i) - '0'], x, cy - gh * 0.56f, x + ws[i], cy + gh * 0.44f, null, 255);
-                x += ws[i] * 0.92f;
+                art(c, GameArt.sDigits[n.charAt(i) - '0'], x, cy - gh * 0.58f, x + ws[i], cy + gh * 0.42f, tint, 255);
+                x += ws[i] * 0.84f;
             }
         }
 
@@ -883,6 +945,7 @@ final class Companion {
                     mSleeping = false;  // a tap wakes the page
                     mLastBatteryAt = 0;
                     invalidate();
+                    updateHud();
                 }
                 return true;
             }
@@ -909,6 +972,7 @@ final class Companion {
                         else {
                             mSleeping = true;
                             invalidate();
+                            updateHud();
                         }
                     }
                     return true;

@@ -43,6 +43,7 @@ struct PlayerStatus {
     int32_t hp, max_hp, sp, max_sp, souls, humanity;
     int32_t estus;        // drinks left; -1: no flask found
     int32_t estus_level;  // +0..+7; -1: no flask found
+    int32_t chr_type;     // PlayerGameData +0xa4 (the game's debug menu calls it ChrType): 8 hollow, 0 human
 };
 // False when there is no player (title screen, loading); `out` is then left as it was.
 bool GetStatus(PlayerStatus* out);

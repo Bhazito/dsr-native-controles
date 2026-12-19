@@ -68,7 +68,8 @@ public final class SettingsMenu {
     /** 1: the GPU samples BC textures itself, 0: it does not (converted on the CPU), -1: not known yet. */
     static native int nativeGpuHasBc();
     static native String nativeBuildId();
-    static native int nativeStatus(int[] out);  // second screen: the player's numbers (Companion), 0 without a player
+    static native int nativeStatus(int[] out);
+    static native void nativeSetHudLevel(int level);  // second screen: 0 HUD shown, 1 gauges + souls hidden, 2 all  // second screen: the player's numbers (Companion), 0 without a player
     static native float nativeFrameAspect();  // the game frame's width / height while it runs (0 before)  // the commit this build was made from (7 characters)
 
     // Cheats (native runtime/cheats.h); text as UTF-8 bytes.
@@ -1012,6 +1013,8 @@ public final class SettingsMenu {
                 new String[] {Strings.t("second_companion"), Strings.t("second_black"), Strings.t("second_off")},
                 Companion.MODE_COMPANION);
         toggle("second_screen_fps", Strings.t("second_fps_t"), null, "1", "0", "1");
+        choice("hide_hud", Strings.t("hidehud_t"), Strings.t("hidehud_n"), new String[] {"off", "companion", "all"},
+                new String[] {Strings.t("hidehud_off"), Strings.t("hidehud_companion"), Strings.t("hidehud_all")}, "off");
         choice("game_screen", Strings.t("game_screen_t"), Strings.t("game_screen_n") + " " + Strings.t("changes_next"),
                 new String[] {"main", "other"}, new String[] {Strings.t("game_screen_main"), Strings.t("game_screen_other")},
                 "main");
@@ -2873,7 +2876,7 @@ public final class SettingsMenu {
         if (key.equals("fps_counter")) {
             FpsCounter.apply(mA, FpsCounter.mode(value));
             now = true;
-        } else if (key.equals("second_screen") || key.equals("second_screen_fps")) {
+        } else if (key.equals("second_screen") || key.equals("second_screen_fps") || key.equals("hide_hud")) {
             Companion.apply(mA, key, value);
             now = true;
         } else if (key.equals("keep_alive")) {

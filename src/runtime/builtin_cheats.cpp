@@ -90,7 +90,8 @@ bool g_was_dead = false;
 
 // The second screen's snapshot (GetStatus): written on the game's main thread, read by the UI thread. A torn
 // read across fields only lasts one poll; each field is whole.
-enum { kHp, kMaxHp, kSp, kMaxSp, kSouls, kHumanity, kEstus, kEstusLevel, kStatusFields };
+enum { kHp, kMaxHp, kSp, kMaxSp, kSouls, kHumanity, kEstus, kEstusLevel, kChrType, kStatusFields };
+int32_t g_chr_type_logged = -1000;
 std::atomic<int32_t> g_status[kStatusFields];
 std::atomic<bool> g_status_valid{false};
 uint32_t g_status_frame = 0;
@@ -115,6 +116,13 @@ void UpdateStatus(uint8_t* player, uint8_t* pgd) {
     put(kMaxSp, max_sp);
     put(kSouls, std::clamp(*At<int32_t>(pgd, 0x94), 0, 999999999));
     put(kHumanity, std::clamp(*At<int32_t>(pgd, 0x84), 0, 99));
+    const int32_t chr_type = *At<int32_t>(pgd, 0xa4);
+    put(kChrType, chr_type);
+    if (chr_type != g_chr_type_logged) {
+        g_chr_type_logged = chr_type;
+        LOGI(kTag, "second screen: character form (ChrType) %d%s", chr_type,
+             chr_type == 8 ? " (hollow)" : chr_type == 0 ? " (human)" : "");
+    }
     if (player != g_status_player) {  // a character loaded: its low goods once in the log (Estus diagnostics)
         g_status_player = player;
         std::string list;
@@ -161,6 +169,7 @@ bool GetStatus(PlayerStatus* out) {
     out->humanity = get(kHumanity);
     out->estus = get(kEstus);
     out->estus_level = get(kEstusLevel);
+    out->chr_type = get(kChrType);
     return true;
 }
 
