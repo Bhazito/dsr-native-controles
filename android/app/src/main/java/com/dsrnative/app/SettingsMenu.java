@@ -1012,19 +1012,21 @@ public final class SettingsMenu {
             ON_SURFACE_DIM = 0xFFCAC4D0, INDICATOR = 0xFF4A4458, ON_INDICATOR = 0xFFE8DEF8, OUTLINE = 0xFF49454F,
             M3_PRIMARY = 0xFFD0BCFF, M3_ON_PRIMARY = 0xFF381E72, M3_OUTLINE = 0xFF938F99, M3_TRACK_OFF = 0xFF36343B;
     private static final int[][] PAGES = {
-            {TAB_SETTINGS, TAB_TROPHIES, TAB_CHEATS, TAB_MODS, TAB_MENU},
+            {TAB_SETTINGS, TAB_CHEATS, TAB_MODS, TAB_MENU},
             {TAB_GRAPHICS, TAB_DRIVER},
+            {TAB_TROPHIES},
             {TAB_TOUCH},
             {TAB_LANGUAGE}};
-    private static final String[] PAGE_KEYS = {"tab_settings", "tab_graphics", "tab_touch", "tab_language"};
+    private static final String[] PAGE_KEYS = {"tab_settings", "tab_graphics", "tab_trophies", "tab_touch",
+            "tab_language"};
     private static final int[] PAGE_ICONS = {R.drawable.ic_m_settings, R.drawable.ic_m_graphics,
-            R.drawable.ic_m_controls, R.drawable.ic_m_language};
+            R.drawable.ic_m_trophy, R.drawable.ic_m_controls, R.drawable.ic_m_language};
     private FrameLayout mRoot;
     private LinearLayout mDrawer, mPage, mTabBar;
     private View mScrim;
     private TextView mPageTitle, mDrawerTitle;
     private final LinearLayout[] mItems = new LinearLayout[PAGES.length];
-    private LinearLayout mReturn, mSaveLogs, mExit, mMenuButton;
+    private LinearLayout mReturn, mExit, mMenuButton;
     private final List<TextView> mItemLabels = new ArrayList<>();
     private int mDrawerW, mRailW, mPageIndex = -1;
     private boolean mExpanded = true, mClosing;
@@ -1080,7 +1082,8 @@ public final class SettingsMenu {
         mPage.addView(mScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT);
-        plp.leftMargin = mRailW;
+        plp.leftMargin = mRailW - dp(16);  // under the rail's rounded edge (no gap at its corners)
+        mPage.setPadding(dp(16), 0, 0, 0);
         mRoot.addView(mPage, plp);
 
         // The scrim: over the game (and the page while the drawer is open).
@@ -1122,7 +1125,6 @@ public final class SettingsMenu {
                 setExpanded(false);
             }, true);
         }
-        mSaveLogs = navItem(list, R.drawable.ic_m_save, v -> saveLogs(), true);
         listScroll.addView(list);
         mDrawer.addView(listScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         View sep = new View(mA);
@@ -1304,8 +1306,11 @@ public final class SettingsMenu {
         mDrawerTitle.setVisibility(rail ? View.INVISIBLE : View.VISIBLE);
         mDrawerTitle.setAlpha(1f);
         mMenuButton.setVisibility(mPageIndex >= 0 ? View.VISIBLE : View.GONE);
-        for (LinearLayout it : new LinearLayout[] {mReturn, mItems[0], mItems[1], mItems[2], mItems[3], mSaveLogs,
-                mExit, mMenuButton}) {
+        List<LinearLayout> all = new ArrayList<>(java.util.Arrays.asList(mItems));
+        all.add(mReturn);
+        all.add(mExit);
+        all.add(mMenuButton);
+        for (LinearLayout it : all) {
             it.setGravity(rail ? Gravity.CENTER : Gravity.CENTER_VERTICAL);
             it.setPadding(rail ? 0 : dp(16), 0, rail ? 0 : dp(16), 0);
         }
@@ -1378,23 +1383,11 @@ public final class SettingsMenu {
         mSubViews.get(mSub).requestFocus();
     }
 
-    private void saveLogs() {
-        final String logs = new File(new File(sSettingsPath).getParentFile(), "logs").getPath();
-        mSaveLogs.setEnabled(false);
-        setLabel(mSaveLogs, Strings.t("share_working"));
-        LogShare.save(mA, logs, (ok, message) -> {
-            mSaveLogs.setEnabled(true);
-            setLabel(mSaveLogs, Strings.t("m_save_logs"));
-            popup(Strings.t("m_save_logs"), message);
-        });
-    }
-
     /** Texts of the drawer, the page and its tabs, in the menu's language. */
     private void relabelSidebar() {
         for (int i = 0; i < mTabs.length; i++) mTabs[i].setText(Strings.t(TAB_KEYS[i]));
         for (int i = 0; i < mItems.length; i++) setLabel(mItems[i], Strings.t(PAGE_KEYS[i]));
         setLabel(mReturn, Strings.t("m_return"));
-        setLabel(mSaveLogs, Strings.t("m_save_logs"));
         setLabel(mExit, Strings.t("m_exit"));
         mPageIndex = -1;  // rebuilt in the new language by the showTab that follows
     }
@@ -1436,6 +1429,25 @@ public final class SettingsMenu {
         return heading;
     }
 
+    /** Headings shown inside another tab (under a category title) rather than as a tab of their own. */
+    private static String mergeInto(String heading) {
+        if (heading.equals(Strings.t("sec_issues")) || heading.equals(Strings.t("sec_folder")))
+            return Strings.t("sec_game");
+        if (heading.equals(Strings.t("sec_rumble"))) return Strings.t("sec_controls");
+        if (heading.equals(Strings.t("sec_layout")) || heading.equals(Strings.t("sec_presets")))
+            return Strings.t("sec_touch_short");
+        if (heading.equals(Strings.t("sec_hud"))) return Strings.t("sec_display");
+        return null;
+    }
+
+    /** A category title inside a tab (Android settings style). */
+    private TextView categoryTitle(String title) {
+        TextView t = text(title, 14, GOLD, false);
+        t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        t.setPadding(dp(16), dp(24), dp(16), dp(6));
+        return t;
+    }
+
     private List<Sub> buildSubs(int t) {
         final LinearLayout body = new LinearLayout(mA);
         body.setOrientation(LinearLayout.VERTICAL);
@@ -1462,24 +1474,37 @@ public final class SettingsMenu {
         for (int i = 0; i < body.getChildCount(); i++) kids.add(body.getChildAt(i));
         body.removeAllViews();
         List<Object[]> marks = new ArrayList<>(mMarks);
-        if (marks.size() <= 1) {  // one part: the tab keeps the part's name
-            marks.clear();
-            marks.add(new Object[] {0, Strings.t(TAB_KEYS[t])});
-        }
+        if (marks.isEmpty()) marks.add(new Object[] {0, Strings.t(TAB_KEYS[t]), null});
+        else if (marks.size() == 1) marks.set(0, new Object[] {0, Strings.t(TAB_KEYS[t]), null});
         List<Sub> out = new ArrayList<>();
-        for (int k = 0; k < marks.size(); k++) {
-            int from = k == 0 ? 0 : (Integer) marks.get(k)[0];
-            int to = k + 1 < marks.size() ? (Integer) marks.get(k + 1)[0] : kids.size();
-            LinearLayout sec = new LinearLayout(mA);
-            sec.setOrientation(LinearLayout.VERTICAL);
-            for (int i = from; i < to; i++) sec.addView(kids.get(i));
-            body.addView(sec, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT));
-            Sub sub = new Sub();
-            sub.tab = t;
-            sub.view = sec;
-            sub.title = (String) marks.get(k)[1];
-            out.add(sub);
+        // Tabs first (in order), then the merged parts at the end of their tab, under a category title.
+        for (int pass = 0; pass < 2; pass++) {
+            for (int k = 0; k < marks.size(); k++) {
+                String into = (String) marks.get(k)[2];
+                if ((into != null) != (pass == 1)) continue;
+                Sub target = null;
+                if (into != null)
+                    for (Sub o : out)
+                        if (o.title.equals(into)) target = o;
+                int from = k == 0 ? 0 : (Integer) marks.get(k)[0];
+                int to = k + 1 < marks.size() ? (Integer) marks.get(k + 1)[0] : kids.size();
+                LinearLayout sec;
+                if (target != null) {
+                    sec = (LinearLayout) target.view;
+                    sec.addView(categoryTitle((String) marks.get(k)[1]));
+                } else {  // a tab (or a merged part whose tab is missing)
+                    sec = new LinearLayout(mA);
+                    sec.setOrientation(LinearLayout.VERTICAL);
+                    body.addView(sec, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT));
+                    Sub sub = new Sub();
+                    sub.tab = t;
+                    sub.view = sec;
+                    sub.title = (String) marks.get(k)[1];
+                    out.add(sub);
+                }
+                for (int i = from; i < to; i++) sec.addView(kids.get(i));
+            }
         }
         mTabBodies.put(t, body);
         return out;
@@ -1734,6 +1759,7 @@ public final class SettingsMenu {
             n.setPadding(dp(5), 0, 0, 0);
             head.addView(n);
         }
+        head.setPadding(ind(), dp(mStyle == STYLE_SIDEBAR ? 12 : 0), ind(), 0);
         mBody.addView(head, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         // Progress bar.
@@ -1746,6 +1772,8 @@ public final class SettingsMenu {
         bar.addView(rest, new LinearLayout.LayoutParams(0, dp(8), Math.max(all - got, 0)));
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8));
         blp.topMargin = dp(6);
+        blp.leftMargin = ind();
+        blp.rightMargin = ind();
         mBody.addView(bar, blp);
         note(Strings.t("trophies_n"));
 
@@ -2144,8 +2172,9 @@ public final class SettingsMenu {
         section(Strings.t("sec_folder"));
         String custom = mValues.containsKey("game_dir") ? mValues.get("game_dir") : "";
         note(Strings.t("folder_inuse", sGameDir));
-        note(Strings.t("folder_note", sDefaultGameDir)
-                + (custom == null || custom.isEmpty() ? "" : "\n" + Strings.t("folder_chosen", custom)));
+        if (mStyle != STYLE_SIDEBAR)
+            note(Strings.t("folder_note", sDefaultGameDir)
+                    + (custom == null || custom.isEmpty() ? "" : "\n" + Strings.t("folder_chosen", custom)));
         TextView pick = chip(Strings.t("folder_pick"), false);
         pick.setGravity(Gravity.CENTER);
         pick.setOnClickListener(v -> {
@@ -2160,7 +2189,7 @@ public final class SettingsMenu {
         lp.topMargin = dp(8);
         mBody.addView(pick, lp);
         if (mA instanceof GameActivity) {
-            note(Strings.t("install_n"));
+            if (mStyle != STYLE_SIDEBAR) note(Strings.t("install_n"));
             TextView inst = chip(Strings.t("install_pkg"), false);
             inst.setGravity(Gravity.CENTER);
             inst.setOnClickListener(v -> ((GameActivity) mA).installFromMenu(sGameDir));
@@ -2186,7 +2215,7 @@ public final class SettingsMenu {
             rlp.topMargin = dp(8);
             mBody.addView(restart, rlp);
         }
-        note(Strings.t("saved_in", sSettingsPath));
+        if (mStyle != STYLE_SIDEBAR) note(Strings.t("saved_in", sSettingsPath));
         // The build this is (the commit it was made from), small, at the very bottom.
         String build = "unknown";
         try {
@@ -2277,13 +2306,13 @@ public final class SettingsMenu {
      */
     private void percentSlider(final String key, final String title, final int min, final int max, final int step,
             final int def) {
-        TextView t = text(title, 15, TEXT, true);
-        t.setPadding(0, dp(10), 0, 0);
+        TextView t = text(title, mStyle == STYLE_SIDEBAR ? 17 : 15, TEXT, mStyle != STYLE_SIDEBAR);
+        t.setPadding(ind(), dp(10), ind(), 0);
         mBody.addView(t);
         int cur = Math.round(parse(mValues.get(key), def / 100f) * 100f);
         cur = Math.max(min, Math.min(max, Math.round((cur - min) / (float) step) * step + min));
-        final TextView label = text(cur + "%", 14, GOLD, true);
-        label.setPadding(0, dp(6), 0, 0);
+        final TextView label = text(cur + "%", 14, GOLD, mStyle != STYLE_SIDEBAR);
+        label.setPadding(ind(), dp(6), ind(), 0);
         mBody.addView(label);
         final SeekBar bar = new SeekBar(widgetContext());
         bar.setMax((max - min) / step);
@@ -2330,16 +2359,23 @@ public final class SettingsMenu {
         mBody.addView(bar, lp);
     }
 
+    /** Left inset of texts placed straight on the page: the rows' text inset in the sidebar style. */
+    private int ind() {
+        return mStyle == STYLE_SIDEBAR ? dp(16) : 0;
+    }
+
     private void renderScale() {
         final String title = Strings.t("scale_t");
-        TextView t = text(title, 15, TEXT, true);
-        t.setPadding(0, dp(10), 0, 0);
+        TextView t = text(title, mStyle == STYLE_SIDEBAR ? 17 : 15, TEXT, mStyle != STYLE_SIDEBAR);
+        t.setPadding(ind(), dp(mStyle == STYLE_SIDEBAR ? 14 : 10), ind(), 0);
         mBody.addView(t);
-        mBody.addView(text(Strings.t("scale_n"), 12, DIM, false));
+        TextView sn = text(Strings.t("scale_n"), mStyle == STYLE_SIDEBAR ? 13 : 12, DIM, false);
+        sn.setPadding(ind(), dp(2), ind(), 0);
+        mBody.addView(sn);
         float cur = parse(mValues.get("render_scale"), 1.0f);
         cur = Math.max(SCALE_MIN, Math.min(1.0f, cur));
-        mScaleLabel = text("", 14, GOLD, true);
-        mScaleLabel.setPadding(0, dp(6), 0, 0);
+        mScaleLabel = text("", 14, GOLD, mStyle != STYLE_SIDEBAR);
+        mScaleLabel.setPadding(ind(), dp(6), ind(), 0);
         mBody.addView(mScaleLabel);
         updateScaleLabel(cur);
 
@@ -4056,8 +4092,8 @@ public final class SettingsMenu {
             mBody.addView(t);
             return;
         }
-        if (mStyle == STYLE_SIDEBAR) {  // a tab at the top of the page
-            mMarks.add(new Object[] {mBody.getChildCount(), subTitle(title)});
+        if (mStyle == STYLE_SIDEBAR) {  // a tab at the top of the page (or a part of another tab)
+            mMarks.add(new Object[] {mBody.getChildCount(), subTitle(title), mergeInto(title)});
             return;
         }
         TextView t = text(title.toUpperCase(Locale.getDefault()), 13, GOLD, true);
@@ -4222,42 +4258,52 @@ public final class SettingsMenu {
 
     /** A focusable, clickable choice: gold when chosen, outlined when it has the controller's focus. */
     private TextView chip(String label, boolean compact) {
-        if (mStyle == STYLE_SIDEBAR) {  // a plain list row (a checkmark-like gold label when chosen)
+        if (mStyle == STYLE_SIDEBAR) {  // an outlined button in the primary colour (filled when chosen)
             TextView c = new TextView(mA) {
                 @Override
-                public void setGravity(int g) {  // an Android list row: always left-aligned
+                public void setGravity(int g) {  // left-aligned, like Android list buttons
                     super.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
                 }
             };
             c.setText(label);
-            c.setTextSize(compact ? 15 : 17);
+            c.setTextSize(compact ? 15 : 16);
+            c.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
             c.setGravity(Gravity.CENTER_VERTICAL);
-            c.setPadding(dp(16), dp(compact ? 10 : 14), dp(16), dp(compact ? 10 : 14));
-            c.setMinHeight(dp(compact ? 44 : 56));
+            c.setPadding(dp(20), dp(compact ? 8 : 12), dp(20), dp(compact ? 8 : 12));
+            c.setMinHeight(dp(compact ? 40 : 52));
             c.setFocusable(true);
             c.setClickable(true);
             StateListDrawable bg = new StateListDrawable();
             GradientDrawable focus = new GradientDrawable();
-            focus.setColor(0x1FFFFFFF);
+            focus.setColor(0x1FD0BCFF);
             focus.setCornerRadius(dp(12));
             focus.setStroke(dp(2), GOLD);
             GradientDrawable sel = new GradientDrawable();
             sel.setColor(INDICATOR);
             sel.setCornerRadius(dp(12));
+            GradientDrawable idle = new GradientDrawable();
+            idle.setColor(Color.TRANSPARENT);
+            idle.setCornerRadius(dp(12));
+            idle.setStroke(Math.max(1, dp(1)), M3_OUTLINE);
             bg.addState(new int[] {android.R.attr.state_focused}, focus);
             bg.addState(new int[] {android.R.attr.state_selected}, sel);
-            bg.addState(new int[] {}, new ColorDrawable(Color.TRANSPARENT));
+            bg.addState(new int[] {}, idle);
             GradientDrawable mask = new GradientDrawable();
             mask.setColor(Color.WHITE);
             mask.setCornerRadius(dp(12));
-            c.setBackground(new RippleDrawable(ColorStateList.valueOf(0x29FFFFFF), bg, mask));
+            android.graphics.drawable.Drawable rip = new RippleDrawable(ColorStateList.valueOf(0x29D0BCFF), bg, mask);
             c.setTextColor(new ColorStateList(new int[][] {{android.R.attr.state_selected}, {}},
-                    new int[] {ON_INDICATOR, ON_SURFACE}));
+                    new int[] {ON_INDICATOR, GOLD}));
             if (compact) {
+                c.setBackground(rip);
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT);
                 lp.leftMargin = dp(8);
                 c.setLayoutParams(lp);
+            } else {
+                // Inset like the rows' text (the builders add it with their own layout params, so no margins).
+                c.setBackground(new android.graphics.drawable.InsetDrawable(rip, dp(16), 0, dp(16), 0));
+                c.setPadding(dp(36), dp(12), dp(36), dp(12));
             }
             return c;
         }
