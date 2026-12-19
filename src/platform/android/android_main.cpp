@@ -77,6 +77,28 @@ std::string Prop(const char* name) {
     return v;
 }
 
+// An Arm translator (an x86_64 emulator such as MuMu or LDPlayer runs the app's arm64 code through Intel's Houdini
+// or Google's ndk_translation): its name, or "" on real Arm hardware. Checked by the device's main ABI, the native
+// bridge property and the libraries mapped into this process.
+std::string ArmTranslator() {
+    const std::string abi = Prop("ro.product.cpu.abi");
+    std::string bridge = Prop("ro.dalvik.vm.native.bridge");
+    if (bridge == "0") bridge.clear();
+    std::string mapped;
+    if (FILE* f = fopen("/proc/self/maps", "r")) {
+        char line[512];
+        while (fgets(line, sizeof(line), f)) {
+            if (strstr(line, "houdini")) { mapped = "houdini"; break; }
+            if (strstr(line, "ndk_translation")) { mapped = "ndk_translation"; break; }
+        }
+        fclose(f);
+    }
+    if (!mapped.empty()) return mapped;
+    if (!bridge.empty()) return bridge;
+    if (abi.rfind("x86", 0) == 0) return "x86 (" + abi + ")";
+    return "";
+}
+
 // ---- log file ------------------------------------------------------------------------------------
 // Android 13 restricts writing to shared folders by plain file path, so the primary route is MediaStore
 // (the supported, permission-free way for an app to add a file to Download/). Fallbacks: plain path in
@@ -520,6 +542,9 @@ std::string g_custom_game_dir;  // settings.txt `game_dir`: a game folder the pl
     "# depth_discard: 1 = a render pass's depth is not written back to memory when nothing reads it afterwards\n" \
     "# (learned while playing; less memory traffic on Mali and Adreno; experimental: the game reads some depth only\n" \
     "# now and then, which can show a wrong frame). 0 = always written back (default)\n"
+#define PERF_HINTS_HELP                                                                                   \
+    "# perf_hints (Android 13+): 1 = tell the system how long each frame took against its target, so it raises\n" \
+    "# CPU clocks before a frame runs late (fewer hitches). 0 = off\n"
 #define PVR_SAFE_HELP                                                                                     \
     "# pvr_safe (experimental, for PowerVR GPUs that crash at the first frame): 1 = plainer shaders (no debug\n" \
     "# names, no invariant position, variables zeroed by plain writes), no pipeline cache, and the first\n"     \
@@ -631,6 +656,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                     BC_ENABLER_HELP
                     "bc_enabler = 1\n"
                     PVR_SAFE_HELP "pvr_safe = 0\n"
+                    PERF_HINTS_HELP "perf_hints = 1\n"
                     DEPTH_DISCARD_HELP "depth_discard = 0\n"
                     TOUCH_HELP TOUCH_DEFAULTS
                     ASPECT_HELP "aspect_ratio = 16:9\n",
@@ -644,6 +670,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
     } else {
         bool have_present_mode = false, have_face_buttons = false, have_gpu_driver = false, have_bc_enabler = false;
         bool have_touch = false, have_aspect = false, have_pvr_safe = false, have_depth_discard = false;
+        bool have_perf_hints = false;
         int settings_version = 1;
         char line[256];
         while (fgets(line, sizeof(line), f)) {
@@ -677,6 +704,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "max_anisotropy")) cfg->max_anisotropy = v;
             else if (!strcmp(key, "geo_cache_mb")) cfg->geo_cache_mb = std::clamp(v, 32, 512);
             else if (!strcmp(key, "geo_watch")) cfg->geo_watch = v != 0;
+            else if (!strcmp(key, "pipeline_preload")) cfg->pipeline_preload = v != 0;
             else if (!strcmp(key, "anisotropy")) cfg->anisotropy = v < 0 ? -1 : std::min(v, 16);
             else if (!strcmp(key, "shadow_compare")) cfg->shadow_compare = std::clamp(v, 0, 3);
             else if (!strcmp(key, "game_hooks")) cfg->game_hooks = v != 0;
@@ -765,6 +793,9 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "depth_discard")) {
                 cfg->depth_discard = v != 0;
                 have_depth_discard = true;
+            } else if (!strcmp(key, "perf_hints")) {
+                cfg->perf_hints = v != 0;
+                have_perf_hints = true;
             } else if (!strcmp(key, "pvr_safe")) {
                 cfg->pvr_safe = v != 0;
                 have_pvr_safe = true;
@@ -870,6 +901,12 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 fclose(w);
                 LOGI(kTag, "settings: added depth_discard to %s", path.c_str());
             }
+        if (!have_perf_hints)
+            if (FILE* w = fopen(path.c_str(), "a")) {
+                fputs("\n" PERF_HINTS_HELP "perf_hints = 1\n", w);
+                fclose(w);
+                LOGI(kTag, "settings: added perf_hints to %s", path.c_str());
+            }
         if (!have_pvr_safe)
             if (FILE* w = fopen(path.c_str(), "a")) {
                 fputs("\n" PVR_SAFE_HELP "pvr_safe = 0\n", w);
@@ -882,6 +919,17 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 fclose(w);
                 LOGI(kTag, "settings: added bc_enabler to %s", path.c_str());
             }
+    }
+    // Emulators (MuMu, 2026-12-15): geo_watch's write faults (page protection, then the fault handler unprotects
+    // the page and the write is retried) do not resume reliably inside translated arm64 code: the game's memory was
+    // corrupted (crashes in memcpy's import thunk and the game's allocator). Off there whatever settings.txt says.
+    if (cfg->geo_watch) {
+        const std::string tr = ArmTranslator();
+        if (!tr.empty()) {
+            cfg->geo_watch = false;
+            LOGI(kTag, "settings: geo_watch off: running through an Arm translator (%s), where its write faults "
+                 "are not resumed reliably", tr.c_str());
+        }
     }
     LOGI(kTag, "settings (%s): fps %d%s, async pipelines %s, auto capture %s, profile %s, gamma %.2f, exposure %.2f, "
          "present mode %s, face buttons by %s",
@@ -898,9 +946,9 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
          int(cfg->sharp_hud), int(cfg->fsr), int(cfg->fsr_half), cfg->fxaa, cfg->shadow_quality, cfg->anisotropy, cfg->skip_hidden,
          int(cfg->skip_prepass), int(cfg->bc_astc), int(cfg->bc1_astc), cfg->astc_block, cfg->mali_bc, int(cfg->bc3_etc2), cfg->tex_cache_mb, cfg->geo_cache_mb, int(cfg->geo_watch),
          int(cfg->performance_mode), int(cfg->late_depth));
-    LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d, depth_discard %d, pvr_safe %d",
+    LOGI(kTag, "settings: cpu_scaling %d, fast_core_limit %d, split_submit %d, touch_gpu %d, depth_discard %d, pvr_safe %d, perf_hints %d, pipeline_preload %d",
          cfg->cpu_scaling, cfg->fast_core_limit, cfg->split_submit, int(cfg->touch_gpu), int(cfg->depth_discard),
-         int(cfg->pvr_safe));
+         int(cfg->pvr_safe), int(cfg->perf_hints), int(cfg->pipeline_preload));
     LOGI(kTag, "settings: early_depth %d", int(cfg->early_depth));
     if (!g_custom_game_dir.empty()) LOGI(kTag, "settings: game_dir %s", g_custom_game_dir.c_str());
     LOGI(kTag, "settings: touch controls %s, opacity %.2f, camera speed %.2f%s", g_touch.enabled ? "on" : "off",

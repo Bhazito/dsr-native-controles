@@ -22,10 +22,12 @@
 #include <vulkan/vulkan.h>
 #include <adrenotools/bcenabler.h>
 #include <adrenotools/driver.h>
+#include <sys/system_properties.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -111,6 +113,20 @@ std::atomic<const char*>& PendingNotice() {
 int g_vk_lib_state = 0;        // 0 = not tried, 1 = loaded, 2 = failed
 bool g_custom_driver = false;  // the Vulkan functions come from a custom driver (settings gpu_driver)
 bool g_system_driver_only = false;
+// Turnip (Mesa freedreno) drives Adreno GPUs only. On another GPU (issue #153: Turnip_Gen8_V39 chosen on a
+// Mali-G51) it finds no GPU of its own, and libadrenotools then ran the system driver from its hooked library space
+// instead: an old Mali driver crashed there. Adreno: the KGSL device node, or the Vulkan hardware property.
+bool IsTurnipDriver(const std::string& name, const std::string& lib) {
+    std::string n = name + " " + lib;
+    for (char& c : n) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return n.find("turnip") != std::string::npos || n.find("freedreno") != std::string::npos;
+}
+bool AdrenoDevice(std::string* what) {
+    char v[PROP_VALUE_MAX] = "";
+    __system_property_get("ro.hardware.vulkan", v);
+    *what = v[0] ? v : "unknown";
+    return access("/dev/kgsl-3d0", F_OK) == 0 || strcmp(v, "adreno") == 0;
+}
 bool LoadVulkanLibrary() {
     int& state = g_vk_lib_state;
     if (state) return state == 1;
@@ -118,6 +134,20 @@ bool LoadVulkanLibrary() {
     const RuntimeConfig& cfg = GetRuntime().config;
     void* lib = nullptr;
     g_custom_driver = false;
+    std::string hw;
+    if (!cfg.gpu_driver_lib.empty() && !g_system_driver_only && IsTurnipDriver(cfg.gpu_driver, cfg.gpu_driver_lib) &&
+        !AdrenoDevice(&hw)) {
+        LOGW(kTag, "custom GPU driver %s is for Adreno GPUs only and this GPU is not one (Vulkan hardware: %s): "
+             "using the system driver", cfg.gpu_driver.c_str(), hw.c_str());
+        g_system_driver_only = true;
+        if (dsr::platform::SaveSetting("gpu_driver", "system")) {
+            LOGW(kTag, "gpu_driver set back to system in settings.txt");
+            char notice[160];
+            snprintf(notice, sizeof(notice), "GPU driver %s is for Adreno GPUs only: switched to System",
+                     cfg.gpu_driver.c_str());
+            dsr::platform::ShowNotice(notice);
+        }
+    }
     if (!cfg.gpu_driver_lib.empty() && !g_system_driver_only) {
         lib = adrenotools_open_libvulkan(RTLD_NOW | RTLD_LOCAL, ADRENOTOOLS_DRIVER_CUSTOM, nullptr,
                                          (cfg.native_lib_dir + "/").c_str(), cfg.gpu_driver_dir.c_str(),
@@ -1701,6 +1731,8 @@ public:
         ReportDraws();
         ProfCollect();
         occ_frame_++;
+        if (dsr::GetRuntime().config.skip_hidden) OccBudgetFrame();
+        if (dsr::GetRuntime().config.pipeline_preload && !capture_active_) PreloadStep();
         if (occ_still_ < 1000000) occ_still_++;  // OccCamera sets it back to 0 when the camera moves
         // skip_hidden: keys of draws the game no longer issues (streamed geometry gets new addresses) go.
         if (occ_state_.size() > 12000 && (occ_frame_ & 127) == 0)
@@ -1734,6 +1766,11 @@ public:
             if (swapchain_) swapchain_dirty_ = true;
         }
         if (swapchain_ && WantFifoHold() != fifo_switched_) swapchain_dirty_ = true;  // the 30 cap was set or lifted
+        // No swapchain yet and no game frame to show: wait for one, so the first swapchain already has its size
+        // (made at the window's size first, it was remade a frame later; issue #153).
+        if (!swapchain_ && !src && frame_w_ == 0 &&
+            (dsr::GetRuntime().config.compositor_scaling || dsr::GetRuntime().config.adaptive_output))
+            return;
         if (swapchain_) UpdatePacingMode();
         if (!EnsureSwapchain()) return;
         // Acquire, copy and present run on the recorder after this frame's commands; the render thread goes on.
@@ -3715,9 +3752,13 @@ private:
     }
     // present_mode mailbox: the swapchain is made FIFO for that, once the screen's refresh times are known (without
     // them nothing is held and mailbox is better).
+    // With display timing the refresh times come once the first swapchain presents: counted as known already, so
+    // the first swapchain is FIFO and not remade a few frames later (each remake is a stall; on old Mali drivers it
+    // crashed, issues #139 / #153).
     bool WantFifoHold() const {
         int64_t vs, vp;
-        return dsr::GetRuntime().config.present_mode == "mailbox" && HoldWanted() && g_vsync.Get(&vs, &vp);
+        return dsr::GetRuntime().config.present_mode == "mailbox" && HoldWanted() &&
+               (display_timing_ || g_vsync.Get(&vs, &vp));
     }
     bool sc_fifo_ = false, sc_mailbox_ = false;  // the swapchain's present mode
     bool fifo_switched_ = false;                 // made FIFO instead of mailbox (WantFifoHold when it was made)
@@ -3861,6 +3902,17 @@ private:
         ci.compositeAlpha = alpha;
         ci.presentMode = ChoosePresentMode();
         ci.clipped = VK_TRUE;
+        // Mali (issues #139, #153: Huawei P30 Lite, Mali-G51, driver 18.0): destroying a swapchain retired by
+        // handing it to vkCreateSwapchainKHR as oldSwapchain crashed in the driver (null + 0x98 in
+        // vkDestroySwapchainKHR). There the old one is destroyed first (the GPU waited for) and none is handed over;
+        // a remake may then show no new frame for a moment. Other GPUs keep the handover.
+        if (is_mali_ && swapchain_) {
+            if (!mali_sc_logged_) {
+                mali_sc_logged_ = true;
+                LOGI(kTag, "swapchain remade on Mali: the old one destroyed first (not handed over)");
+            }
+            DestroySwapchain(false);
+        }
         ci.oldSwapchain = swapchain_;
         VkSwapchainKHR sc = VK_NULL_HANDLE;
         VkResult r = vkCreateSwapchainKHR(device_, &ci, nullptr, &sc);
@@ -5334,6 +5386,7 @@ private:
                 dsr::platform::PreferFastCores("recorder thread");  // also restored if the system resets it
             else
                 KeepOffSlowCores();
+            dsr::platform::PerfHintThread("recorder thread");
             // How long to wait awake for the next batch before sleeping: adapts to how often that wait pays off.
             // A fixed 250 us wait caught few batches (they come every ~0.8 ms on average, an AYN Thor log: 12600
             // batches per 10 s) and took ~1.5 s of CPU per 10 s, a third of it reading the clock.
@@ -7699,7 +7752,8 @@ private:
         // ---- skip_hidden (experimental; from PR #47): world draws that covered no pixel lately are left out ----------
         uint64_t occ_key = 0;
         bool occ_query = false;
-        if (dsr::GetRuntime().config.skip_hidden && !capture_active_ && OccCandidate(p, colors, depth, shader_depth_test)) {
+        if (dsr::GetRuntime().config.skip_hidden && !capture_active_ && !OccPaused() &&
+            OccCandidate(p, colors, depth, shader_depth_test)) {
             bool any_color = false;
             for (Image* c : colors) any_color |= c != nullptr;
             const bool colour_writes = any_color && (st_.channel.mask & 0xF) != 0;
@@ -7714,10 +7768,12 @@ private:
                 if (depth->width != depth->height && occ_cam_frame_ != occ_frame_) OccCamera();
             } else if (OccKey(p, vin, uint32_t(depth->width), &occ_key)) {
                 occ_judged_++;
+                occ_win_judged_++;
                 if (!colors.empty() && colors[0] && occ_cam_frame_ != occ_frame_) OccCamera();
                 const int act = OccDecide(occ_key, false);
                 if (act == 2) {
                     occ_skipped_++;
+                    occ_win_skipped_++;
                     return;
                 }
                 occ_query = act == 1;
@@ -9122,6 +9178,289 @@ private:
         return p;
     }
 
+    // ---- pipeline preloading (settings pipeline_preload) ----------------------------------------------------------
+    // Even with the driver's pipeline cache, a pipeline is built the first time it is needed in a session (a fraction
+    // of a millisecond on Adreno, several on old Mali drivers), and with async_pipelines its draws are skipped until
+    // then (objects missing for a frame or two in an area visited before). Each new pipeline's description (its two
+    // shaders by their disk cache keys, vertex input, targets, draw state) is appended to vk_preload_<driver>.bin;
+    // the next session builds them on the compiler threads from its first frames (logos, title screen, loading),
+    // a few per frame on the render thread and only while the compile queue is short, so the game's own new
+    // pipelines are never queued behind them. Records whose shaders are not in the shader disk cache (another app
+    // build) are skipped and kept.
+    static constexpr uint32_t kPreloadMagic = 0x4C505344u;  // "DSPL"
+    static constexpr uint32_t kPreloadVersion = 1;
+    static constexpr size_t kPreloadMaxRecords = 8000;
+    std::unordered_set<uint64_t> preload_seen_;           // payload hashes on disk or pending
+    std::vector<std::vector<uint8_t>> preload_pending_;   // new records, appended with the 10 s report
+    std::vector<std::vector<uint8_t>> preload_queue_;     // this session's records to build
+    size_t preload_next_ = 0, preload_on_disk_ = 0;
+    bool preload_loaded_ = false, preloading_ = false, preload_done_logged_ = false;
+    uint64_t preload_built_ = 0, preload_known_ = 0, preload_skipped_ = 0, game_new_pipelines_ = 0;
+    std::chrono::steady_clock::time_point preload_start_{};
+    double preload_render_ms_ = 0;  // render-thread time spent queueing them
+    std::string PreloadPath() const {
+        std::string p = PipelineCachePath();
+        const size_t at = p.rfind("vk_pipelines_");
+        if (at == std::string::npos) return std::string();
+        return p.substr(0, at) + "vk_preload_" + p.substr(at + 13);
+    }
+    static void PutBytes(std::vector<uint8_t>& b, const void* p, size_t n) {
+        const uint8_t* c = static_cast<const uint8_t*>(p);
+        b.insert(b.end(), c, c + n);
+    }
+    static void PutU32(std::vector<uint8_t>& b, uint32_t v) { PutBytes(b, &v, 4); }
+    struct PreloadHeader {
+        uint32_t magic = kPreloadMagic, version = kPreloadVersion;
+        uint32_t sizes[7] = {uint32_t(sizeof(PolygonStateObj)), uint32_t(sizeof(DepthStencilStateObj)),
+                             uint32_t(sizeof(ColorStateObj)), uint32_t(sizeof(ChannelMaskStateObj)),
+                             uint32_t(sizeof(BlendStateObj)), uint32_t(sizeof(VkVertexInputBindingDescription)),
+                             uint32_t(sizeof(VkVertexInputAttributeDescription))};
+    };
+    static uint64_t PreloadHash(const std::vector<uint8_t>& b) {
+        uint64_t h = 1469598103934665603ull;
+        for (uint8_t c : b) {
+            h ^= c;
+            h *= 1099511628211ull;
+        }
+        return h;
+    }
+    // A new pipeline the game asked for (render thread): its description, for the next session.
+    void RecordPipeline(const Shader* vs, const Shader* fs, const VertexInput& vin, VkPrimitiveTopology topology,
+                        const std::vector<VkFormat>& color_formats, int depth_nvn_format, VkFormat depth_format) {
+        if (!dsr::GetRuntime().config.pipeline_preload || preloading_ || !vs->cacheable) return;
+        const bool no_fs = fs == &no_fragment_;
+        if (!no_fs && !fs->cacheable) return;
+        if (preload_on_disk_ + preload_pending_.size() >= kPreloadMaxRecords) return;
+        if (color_formats.size() > 8 || vin.bindings.size() > 32 || vin.attributes.size() > 32) return;
+        std::vector<uint8_t> b;
+        b.reserve(512);
+        PutBytes(b, vs->disk_key.w, sizeof(vs->disk_key.w));
+        PutU32(b, no_fs ? 1u : 0u);
+        if (no_fs) {
+            const uint32_t zero[7] = {};
+            PutBytes(b, zero, sizeof(zero));
+        } else {
+            PutBytes(b, fs->disk_key.w, sizeof(fs->disk_key.w));
+        }
+        PutU32(b, uint32_t(topology));
+        PutU32(b, uint32_t(depth_nvn_format));
+        PutU32(b, uint32_t(depth_format));
+        PutU32(b, uint32_t(vin.bindings.size()));
+        PutBytes(b, vin.bindings.data(), vin.bindings.size() * sizeof(VkVertexInputBindingDescription));
+        PutU32(b, uint32_t(vin.attributes.size()));
+        PutBytes(b, vin.attributes.data(), vin.attributes.size() * sizeof(VkVertexInputAttributeDescription));
+        PutU32(b, uint32_t(color_formats.size()));
+        PutBytes(b, color_formats.data(), color_formats.size() * sizeof(VkFormat));
+        PutBytes(b, &st_.polygon, sizeof(st_.polygon));
+        PutBytes(b, &st_.depth, sizeof(st_.depth));
+        PutBytes(b, &st_.color, sizeof(st_.color));
+        PutBytes(b, &st_.channel, sizeof(st_.channel));
+        for (size_t i = 0; i < color_formats.size(); i++) PutBytes(b, &st_.blend[i], sizeof(BlendStateObj));
+        if (!preload_seen_.insert(PreloadHash(b)).second) return;
+        preload_pending_.push_back(std::move(b));
+    }
+    // With the 10 s report: new records appended to the file.
+    void FlushPreload() {
+        if (preload_pending_.empty()) return;
+        const std::string path = PreloadPath();
+        if (path.empty()) {
+            preload_pending_.clear();
+            return;
+        }
+        FILE* f = fopen(path.c_str(), "ab");
+        if (!f) {
+            preload_pending_.clear();
+            return;
+        }
+        if (ftell(f) == 0) {
+            const PreloadHeader h;
+            fwrite(&h, sizeof(h), 1, f);
+        }
+        for (const std::vector<uint8_t>& r : preload_pending_) {
+            const uint32_t n = uint32_t(r.size());
+            fwrite(&n, 4, 1, f);
+            fwrite(r.data(), 1, r.size(), f);
+        }
+        fclose(f);
+        preload_on_disk_ += preload_pending_.size();
+        preload_pending_.clear();
+    }
+    // Once, at the first present: the records of earlier sessions.
+    void LoadPreload() {
+        preload_loaded_ = true;
+        if (!dsr::GetRuntime().config.pipeline_preload || dsr::GetRuntime().config.pvr_safe) return;
+        const std::string path = PreloadPath();
+        if (path.empty()) return;
+        FILE* f = fopen(path.c_str(), "rb");
+        if (!f) {
+            LOGI(kTag, "pipeline preload: none recorded yet (new pipelines are recorded for the next start)");
+            return;
+        }
+        PreloadHeader h, want;
+        bool ok = fread(&h, sizeof(h), 1, f) == 1 && memcmp(&h, &want, sizeof(h)) == 0;
+        while (ok) {
+            uint32_t n = 0;
+            if (fread(&n, 4, 1, f) != 1) break;
+            if (n < 64 || n > 4096) {
+                ok = false;
+                break;
+            }
+            std::vector<uint8_t> r(n);
+            if (fread(r.data(), 1, n, f) != n) break;  // a record cut short (the app closed while writing it)
+            if (preload_seen_.insert(PreloadHash(r)).second) preload_queue_.push_back(std::move(r));
+        }
+        fclose(f);
+        if (!ok) {
+            LOGW(kTag, "pipeline preload: %s is from another app version or damaged: started over", path.c_str());
+            remove(path.c_str());
+            preload_queue_.clear();
+            preload_seen_.clear();
+            return;
+        }
+        preload_on_disk_ = preload_queue_.size();
+        // Each built pipeline stays in driver memory: phones with little RAM build only the newest records.
+        const uint64_t ram_mb = uint64_t(sysconf(_SC_PHYS_PAGES)) * uint64_t(sysconf(_SC_PAGE_SIZE)) >> 20;
+        const size_t cap = ram_mb < 4600 ? 1500 : ram_mb < 7000 ? 4000 : kPreloadMaxRecords;
+        if (preload_queue_.size() > cap) {
+            LOGI(kTag, "pipeline preload: %llu MB of RAM: the newest %zu of %zu", (unsigned long long)ram_mb, cap,
+                 preload_queue_.size());
+            preload_queue_.erase(preload_queue_.begin(), preload_queue_.end() - ptrdiff_t(cap));
+        }
+        preload_start_ = std::chrono::steady_clock::now();
+        LOGI(kTag, "pipeline preload: %zu pipelines from earlier sessions, built in the background from now on",
+             preload_queue_.size());
+    }
+    // A shader of a record, from the shader disk cache only (null: not there).
+    Shader* PreloadShader(const uint32_t key_words[7]) {
+        std::vector<uint32_t> key(key_words, key_words + 7);
+        auto it = shaders_.find(key);
+        if (it != shaders_.end()) return it->second.ok && !it->second.job ? &it->second : nullptr;
+        shader::ShaderDiskCache::Key dk{};
+        memcpy(dk.w, key_words, sizeof(dk.w));
+        shader::TranslateResult r;
+        if (!shader::DiskCache().Find(dk, &r) || !r.ok) return nullptr;
+        Shader& s = shaders_[key];
+        s.disk_key = dk;
+        s.cacheable = true;
+        ShaderCode code;
+        code.hash = (uint64_t(key_words[1]) << 32) | key_words[0];
+        shaders_from_disk_++;
+        MakeModule(code, s, r);
+        return s.ok ? &s : nullptr;
+    }
+    // Builds one record (render thread). False: malformed.
+    bool PreloadOne(const std::vector<uint8_t>& r) {
+        size_t at = 0;
+        const auto get = [&](void* out, size_t n) {
+            if (at + n > r.size()) return false;
+            memcpy(out, r.data() + at, n);
+            at += n;
+            return true;
+        };
+        uint32_t vk[7], no_fs = 0, fk[7], topo = 0, dnvn = 0, dfmt = 0, nb = 0, na = 0, nc = 0;
+        if (!get(vk, sizeof(vk)) || !get(&no_fs, 4) || !get(fk, sizeof(fk)) || !get(&topo, 4) || !get(&dnvn, 4) ||
+            !get(&dfmt, 4) || !get(&nb, 4) || nb > 32)
+            return false;
+        VertexInput vin;
+        vin.bindings.resize(nb);
+        if (!get(vin.bindings.data(), nb * sizeof(VkVertexInputBindingDescription)) || !get(&na, 4) || na > 32)
+            return false;
+        vin.attributes.resize(na);
+        if (!get(vin.attributes.data(), na * sizeof(VkVertexInputAttributeDescription)) || !get(&nc, 4) || nc > 8)
+            return false;
+        std::vector<VkFormat> colors(nc);
+        PolygonStateObj poly;
+        DepthStencilStateObj depth;
+        ColorStateObj color;
+        ChannelMaskStateObj channel;
+        BlendStateObj blend[8];
+        if (!get(colors.data(), nc * sizeof(VkFormat)) || !get(&poly, sizeof(poly)) || !get(&depth, sizeof(depth)) ||
+            !get(&color, sizeof(color)) || !get(&channel, sizeof(channel)))
+            return false;
+        for (uint32_t i = 0; i < nc; i++)
+            if (!get(&blend[i], sizeof(BlendStateObj))) return false;
+        Shader* vs = PreloadShader(vk);
+        Shader* fs = no_fs ? &no_fragment_ : PreloadShader(fk);
+        if (!vs || !fs) {
+            preload_skipped_++;  // its shaders are not in the disk cache (yet)
+            return true;
+        }
+        VkDescriptorSetLayout vsl = SetLayout(VK_SHADER_STAGE_VERTEX_BIT, vs->info);
+        VkDescriptorSetLayout fsl = SetLayout(VK_SHADER_STAGE_FRAGMENT_BIT, fs->info);
+        VkPipelineLayout layout = PipelineLayout(vsl, fsl);
+        // The record's draw state in place of the current one for GetPipeline, then back.
+        const PolygonStateObj s_poly = st_.polygon;
+        const DepthStencilStateObj s_depth = st_.depth;
+        const ColorStateObj s_color = st_.color;
+        const ChannelMaskStateObj s_channel = st_.channel;
+        BlendStateObj s_blend[8];
+        memcpy(s_blend, st_.blend, sizeof(s_blend));
+        const bool s_pending = pipeline_pending_;
+        const uint64_t s_key = pending_key_;
+        st_.polygon = poly;
+        st_.depth = depth;
+        st_.color = color;
+        st_.channel = channel;
+        for (uint32_t i = 0; i < nc; i++) st_.blend[i] = blend[i];
+        preloading_ = true;
+        const size_t queued = compile_queue_size_;
+        GetPipeline(vs, fs, vin, VkPrimitiveTopology(topo), colors, int(dnvn), VkFormat(dfmt), layout);
+        preloading_ = false;
+        if (compile_queue_size_ != queued) preload_built_++;
+        else preload_known_++;
+        st_.polygon = s_poly;
+        st_.depth = s_depth;
+        st_.color = s_color;
+        st_.channel = s_channel;
+        memcpy(st_.blend, s_blend, sizeof(s_blend));
+        pipeline_pending_ = s_pending;
+        pending_key_ = s_key;
+        return true;
+    }
+    // Each present (render thread): a few records, for at most ~1.5 ms, while the compile queue is short.
+    void PreloadStep() {
+        if (!preload_loaded_) LoadPreload();
+        if (preload_next_ >= preload_queue_.size()) {
+            if (!preload_done_logged_ && !preload_queue_.empty()) {
+                bool idle;
+                {
+                    std::lock_guard<std::mutex> lk(compile_mutex_);
+                    idle = compile_queue_.empty();
+                }
+                if (idle) {
+                    preload_done_logged_ = true;
+                    LOGI(kTag, "pipeline preload: done in %.1f s: %llu built, %llu already there, %llu skipped (their "
+                         "shaders are not in the shader disk cache); %.0f ms of render-thread time",
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - preload_start_).count(),
+                         (unsigned long long)preload_built_, (unsigned long long)preload_known_,
+                         (unsigned long long)preload_skipped_, preload_render_ms_);
+                    preload_queue_.clear();
+                    preload_queue_.shrink_to_fit();
+                    preload_next_ = 0;
+                }
+            }
+            return;
+        }
+        StartCompilers();
+        const auto t0 = std::chrono::steady_clock::now();
+        const size_t max_queue = std::max<size_t>(2, compilers_.size() * 2);
+        while (preload_next_ < preload_queue_.size()) {
+            {
+                std::lock_guard<std::mutex> lk(compile_mutex_);
+                if (compile_queue_.size() + xlate_queue_.size() >= max_queue) break;
+            }
+            if (!PreloadOne(preload_queue_[preload_next_])) {
+                LOGW(kTag, "pipeline preload: a damaged record: the rest of the file is not used");
+                preload_next_ = preload_queue_.size();
+                break;
+            }
+            preload_next_++;
+            if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(1500)) break;
+        }
+        preload_render_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+    size_t compile_queue_size_ = 0;  // jobs pushed so far (PreloadOne tells a built record from a known one)
+
     VkPipeline GetPipeline(Shader* vs, Shader* fs, const VertexInput& vin, VkPrimitiveTopology topology,
                            const std::vector<VkFormat>& color_formats, int depth_nvn_format, VkFormat depth_format,
                            VkPipelineLayout layout) {
@@ -9145,6 +9484,7 @@ private:
         if (const VkPipeline* fast = pipelines_fast_.Find(fk.h)) return *fast;
         auto running = compiling_.find(fk.h);
         if (running != compiling_.end()) {
+            if (preloading_) return VK_NULL_HANDLE;  // already being built
             VkPipeline p = FinishCompile(fk.h, running->second);
             pipeline_pending_ = !p;
             if (!p) {
@@ -9234,8 +9574,12 @@ private:
         if (rp_fallback_) j.render_pass = CompatRenderPass(j.color_formats, j.depth_format, j.stencil_format);
         j.layout = layout;
         new_pipelines_++;
+        if (!preloading_) {
+            game_new_pipelines_++;
+            RecordPipeline(vs, fs, vin, topology, color_formats, depth_nvn_format, depth_format);
+        }
         // pvr_safe: the first pipelines named before the driver builds them (a driver crash names the last one).
-        if (dsr::GetRuntime().config.pvr_safe && ++pvr_logged_ <= 16)
+        if (dsr::GetRuntime().config.pvr_safe && !preloading_ && ++pvr_logged_ <= 16)
             LOGI(kTag, "pvr_safe: building pipeline %d: vs %016llx fs %016llx, %zu bindings, %zu attributes, "
                  "%zu targets (first format %d), depth format %d, topology %d, %s",
                  pvr_logged_, (unsigned long long)(st_.program[0] ? st_.program[0]->hash : 0),
@@ -9244,7 +9588,7 @@ private:
                  int(j.topology), j.render_pass ? "render pass object" : "dynamic rendering");
 
         VkPipeline pipeline = VK_NULL_HANDLE;
-        if (dsr::GetRuntime().config.async_pipelines) {
+        if (dsr::GetRuntime().config.async_pipelines || preloading_) {
             // Compile in the background. A pipeline the driver has cached comes back within a few ms: wait that
             // long, so it is used this frame. A genuinely new one skips its draws until ready (no frame hitch).
             StartCompilers();
@@ -9252,9 +9596,11 @@ private:
                 std::lock_guard<std::mutex> lk(compile_mutex_);
                 compile_queue_.push_back(job);
             }
+            compile_queue_size_++;
             compile_cv_.notify_one();
             auto& entry = compiling_[fk.h];
             entry = {std::move(key), job};
+            if (preloading_) return VK_NULL_HANDLE;  // taken in by FinishCompile when a draw asks for it
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(2500);
             while (!job->done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -10199,11 +10545,15 @@ private:
         if (dsr::GetRuntime().config.skip_hidden)
             LOGI(kTag, "skip_hidden %s: %llu draws judged, %llu left out, %llu drawn with a visibility query (%llu of them "
                  "hidden ones while the camera turned fast), %llu kept until their retest's result, %llu came back into view, "
-                 "%zu draws tracked; %llu left out while the camera moved slowly (depth-only draws always drawn) (last 10 s)",
+                 "%zu draws tracked; %llu left out while the camera moved slowly, %llu in-view draws drawn without a "
+                 "query (history), %u frames paused (depth-only draws always drawn) (last 10 s)",
                  dsr::GetRuntime().config.skip_hidden == 1 ? "gentle" : "aggressive",
                  (unsigned long long)occ_judged_, (unsigned long long)occ_skipped_, (unsigned long long)occ_queried_,
                  (unsigned long long)occ_moving_frames_, (unsigned long long)occ_kept_, (unsigned long long)occ_woke_,
-                 occ_state_.size(), (unsigned long long)occ_slow_left_);
+                 occ_state_.size(), (unsigned long long)occ_slow_left_, (unsigned long long)occ_sampled_out_,
+                 occ_paused_frames_);
+        occ_sampled_out_ = 0;
+        occ_paused_frames_ = 0;
         occ_judged_ = occ_skipped_ = occ_queried_ = occ_woke_ = occ_moving_frames_ = occ_kept_ = 0;
         occ_slow_left_ = 0;
         prehash_used_ = prehash_inline_ = 0;
@@ -10361,6 +10711,11 @@ private:
         one_shot_waits_ = 0;
         desc_reused_ = 0;
         if (new_pipelines_) SavePipelineCache();
+        if (game_new_pipelines_ && dsr::GetRuntime().config.pipeline_preload)
+            LOGI(kTag, "pipeline preload: %llu new pipelines the game asked for (recorded for the next start; %zu on disk)",
+                 (unsigned long long)game_new_pipelines_, preload_on_disk_ + preload_pending_.size());
+        game_new_pipelines_ = 0;
+        FlushPreload();
         SaveShaderCache();
         if (shaders_from_disk_ || shaders_async_ || shader_skips_ || shader_waits_) {
             LOGI(kTag, "shaders: %llu loaded from the disk cache, %llu translated in the background (%.0f ms), %llu "
@@ -11145,7 +11500,8 @@ private:
         hud_layout_draws_++;
     }
     bool bc_patched_ = false, bc_forced_ = false;
-    bool is_mali_ = false;       // a Mali GPU (vendor 0x13B5 or "Mali" in its name)
+    bool is_mali_ = false;
+    bool mali_sc_logged_ = false;       // a Mali GPU (vendor 0x13B5 or "Mali" in its name)
     int mali_bc_ = 0;            // settings mali_bc (Mali only): 0 auto, 1 tested + native, 2 never native
     bool mip_skip_ = false;      // settings texture_mip_skip
     uint64_t mip_skipped_ = 0;   // images created without their top level
@@ -12017,6 +12373,7 @@ private:
         uint32_t last_test = 0;  // frame of the last draw that had a query
         uint32_t last_seen = 0;
         uint8_t hidden = 0;      // consecutive tests with no samples
+        uint8_t visible = 0;     // consecutive tests with samples (history: stable ones are tested less often)
         bool veto = false;       // a draw of this key was drawn without a query: its visibility is unknown
         uint64_t test_seq = 0;   // gentle: the submission whose query result settles the last retest
     };
@@ -12026,6 +12383,48 @@ private:
     std::unordered_map<uint64_t, OccState> occ_state_;
     uint32_t occ_frame_ = 0;
     uint64_t occ_skipped_ = 0, occ_queried_ = 0, occ_judged_ = 0, occ_woke_ = 0;
+    // History (2026-12-15): most of the queries' cost was on draws that are plainly in view, frame after frame. A key
+    // with kOccStableTests visible results in a row is drawn without a query and tested again only every
+    // kOccVisibleRetest frames (staggered by key); its first empty result puts it back to a query every frame. A key
+    // hidden for kOccLongHidden tests while the camera is still is retested every kOccLongRetest frames instead.
+    static constexpr uint8_t kOccStableTests = 3;
+    static constexpr uint32_t kOccVisibleRetest = 4;
+    static constexpr uint8_t kOccLongHidden = 16;
+    static constexpr uint32_t kOccLongRetest = 6;
+    uint64_t occ_sampled_out_ = 0;  // stable visible draws drawn without a query
+    // Budget: over each kOccWindow frames, when less than kOccMinSaved of the judged draws were left out the checks
+    // cost more than they save (open areas, Adreno): skip_hidden pauses for kOccPause frames (everything drawn, no
+    // queries), then tries again with its history cleared.
+    static constexpr uint32_t kOccWindow = 300;
+    static constexpr uint32_t kOccPause = 900;
+    static constexpr float kOccMinSaved = 0.04f;
+    uint64_t occ_win_judged_ = 0, occ_win_skipped_ = 0;
+    uint32_t occ_win_start_ = 0, occ_paused_until_ = 0, occ_pauses_ = 0, occ_paused_frames_ = 0;
+    bool OccPaused() const { return occ_frame_ < occ_paused_until_; }
+    // Once a frame (present).
+    void OccBudgetFrame() {
+        if (OccPaused()) {
+            occ_paused_frames_++;
+            if (occ_frame_ + 1 == occ_paused_until_) {
+                occ_state_.clear();  // stale results: start again with every draw drawn and tested
+                occ_win_start_ = occ_frame_ + 1;
+                occ_win_judged_ = occ_win_skipped_ = 0;
+            }
+            return;
+        }
+        if (occ_frame_ - occ_win_start_ < kOccWindow) return;
+        const float saved = occ_win_judged_ ? float(occ_win_skipped_) / float(occ_win_judged_) : 0.0f;
+        if (occ_win_judged_ > 2000 && saved < kOccMinSaved) {
+            occ_paused_until_ = occ_frame_ + kOccPause;
+            occ_pauses_++;
+            if (occ_pauses_ <= 20)
+                LOGI(kTag, "skip_hidden: only %.1f%% of %llu draws left out in the last %u frames: paused for %u frames "
+                     "(its checks would cost more than they save here)", saved * 100.0f,
+                     (unsigned long long)occ_win_judged_, kOccWindow, kOccPause);
+        }
+        occ_win_start_ = occ_frame_;
+        occ_win_judged_ = occ_win_skipped_ = 0;
+    }
     std::vector<uint64_t> occ_results_;
     std::unordered_map<uint64_t, bool> occ_agg_;
     // Only opaque world geometry: indexed triangles (lists or strips), depth tested, into a depth target at least 256
@@ -12125,7 +12524,10 @@ private:
             // Retests staggered by key, so the hidden geometry does not all come back on the same frame. While the
             // camera moves slowly (gentle), hidden draws are still left out, retested every kOccSlowRetest frames.
             const bool slow = gentle && occ_frame_ - occ_moved_frame_ < kOccStillFrames;
-            const uint32_t retest = slow ? kOccSlowRetest : gentle ? kOccGentleRetest : kOccRetest;
+            const bool still = occ_frame_ - occ_moved_frame_ >= kOccStillFrames;
+            const uint32_t retest = slow ? kOccSlowRetest
+                                    : still && s.hidden >= kOccLongHidden ? kOccLongRetest
+                                    : gentle ? kOccGentleRetest : kOccRetest;
             const uint32_t since = occ_frame_ - s.last_test;
             if (since < retest || (occ_frame_ + uint32_t(key >> 7)) % retest != 0) {
                 if (!peek && slow) occ_slow_left_++;
@@ -12133,6 +12535,14 @@ private:
             }
             if (peek) return 1;
             s.test_seq = submit_seq_ + 1;
+        } else if (s.visible >= kOccStableTests && s.last_test != occ_frame_ && !s.veto) {
+            // In view the last few tests: drawn without a query, tested again every kOccVisibleRetest frames.
+            const uint32_t since = occ_frame_ - s.last_test;
+            if (since < 2 * kOccVisibleRetest &&
+                (since < kOccVisibleRetest || (occ_frame_ + uint32_t(key >> 9)) % kOccVisibleRetest != 0)) {
+                if (!peek) occ_sampled_out_++;
+                return 0;
+            }
         }
         if (peek) return 1;
         s.last_test = occ_frame_;
@@ -12163,9 +12573,12 @@ private:
                 if (kv.second || it->second.veto) {
                     if (kv.second && it->second.hidden >= kOccHiddenTests) occ_woke_++;
                     it->second.hidden = 0;
+                    if (kv.second && !it->second.veto && it->second.visible < 255) it->second.visible++;
+                    if (!kv.second) it->second.visible = 0;
                     it->second.veto = false;
-                } else if (it->second.hidden < 255) {
-                    it->second.hidden++;
+                } else {
+                    it->second.visible = 0;
+                    if (it->second.hidden < 255) it->second.hidden++;
                 }
             }
         }

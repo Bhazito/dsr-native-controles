@@ -73,7 +73,9 @@ public class GameActivity extends NativeActivity {
     }
 
     // ---- game folder chosen by the player (when the game is not in Download/DSRNative/game) -----------------
-    static final int REQ_GAME_FOLDER = 4103;
+    // Its own number: 4103 was also SettingsMenu.REQ_CHEATS, which took the result first and dropped it (issue #156:
+    // black screen after choosing the folder, since v0.6.0).
+    static final int REQ_GAME_FOLDER = 4107;
     // 0 = not asked, 1 = the player is choosing (dialog or picker up), 2 = chosen (takeGameFolder). Read by native.
     private static volatile int sFolderState = 0;
     private static volatile String sFolder = null;

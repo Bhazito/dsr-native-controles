@@ -44,6 +44,12 @@ bool SaveSetting(const char* key, const char* value);
 // On chips with fewer than 4 fast cores only `essential` threads (the game's main thread) are pinned; the others
 // are given all CPUs (dropping a pin inherited from the thread that created them).
 void PreferFastCores(const char* who, bool essential = false);
+// Performance hints (settings.txt perf_hints, Android 13+: the system's APerformanceHint API). The frame's busy
+// threads join one hint session (PerfHintThread, once per thread; logs `who`); PerfHintFrame reports each frame's
+// work time against the frame-time target, so the system raises CPU clocks before a frame runs late instead of
+// after. No-op elsewhere, when off or when the system has no hint support.
+void PerfHintThread(const char* who);
+void PerfHintFrame(int64_t work_ns, int64_t target_ns);
 // Lets the calling thread run on every CPU it may use (background workers created by pinned threads inherit their
 // pin). With fast_core_limit: every CPU but the fast cores left out.
 void UseAllCores();

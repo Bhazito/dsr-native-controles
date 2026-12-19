@@ -767,6 +767,7 @@ private:
             PinToFastestCores();
         else
             dsr::platform::PreferFastCores("render thread");  // it ran on the efficiency cores on Snapdragon 845
+        dsr::platform::PerfHintThread("render thread");
         for (;;) {
             std::function<void()> task;
             {
@@ -859,6 +860,7 @@ void QueueFinish(void* queue) {
 
 void QueueSubmitCommands(void* /*queue*/, int n, const uint64_t* handles) {
     dsr::platform::PreferFastCores("game submit thread");
+    dsr::platform::PerfHintThread("game submit thread");
     g_submit_calls++;
     for (int i = 0; i < n; i++) {
         auto list = FindHandle(handles[i]);

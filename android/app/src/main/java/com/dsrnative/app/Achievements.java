@@ -41,8 +41,9 @@ import java.util.Map;
  * kept (achievements.txt in the app folder, shared by every save, like a platform account's), the notification is
  * shown at the top left, and the settings menu's Trophies tab reads the list.
  *
- * Icons are not part of the app: they are read from the app folder's achievement_icons folder (the user's own copy,
- * names like enkindle.jpg and enkindle_locked.jpg). Without them a drawn cup stands in.
+ * Icons: the app ships the 82 achievement images as assets (achievement_icons/). Images the player puts in the
+ * app folder's achievement_icons folder (names like enkindle.jpg and enkindle_locked.jpg) take precedence.
+ * Without either, a drawn cup stands in.
  */
 final class Achievements {
     private Achievements() {}
@@ -109,6 +110,20 @@ final class Achievements {
         "Defeat Crossbreed Priscilla, the Lifehunter.",
     };
 
+    /** An achievement's name in the menu language (issue #158; English for logs is NAMES). */
+    static String name(int i) {
+        int l = Strings.language();
+        String[] row = l >= 0 && l < AchievementText.NAMES.length ? AchievementText.NAMES[l] : null;
+        return row != null && i < row.length ? row[i] : NAMES[i];
+    }
+
+    /** An achievement's description in the menu language. */
+    static String description(int i) {
+        int l = Strings.language();
+        String[] row = l >= 0 && l < AchievementText.DESCRIPTIONS.length ? AchievementText.DESCRIPTIONS[l] : null;
+        return row != null && i < row.length ? row[i] : DESCRIPTIONS[i];
+    }
+
     /** Icon file names (without _locked and the extension). */
     static final String[] ICONS = {
         "the_dark_soul", "to_link_the_fire", "dark_lord", "knights_honor", "wisdom_of_a_sage",
@@ -131,11 +146,19 @@ final class Achievements {
 
     private static final String TAG = "DSRNative";
     private static File sDir;                       // the app folder
+    private static android.content.res.AssetManager sAssets;
+    private static final String ICON_ASSET_DIR = "achievement_icons";
+    private static java.util.Set<String> sAssetNames;
     private static final long[] sUnlockedAt = new long[COUNT];  // seconds since 1970; 0: locked
     private static boolean sLoaded;
 
-    /** Called at start with the app folder (where settings.txt is). */
-    static synchronized void setDir(File appDir) {
+    /** Called at start with the app folder (where settings.txt is) and the app's assets (the built-in icons). */
+    static synchronized void setDir(File appDir, android.content.res.AssetManager assets) {
+        if (assets != sAssets) {
+            sAssets = assets;
+            sAssetNames = null;
+            sIcons.clear();
+        }
         if (appDir == null || appDir.equals(sDir)) return;
         sDir = appDir;
         sLoaded = false;
@@ -281,18 +304,34 @@ final class Achievements {
     // ---- icons ------------------------------------------------------------------------------------------------------
 
     private static final Map<String, Bitmap> sIcons = new HashMap<>();
+    private static final String[] IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"};
 
-    /** The icon from achievement_icons (its _locked one for a locked achievement), or null when it is not there. */
+    /** The icon from achievement_icons (custom first, then the built-in asset), or null when neither has it. */
     static synchronized Bitmap icon(int i, boolean locked) {
-        File dir = iconsDir();
-        if (dir == null || i < 0 || i >= COUNT) return null;
+        if (i < 0 || i >= COUNT) return null;
         String base = ICONS[i] + (locked ? "_locked" : "");
         if (sIcons.containsKey(base)) return sIcons.get(base);
         Bitmap b = null;
-        for (String ext : new String[] {".jpg", ".png", ".jpeg", ".webp"}) {
-            File f = new File(dir, base + ext);
-            if (f.isFile()) {
-                b = BitmapFactory.decodeFile(f.getPath());
+        File dir = iconsDir();
+        if (dir != null) {
+            for (String ext : IMAGE_EXTS) {
+                File f = new File(dir, base + ext);
+                if (f.isFile()) {
+                    b = BitmapFactory.decodeFile(f.getPath());
+                    if (b != null) break;
+                }
+            }
+        }
+        if (b == null) {
+            java.util.Set<String> assets = assetIconNames();
+            for (String ext : IMAGE_EXTS) {
+                if (!assets.contains(base + ext)) continue;
+                String path = ICON_ASSET_DIR + "/" + base + ext;
+                try (java.io.InputStream in = sAssets.open(path)) {
+                    b = BitmapFactory.decodeStream(in);
+                } catch (java.io.IOException e) {
+                    android.util.Log.w(TAG, "achievements: cannot read " + path, e);
+                }
                 if (b != null) break;
             }
         }
@@ -300,157 +339,19 @@ final class Achievements {
         return b;
     }
 
-    /** How many of the 82 icons are in achievement_icons. */
-    static int iconsFound() {
-        int n = 0;
-        for (int i = 0; i < COUNT; i++) {
-            if (icon(i, false) != null) n++;
-            if (icon(i, true) != null) n++;
-        }
-        return n;
-    }
-
-    // ---- importing the icons (the user's own copy) --------------------------------------------------------------
-
-    private static final String[] IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"};
-    private static final long MAX_ICON_BYTES = 4L << 20;
-
-    /** The icon base name ("enkindle", "enkindle_locked") a file name stands for, or null. */
-    private static String iconBase(String fileName) {
-        if (fileName == null) return null;
-        String n = fileName.replace('\\', '/');
-        n = n.substring(n.lastIndexOf('/') + 1).toLowerCase(java.util.Locale.ROOT);
-        if (n.startsWith("._")) return null;  // macOS zip leftovers
-        int dot = n.lastIndexOf('.');
-        if (dot <= 0) return null;
-        String ext = n.substring(dot), base = n.substring(0, dot);
-        boolean image = false;
-        for (String e : IMAGE_EXTS) if (e.equals(ext)) image = true;
-        if (!image) return null;
-        String plain = base.endsWith("_locked") ? base.substring(0, base.length() - 7) : base;
-        for (String k : ICONS) if (k.equals(plain)) return base;
-        return null;
-    }
-
-    private static String extOf(String fileName) {
-        String n = fileName.toLowerCase(java.util.Locale.ROOT);
-        return n.substring(n.lastIndexOf('.'));
-    }
-
-    /** Copies one image into achievement_icons (replacing the same icon in any other format). */
-    private static boolean storeIcon(String base, String ext, java.io.InputStream in) throws java.io.IOException {
-        File dir = iconsDir();
-        if (dir == null) return false;
-        if (!dir.isDirectory() && !dir.mkdirs()) throw new java.io.IOException("cannot create " + dir);
-        java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
-        byte[] b = new byte[16384];
-        int r;
-        while ((r = in.read(b)) > 0) {
-            buf.write(b, 0, r);
-            if (buf.size() > MAX_ICON_BYTES) return false;  // not an icon
-        }
-        byte[] data = buf.toByteArray();
-        BitmapFactory.Options o = new BitmapFactory.Options();
-        o.inJustDecodeBounds = true;
-        BitmapFactory.decodeByteArray(data, 0, data.length, o);
-        if (o.outWidth <= 0 || o.outHeight <= 0) return false;  // not a readable image
-        for (String e : IMAGE_EXTS) {
-            File old = new File(dir, base + e);
-            if (old.isFile() && !e.equals(ext)) old.delete();
-        }
-        File out = new File(dir, base + ext), tmp = new File(dir, base + ext + ".tmp");
-        try (FileOutputStream o2 = new FileOutputStream(tmp)) {
-            o2.write(data);
-        }
-        if (!tmp.renameTo(out)) {
-            tmp.delete();
-            throw new java.io.IOException("cannot write " + out);
-        }
-        return true;
-    }
-
-    /** Images in a .zip: the ones named like an icon (in any folder of it). */
-    private static int importZip(java.io.InputStream raw, java.util.Set<String> done) throws java.io.IOException {
-        int n = 0;
-        try (java.util.zip.ZipInputStream z = new java.util.zip.ZipInputStream(new java.io.BufferedInputStream(raw))) {
-            java.util.zip.ZipEntry e;
-            while ((e = z.getNextEntry()) != null) {
-                if (e.isDirectory()) continue;
-                String base = iconBase(e.getName());
-                if (base != null && storeIcon(base, extOf(e.getName()), z)) {
-                    done.add(base);
-                    n++;
-                }
+    private static java.util.Set<String> assetIconNames() {
+        if (sAssets == null) return java.util.Collections.emptySet();
+        if (sAssetNames == null) {
+            java.util.Set<String> names = new java.util.HashSet<>();
+            try {
+                String[] list = sAssets.list(ICON_ASSET_DIR);
+                if (list != null) for (String n : list) names.add(n);
+            } catch (java.io.IOException e) {
+                android.util.Log.w(TAG, "achievements: cannot list " + ICON_ASSET_DIR, e);
             }
+            sAssetNames = names;
         }
-        return n;
-    }
-
-    private static String displayName(android.content.Context c, android.net.Uri uri) {
-        try (android.database.Cursor q = c.getContentResolver().query(uri,
-                new String[] {android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
-            if (q != null && q.moveToFirst()) return q.getString(0);
-        } catch (Exception ignored) {
-        }
-        String p = uri.getLastPathSegment();
-        return p == null ? "" : p;
-    }
-
-    /**
-     * Imports icons from picked files (images, or .zip files holding them). Returns how many icons were copied;
-     * `done` collects their names.
-     */
-    static int importFiles(android.content.Context c, java.util.List<android.net.Uri> uris, java.util.Set<String> done)
-            throws java.io.IOException {
-        int n = 0;
-        for (android.net.Uri u : uris) {
-            String name = displayName(c, u);
-            String lower = name.toLowerCase(java.util.Locale.ROOT);
-            try (java.io.InputStream in = c.getContentResolver().openInputStream(u)) {
-                if (in == null) continue;
-                if (lower.endsWith(".zip")) {
-                    n += importZip(in, done);
-                } else {
-                    String base = iconBase(name);
-                    if (base != null && storeIcon(base, extOf(name), in)) {
-                        done.add(base);
-                        n++;
-                    }
-                }
-            }
-        }
-        return n;
-    }
-
-    /** Imports icons from a picked folder (and the folders in it, two levels down; .zip files in it too). */
-    static int importTree(android.content.Context c, android.net.Uri tree, java.util.Set<String> done)
-            throws java.io.IOException {
-        String rootId = android.provider.DocumentsContract.getTreeDocumentId(tree);
-        java.util.List<android.net.Uri> files = new java.util.ArrayList<>();
-        collect(c, tree, rootId, 0, files);
-        return importFiles(c, files, done);
-    }
-
-    private static void collect(android.content.Context c, android.net.Uri tree, String docId, int depth,
-            java.util.List<android.net.Uri> out) {
-        android.net.Uri children = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
-        try (android.database.Cursor q = c.getContentResolver().query(children, new String[] {
-                android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE}, null, null, null)) {
-            if (q == null) return;
-            while (q.moveToNext()) {
-                String id = q.getString(0), name = q.getString(1), mime = q.getString(2);
-                if (android.provider.DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
-                    if (depth < 2) collect(c, tree, id, depth + 1, out);
-                } else if (name != null && (iconBase(name) != null
-                        || name.toLowerCase(java.util.Locale.ROOT).endsWith(".zip"))) {
-                    out.add(android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, id));
-                }
-            }
-        } catch (Exception e) {
-            android.util.Log.w(TAG, "achievements: cannot list a folder to import icons from", e);
-        }
+        return sAssetNames;
     }
 
     static synchronized void forgetIcons() {
@@ -807,14 +708,15 @@ final class Achievements {
         card.addView(iconView(a, index, false, Math.round(48 * dp)));
 
         TextView title = new TextView(a);
-        title.setText(NAMES[index]);
+        final String shownName = name(index), shownDesc = description(index);
+        title.setText(shownName);
         title.setTextSize(15);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(Color.WHITE);
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
         TextView desc = new TextView(a);
-        desc.setText(DESCRIPTIONS[index]);
+        desc.setText(shownDesc);
         desc.setTextSize(13);
         desc.setTextColor(0xFFD0D0D0);
         desc.setMaxLines(2);
@@ -823,8 +725,8 @@ final class Achievements {
         // The text column's width: the wider of the title row and the description, up to a limit.
         int cs = Math.round(16 * dp), gap = Math.round(6 * dp);
         int maxW = Math.min(Math.round(420 * dp), Math.round(a.getResources().getDisplayMetrics().widthPixels * 0.45f));
-        int titleW = cs + gap + (int) Math.ceil(title.getPaint().measureText(NAMES[index])) + Math.round(2 * dp);
-        int descW = (int) Math.ceil(desc.getPaint().measureText(DESCRIPTIONS[index])) + Math.round(2 * dp);
+        int titleW = cs + gap + (int) Math.ceil(title.getPaint().measureText(shownName)) + Math.round(2 * dp);
+        int descW = (int) Math.ceil(desc.getPaint().measureText(shownDesc)) + Math.round(2 * dp);
         int colW = Math.min(maxW, Math.max(titleW, descW));
 
         LinearLayout texts = new LinearLayout(a);

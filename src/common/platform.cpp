@@ -21,6 +21,10 @@
 #include <vector>
 #endif
 
+#if defined(__ANDROID__)
+#include <dlfcn.h>
+#endif
+
 #include "common/log.h"
 #include "runtime/runtime.h"
 
@@ -588,4 +592,109 @@ bool NativeCodeOptimized() {
     return false;
 #endif
 }
+
+// ---- performance hints (ADPF) -------------------------------------------------------------------------------------
+#if defined(__ANDROID__)
+namespace {
+struct PerfHintApi {
+    void* (*get_manager)() = nullptr;
+    void* (*create)(void*, const int32_t*, size_t, int64_t) = nullptr;
+    int (*update_target)(void*, int64_t) = nullptr;
+    int (*report)(void*, int64_t) = nullptr;
+    void (*close)(void*) = nullptr;
+    int (*set_threads)(void*, const int32_t*, size_t) = nullptr;  // Android 14+
+    bool ok = false;
+};
+const PerfHintApi& HintApi() {
+    static const PerfHintApi api = [] {
+        PerfHintApi a;
+        void* lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) return a;
+        a.get_manager = reinterpret_cast<void* (*)()>(dlsym(lib, "APerformanceHint_getManager"));
+        a.create = reinterpret_cast<void* (*)(void*, const int32_t*, size_t, int64_t)>(
+            dlsym(lib, "APerformanceHint_createSession"));
+        a.update_target = reinterpret_cast<int (*)(void*, int64_t)>(dlsym(lib, "APerformanceHint_updateTargetWorkDuration"));
+        a.report = reinterpret_cast<int (*)(void*, int64_t)>(dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
+        a.close = reinterpret_cast<void (*)(void*)>(dlsym(lib, "APerformanceHint_closeSession"));
+        a.set_threads = reinterpret_cast<int (*)(void*, const int32_t*, size_t)>(dlsym(lib, "APerformanceHint_setThreads"));
+        a.ok = a.get_manager && a.create && a.update_target && a.report && a.close;
+        return a;
+    }();
+    return api;
+}
+std::mutex g_hint_mutex;
+std::vector<int32_t> g_hint_tids;
+bool g_hint_tids_changed = false;
+void* g_hint_session = nullptr;
+int64_t g_hint_target = 0;
+bool g_hint_failed = false;
+uint64_t g_hint_reports = 0, g_hint_over = 0;
+int64_t g_hint_logged_at = 0;
+bool HintsOn() { return dsr::GetRuntime().config.perf_hints; }
+}  // namespace
+
+void PerfHintThread(const char* who) {
+    thread_local bool done = false;
+    if (done || !HintsOn()) return;
+    done = true;
+    std::lock_guard<std::mutex> lk(g_hint_mutex);
+    if (g_hint_tids.size() >= 16) return;
+    g_hint_tids.push_back(int32_t(gettid()));
+    g_hint_tids_changed = true;
+    LOGI("platform", "performance hints: %s joins the session", who);
+}
+
+void PerfHintFrame(int64_t work_ns, int64_t target_ns) {
+    if (!HintsOn() || work_ns <= 0 || target_ns <= 0) return;
+    std::lock_guard<std::mutex> lk(g_hint_mutex);
+    if (g_hint_failed || g_hint_tids.empty()) return;
+    const PerfHintApi& api = HintApi();
+    if (!api.ok) {
+        g_hint_failed = true;
+        LOGI("platform", "performance hints: not supported by this system (Android 13+)");
+        return;
+    }
+    if (g_hint_session && g_hint_tids_changed) {
+        // New threads: Android 14 adds them to the session; 13 needs a new one.
+        if (api.set_threads && api.set_threads(g_hint_session, g_hint_tids.data(), g_hint_tids.size()) == 0) {
+            g_hint_tids_changed = false;
+        } else {
+            api.close(g_hint_session);
+            g_hint_session = nullptr;
+        }
+    }
+    if (!g_hint_session) {
+        void* mgr = api.get_manager();
+        g_hint_session = mgr ? api.create(mgr, g_hint_tids.data(), g_hint_tids.size(), target_ns) : nullptr;
+        g_hint_tids_changed = false;
+        if (!g_hint_session) {
+            g_hint_failed = true;
+            LOGI("platform", "performance hints: the system refused a session (%zu threads)", g_hint_tids.size());
+            return;
+        }
+        g_hint_target = target_ns;
+        LOGI("platform", "performance hints: session for %zu threads, target %.2f ms a frame", g_hint_tids.size(),
+             target_ns / 1e6);
+    }
+    if (target_ns != g_hint_target) {
+        api.update_target(g_hint_session, target_ns);
+        g_hint_target = target_ns;
+    }
+    // Waits longer than four frames (loading, the app paused) are not work: capped so one does not skew the hints.
+    api.report(g_hint_session, std::min(work_ns, target_ns * 4));
+    g_hint_reports++;
+    if (work_ns > target_ns) g_hint_over++;
+    const int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
+    if (now - g_hint_logged_at > 10'000'000'000) {
+        if (g_hint_logged_at)
+            LOGI("platform", "performance hints: %llu frames reported, %llu over the %.2f ms target (last 10 s)",
+                 (unsigned long long)g_hint_reports, (unsigned long long)g_hint_over, g_hint_target / 1e6);
+        g_hint_logged_at = now;
+        g_hint_reports = g_hint_over = 0;
+    }
+}
+#else
+void PerfHintThread(const char*) {}
+void PerfHintFrame(int64_t, int64_t) {}
+#endif
 }  // namespace dsr::platform
