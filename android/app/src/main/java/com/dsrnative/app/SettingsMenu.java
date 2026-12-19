@@ -1249,7 +1249,7 @@ public final class SettingsMenu {
         choice("touch_style", Strings.t("tstyle_t"), Strings.t("tstyle_n"), new String[] {"mobile", "classic"},
                 new String[] {Strings.t("tstyle_mobile"), Strings.t("tstyle_classic")}, "mobile");
         List<String> folders = TouchControls.folderSkins(sSettingsPath);
-        String[] skinValues = new String[4 + folders.size()], skinLabels = new String[4 + folders.size()];
+        String[] skinValues = new String[5 + folders.size()], skinLabels = new String[5 + folders.size()];
         skinValues[0] = TouchControls.SKIN_VECTOR;
         skinLabels[0] = Strings.t("skin_souls");
         skinValues[1] = TouchControls.SKIN_DEFAULT;
@@ -1258,7 +1258,9 @@ public final class SettingsMenu {
         skinLabels[2] = Strings.t("skin_classic");
         skinValues[3] = TouchControls.SKIN_STONE;
         skinLabels[3] = "Piedra de la Llama";
-        for (int i = 0; i < folders.size(); i++) skinValues[4 + i] = skinLabels[4 + i] = folders.get(i);
+        skinValues[4] = TouchControls.SKIN_MHGU;
+        skinLabels[4] = "Monster Hunter (MHGU)";
+        for (int i = 0; i < folders.size(); i++) skinValues[5 + i] = skinLabels[5 + i] = folders.get(i);
         choice("touch_skin", Strings.t("skin_t"), Strings.t("skin_n"), skinValues, skinLabels,
                 TouchControls.SKIN_VECTOR);
         percentSlider("touch_opacity", Strings.t("opacity_t"), 5, 100, 5, 70);

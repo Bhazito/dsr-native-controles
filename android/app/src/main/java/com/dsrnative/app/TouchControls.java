@@ -94,7 +94,37 @@ public final class TouchControls extends View implements InputManager.InputDevic
     static final int MAX_DUPS = 16;
 
     static boolean isDupGroup(String g) {
-        return g != null && DUP_GROUP.matcher(g).matches();
+        return g != null && (DUP_GROUP.matcher(g).matches() || comboMask(g) != 0);
+    }
+
+    /**
+     * Combo buttons: one touch presses several buttons at once. A combo is a group of its own whose name says what it
+     * presses: `cb+a.r+1` = A and R together (keys in DUP_KEYS order, then the copy number). Being in the group name,
+     * it is saved in touch_layout and travels with layout presets. 0 when the name is not a valid combo (2+ keys).
+     */
+    static int comboMask(String g) {
+        if (g == null || !g.startsWith("cb+")) return 0;
+        final int end = g.lastIndexOf('+');
+        if (end <= 3 || g.length() - end - 1 < 1 || g.length() - end - 1 > 2) return 0;
+        for (int i = end + 1; i < g.length(); i++)
+            if (g.charAt(i) < '0' || g.charAt(i) > '9') return 0;
+        int mask = 0;
+        for (String k : g.substring(3, end).split("\\.")) {
+            int bit = 0;
+            for (int i = 0; i < DUP_KEYS.length; i++)
+                if (DUP_KEYS[i].equals(k)) bit = DUP_BITS[i];
+            if (bit == 0) return 0;
+            mask |= bit;
+        }
+        return Integer.bitCount(mask) >= 2 ? mask : 0;
+    }
+
+    /** The name of a new combo group for these buttons (a bit mask of DUP_BITS), without the copy number. */
+    private static String comboBase(int mask) {
+        StringBuilder k = new StringBuilder("cb+");
+        for (int i = 0; i < DUP_KEYS.length; i++)
+            if ((mask & DUP_BITS[i]) != 0) k.append(k.length() > 3 ? "." : "").append(DUP_KEYS[i]);
+        return k.toString();
     }
 
     private static String bitKey(int bit) {
@@ -104,6 +134,8 @@ public final class TouchControls extends View implements InputManager.InputDevic
     }
 
     private static int dupBit(String group) {
+        final int cm = comboMask(group);
+        if (cm != 0) return cm;
         String k = group.substring(0, group.indexOf('+'));
         for (int i = 0; i < DUP_KEYS.length; i++)
             if (DUP_KEYS[i].equals(k)) return DUP_BITS[i];
@@ -113,6 +145,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
     /** A button's size at size factor 1, in layout units: {width, height}. */
     private static float[] baseUnits(int bit) {
         final boolean m = sMobile;
+        if (Integer.bitCount(bit) > 1) return new float[] {1.3f, 1.3f};  // a combo
         switch (bit) {
             case A: return m ? new float[] {1.7f, 1.7f} : new float[] {1.3f, 1.3f};
             case B: return m ? new float[] {1.4f, 1.4f} : new float[] {1.3f, 1.3f};
@@ -312,11 +345,13 @@ public final class TouchControls extends View implements InputManager.InputDevic
     static final String SKIN_DEFAULT = "dark_souls", SKIN_CLASSIC = "classic";
     /** Built in: the "Flame Stone" pack (assets/skins/piedra_llama): its own icons for every button of the mobile layout. */
     static final String SKIN_STONE = "piedra_llama";
+    /** Built in: the Monster Hunter pack (assets/skins/mhgu), with an image for the combo buttons (combo.png). */
+    static final String SKIN_MHGU = "mhgu";
     /** Built in: the vector Souls icons for the mobile layout (SoulsIcons); the dark_souls pack for the rest. The default. */
     static final String SKIN_VECTOR = "souls_vector";
     private static volatile boolean sVector = false;
     static final String[] SKIN_IMAGES = {"a", "b", "x", "y", "l", "r", "zl", "zr", "minus", "plus", "l3", "lock",
-            "dpad_up", "dpad_down", "dpad_left", "dpad_right", "stick_base", "stick_nub", "ring", "cfg", "menu"};
+            "dpad_up", "dpad_down", "dpad_left", "dpad_right", "stick_base", "stick_nub", "ring", "cfg", "menu", "combo"};
     /** The images of the skin in use (name -> bitmap); empty: the plain shapes. */
     private static volatile Map<String, Bitmap> sSkin = new HashMap<>();
     private static String sSkinName = "";
@@ -334,6 +369,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
         if (dirs == null) return out;
         for (File d : dirs) {
             if (!d.isDirectory() || d.getName().equals(SKIN_DEFAULT) || d.getName().equals(SKIN_STONE)
+                    || d.getName().equals(SKIN_MHGU)
                     || d.getName().equals(SKIN_CLASSIC)) continue;
             for (String n : SKIN_IMAGES)
                 if (new File(d, n + ".png").isFile()) {
@@ -377,7 +413,8 @@ public final class TouchControls extends View implements InputManager.InputDevic
             Map<String, Bitmap> m = new HashMap<>();
             if (!n.equals(SKIN_CLASSIC)) {
                 final String pack = n.equals(SKIN_VECTOR) ? SKIN_DEFAULT : n;  // the vector icons take the pack's other buttons
-                File dir = pack.equals(SKIN_DEFAULT) || pack.equals(SKIN_STONE) ? null : new File(skinsDir(settingsPath), pack);
+                File dir = pack.equals(SKIN_DEFAULT) || pack.equals(SKIN_STONE) || pack.equals(SKIN_MHGU) ? null
+                        : new File(skinsDir(settingsPath), pack);
                 for (String base : SKIN_IMAGES)
                     for (String img : new String[] {base, base + "_lit"}) {
                         Bitmap bm = loadSkinImage(app, pack, dir, img);
@@ -438,7 +475,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
             case DOWN: return "dpad_down";
             case LEFT: return "dpad_left";
             case RIGHT: return "dpad_right";
-            default: return "";
+            default: return Integer.bitCount(bit) > 1 ? "combo" : "";  // a combo has an image of its own
         }
     }
 
@@ -982,6 +1019,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
     }
 
     private String labelOf(Button b) {
+        if (b.dup && Integer.bitCount(b.bit) > 1) return comboLabel(b.group);  // a combo: its buttons' names
         if (b.bit == MENUMODE) return mMenuMode ? "\u2715" : "MENU";
         if (!sMobile || mMenuMode) return b.label;
         switch (b.bit) {
@@ -1094,11 +1132,22 @@ public final class TouchControls extends View implements InputManager.InputDevic
         mSizeBtn[0].set(w / 2f - sx - sb / 2, sy - sb / 2, w / 2f - sx + sb / 2, sy + sb / 2);
         mSizeBtn[1].set(w / 2f + sx - sb / 2, sy - sb / 2, w / 2f + sx + sb / 2, sy + sb / 2);
         // Second row (above the help line): duplicate / delete the copy / split or join A B X Y / the D-pad.
-        final float bw2 = 3.3f * u, gap2 = 0.3f * u, y2 = mTool[0].top - 2.0f * u;
-        for (int i = 0; i < 4; i++) {
-            float cx = w / 2f + (i - 1.5f) * (bw2 + gap2);
+        final float bw2 = 3.1f * u, gap2 = 0.25f * u, y2 = mTool[0].top - 2.0f * u;
+        for (int i = 0; i < 5; i++) {
+            float cx = w / 2f + (i - 2.0f) * (bw2 + gap2);
             mTool2[i].set(cx - bw2 / 2, y2 - bh / 2, cx + bw2 / 2, y2 + bh / 2);
         }
+        // Combo picker: a grid of 4 x 4 chips (one per button) in the middle of the screen, Create / Cancel under it.
+        final float cw = 3.0f * u, ch = 1.0f * u, cg = 0.3f * u;
+        final float cl = w / 2f - (4 * cw + 3 * cg) / 2f, ct = h / 2f - (4 * ch + 3 * cg + 1.6f * u) / 2f + 0.9f * u;
+        for (int i = 0; i < 16; i++) {
+            final float x0 = cl + (i % 4) * (cw + cg), y0 = ct + (i / 4) * (ch + cg);
+            if (mChip[i] == null) mChip[i] = new RectF();
+            mChip[i].set(x0, y0, x0 + cw, y0 + ch);
+        }
+        final float by = ct + 4 * (ch + cg) + 0.2f * u;
+        mComboOk.set(w / 2f - cw - cg / 2, by, w / 2f - cg / 2, by + ch);
+        mComboNo.set(w / 2f + cg / 2, by, w / 2f + cw + cg / 2, by + ch);
     }
 
     private void placeDpad(int bit, String g, boolean split, float x, float y, float size) {
@@ -1145,11 +1194,33 @@ public final class TouchControls extends View implements InputManager.InputDevic
         for (int i = mButtons.size() - 1; i >= 0; i--)
             if (mButtons.get(i).dup) mButtons.remove(i);
         for (String g : want) {
+            final int cm = comboMask(g);
+            if (cm != 0) {
+                mButtons.add(new Button(comboLabel(g), cm, true, g, true));
+                continue;
+            }
             Button o = find(dupBit(g));
             if (o != null) mButtons.add(new Button(o.label, o.bit, o.round, g, true));
         }
     }
 
+
+    /** A combo's caption: its buttons by the names the layout shows (ATK, DODGE...), joined with +. */
+    private String comboLabel(String group) {
+        final String[] keys = group.substring(3, group.lastIndexOf('+')).split("\\.");
+        StringBuilder b = new StringBuilder();
+        for (String k : keys) {
+            String name = k.toUpperCase(Locale.ROOT);
+            for (int i = 0; i < DUP_KEYS.length; i++)
+                if (DUP_KEYS[i].equals(k)) {
+                    Button o = find(DUP_BITS[i]);
+                    if (o != null) name = labelOf(o);
+                }
+            if (b.length() > 0) b.append('+');
+            b.append(name);
+        }
+        return b.toString();
+    }
 
     // ---- layout editor --------------------------------------------------------------------------------------
 
@@ -1162,7 +1233,11 @@ public final class TouchControls extends View implements InputManager.InputDevic
     private float mDragX, mDragY;
     private final RectF[] mTool = {new RectF(), new RectF(), new RectF()};  // Save, Reset, Cancel
     private final RectF[] mSizeBtn = {new RectF(), new RectF()};  // smaller, bigger (the selected group)
-    private final RectF[] mTool2 = {new RectF(), new RectF(), new RectF(), new RectF()};  // Duplicate, Delete, splits
+    private final RectF[] mTool2 = {new RectF(), new RectF(), new RectF(), new RectF(), new RectF()};  // Duplicate, Delete, splits, Combo
+    private boolean mComboPick;  // the combo picker is open
+    private int mComboMask;      // the buttons ticked in it (DUP_BITS)
+    private final RectF[] mChip = new RectF[16];
+    private final RectF mComboOk = new RectF(), mComboNo = new RectF();
     private Button mSelButton;  // the button last touched (what Duplicate copies); null for the stick
     private String mSelGroup;  // the group last touched: what - / + resize
     private int mPinchPointer = -1;  // a second finger while a group is held: pinch to resize it
@@ -1193,6 +1268,8 @@ public final class TouchControls extends View implements InputManager.InputDevic
         mMenuMode = false;
         releaseAll();
         mEditing = true;
+        mComboPick = false;
+        mComboMask = 0;
         mSavedShown = mShown;
         mShown = true;
         mSavedAlpha = getAlpha();
@@ -1234,6 +1311,82 @@ public final class TouchControls extends View implements InputManager.InputDevic
             if (name.equals(b.group)) mSelButton = b;
     }
 
+    /** Makes a combo of the ticked buttons: dropped to the right of the middle, to be moved where it is wanted. */
+    private void createCombo() {
+        final int mask = mComboMask;
+        mComboPick = false;
+        mComboMask = 0;
+        if (Integer.bitCount(mask) < 2 || mU <= 0) return;
+        int count = 0;
+        for (String g : mEditLayout.keySet())
+            if (isDupGroup(g)) count++;
+        if (count >= MAX_DUPS) return;
+        final String base = comboBase(mask);
+        String name = null;
+        for (int i = 1; i <= 99 && name == null; i++)
+            if (!mEditLayout.containsKey(base + "+" + i)) name = base + "+" + i;
+        if (name == null) return;
+        mEditLayout.put(name, new float[] {4.0f, -1.5f, 1f});
+        relayout();
+        mSelGroup = name;
+        mSelButton = null;
+        for (Button b : mButtons)
+            if (name.equals(b.group)) mSelButton = b;
+    }
+
+    /** A touch while the combo picker is open: tick a button, Create or Cancel. */
+    private void comboPickTouch(float x, float y) {
+        if (mComboOk.contains(x, y)) {
+            createCombo();
+            return;
+        }
+        if (mComboNo.contains(x, y)) {
+            mComboPick = false;
+            mComboMask = 0;
+            return;
+        }
+        for (int i = 0; i < 16; i++)
+            if (mChip[i] != null && mChip[i].contains(x, y)) mComboMask ^= DUP_BITS[i];
+    }
+
+    /** The picker, over the editor: the buttons by the names the layout shows, the ticked ones lit. */
+    private void drawComboPicker(Canvas c) {
+        final float u = mU;
+        mFill.setColor(0xD8000000);
+        c.drawRect(0, 0, mW, mH, mFill);
+        mText.setTextSize(0.4f * u);
+        mText.setColor(0xFFFFFFFF);
+        final String head = Strings.t("combo_pick");
+        c.drawText(head, mW / 2f, mChip[0].top - 0.7f * u - (mText.descent() + mText.ascent()) / 2, mText);
+        for (int i = 0; i < 16; i++) {
+            final RectF r = mChip[i];
+            final boolean on = (mComboMask & DUP_BITS[i]) != 0;
+            mFill.setColor(on ? 0xFFC9A55C : 0xF0242424);
+            c.drawRoundRect(r, 0.25f * u, 0.25f * u, mFill);
+            c.drawRoundRect(r, 0.25f * u, 0.25f * u, mStroke);
+            final Button o = find(DUP_BITS[i]);
+            final String lab = o != null ? labelOf(o) : DUP_KEYS[i].toUpperCase(Locale.ROOT);
+            mText.setColor(on ? 0xFF151515 : 0xFFFFFFFF);
+            final float ts = 0.38f * u, avail = r.width() - 0.3f * u;
+            mText.setTextSize(ts);
+            final float tw = mText.measureText(lab);
+            if (tw > avail) mText.setTextSize(ts * avail / tw);
+            c.drawText(lab, r.centerX(), r.centerY() - (mText.descent() + mText.ascent()) / 2, mText);
+        }
+        final boolean ok = Integer.bitCount(mComboMask) >= 2;
+        final RectF[] rr = {mComboOk, mComboNo};
+        final String[] ll = {Strings.t("combo_make"), Strings.t("cancel")};
+        for (int i = 0; i < 2; i++) {
+            mFill.setColor(i == 0 ? (ok ? 0xFFC9A55C : 0x90C9A55C) : 0xF0242424);
+            c.drawRoundRect(rr[i], 0.25f * u, 0.25f * u, mFill);
+            c.drawRoundRect(rr[i], 0.25f * u, 0.25f * u, mStroke);
+            mText.setColor(i == 0 ? 0xFF151515 : 0xFFFFFFFF);
+            mText.setTextSize(0.4f * u);
+            c.drawText(ll[i], rr[i].centerX(), rr[i].centerY() - (mText.descent() + mText.ascent()) / 2, mText);
+        }
+        mText.setTextSize(0.4f * u);
+    }
+
     private void deleteSelected() {
         if (!isDupGroup(mSelGroup)) return;
         mEditLayout.remove(mSelGroup);
@@ -1252,6 +1405,8 @@ public final class TouchControls extends View implements InputManager.InputDevic
 
     private void endEdit(boolean save) {
         if (!mEditing) return;
+        mComboPick = false;
+        mComboMask = 0;
         if (save) {
             sLayout = mEditLayout;
             if (!SettingsMenu.writeSetting("touch_layout", formatLayout(mEditLayout)))
@@ -1292,6 +1447,10 @@ public final class TouchControls extends View implements InputManager.InputDevic
             case MotionEvent.ACTION_POINTER_DOWN: {
                 int i = e.getActionIndex();
                 float x = e.getX(i), y = e.getY(i);
+                if (mComboPick) {  // the combo picker takes every touch
+                    comboPickTouch(x, y);
+                    break;
+                }
                 if (mDragPointer >= 0) {  // a second finger while a group is held: pinch resizes that group
                     int d = e.findPointerIndex(mDragPointer);
                     if (mPinchPointer < 0 && d >= 0 && mDragGroup != null) {
@@ -1338,6 +1497,11 @@ public final class TouchControls extends View implements InputManager.InputDevic
                 }
                 if (mTool2[3].contains(x, y)) {
                     toggleSplit(DSPLIT);
+                    break;
+                }
+                if (mTool2[4].contains(x, y)) {  // new combo: open the picker
+                    mComboPick = true;
+                    mComboMask = 0;
                     break;
                 }
                 String g = groupAt(x, y);
@@ -1421,9 +1585,9 @@ public final class TouchControls extends View implements InputManager.InputDevic
         // Second row: duplicate the touched button, delete a copy, split / join A B X Y.
         final boolean split = mEditLayout.containsKey(SPLIT), dsplit = mEditLayout.containsKey(DSPLIT);
         final String[] labels2 = {Strings.t("dup"), Strings.t("dup_del"), Strings.t(split ? "face_join" : "face_split"),
-                Strings.t(dsplit ? "dpad_join" : "dpad_split")};
-        final boolean[] on2 = {mSelButton != null && !bitKey(mSelButton.bit).isEmpty(), isDupGroup(mSelGroup), !sMobile, true};
-        for (int i = 0; i < 4; i++) {
+                Strings.t(dsplit ? "dpad_join" : "dpad_split"), Strings.t("combo_new")};
+        final boolean[] on2 = {mSelButton != null && !bitKey(mSelButton.bit).isEmpty(), isDupGroup(mSelGroup), !sMobile, true, true};
+        for (int i = 0; i < 5; i++) {
             RectF r = mTool2[i];
             mFill.setColor(on2[i] ? 0xF0242424 : 0x90242424);
             c.drawRoundRect(r, 0.25f * u, 0.25f * u, mFill);
@@ -1463,6 +1627,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
         c.drawRoundRect(mRect, 0.2f * u, 0.2f * u, mFill);
         mText.setColor(0xFFFFFFFF);
         c.drawText(help, mW / 2f, ty - (mText.descent() + mText.ascent()) / 2, mText);
+        if (mComboPick) drawComboPicker(c);
         mText.setTextSize(size);
     }
 
@@ -2037,6 +2202,19 @@ public final class TouchControls extends View implements InputManager.InputDevic
     }
 
     /** Menu mode: what A and B do in the game's menus, under their pictures (the pack's A and B show combat icons). */
+    /** The names of a combo's buttons in small type over the bottom of its picture (all combos share one picture). */
+    private void comboCaption(Canvas c, Button b) {
+        final String lab = labelOf(b);
+        final float size = mText.getTextSize();
+        mText.setTextSize(size * Math.max(0.3f, Math.min(0.55f, 3.6f / lab.length())));
+        final float ty = b.cy + b.w * 0.27f - (mText.descent() + mText.ascent()) / 2;
+        mText.setColor(0xFF000000);
+        c.drawText(lab, b.cx + 1.5f, ty + 1.5f, mText);
+        mText.setColor(0xFFFFFFFF);
+        c.drawText(lab, b.cx, ty, mText);
+        mText.setTextSize(size);
+    }
+
     private void menuCaption(Canvas c, Button b) {
         final String key = b.bit == B ? "menu_ok" : b.bit == A ? "menu_back" : b.bit == X ? "menu_x" : b.bit == Y ? "menu_y" : null;
         if (key == null) return;
@@ -2116,6 +2294,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
                     : ((b.bit == SETTINGS || (b.bit == MENUMODE && !mMenuMode)) && !packOwn)));
             if (!sel && !vec && drawSkin(c, skin, sn, on, b.cx, b.cy, b.w, b.round ? b.w : b.h, 255)) {
                 if (mMenuMode) menuCaption(c, b);
+                else if (b.dup && Integer.bitCount(b.bit) > 1) comboCaption(c, b);
                 continue;
             }
             mFill.setColor(sel ? 0xC0C9A55C : on ? 0x90FFFFFF : 0x50000000);
@@ -2136,7 +2315,8 @@ public final class TouchControls extends View implements InputManager.InputDevic
                 mText.setColor(on ? 0xFF000000 : 0xFFFFFFFF);
                 float size = mText.getTextSize();
                 final String lab = labelOf(b);
-                if (lab.length() > 2) mText.setTextSize(size * (lab.length() > 3 ? 0.62f : 0.7f));
+                if (b.dup && Integer.bitCount(b.bit) > 1) mText.setTextSize(size * Math.max(0.3f, Math.min(0.62f, 4.2f / lab.length())));
+                else if (lab.length() > 2) mText.setTextSize(size * (lab.length() > 3 ? 0.62f : 0.7f));
                 c.drawText(lab, b.cx, b.cy - (mText.descent() + mText.ascent()) / 2, mText);
                 mText.setTextSize(size);
             }

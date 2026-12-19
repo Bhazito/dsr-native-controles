@@ -1,0 +1,2 @@
+"Monster Hunter (MHGU)" touch control skin: artwork supplied by Bhazito (BUTTON UI MHGU), cropped and scaled for the Port.
+Image names follow TouchControls.SKIN_IMAGES; combo.png is the picture of the combo buttons.

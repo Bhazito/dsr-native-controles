@@ -1735,6 +1735,10 @@ final class Strings {
                 "手机式", "手機式");
         put("tstyle_classic", "Gamepad", "Manette", "Gamepad", "Gamepad", "Mando", "Controle", "Геймпад", "ゲームパッド",
                 "게임패드", "手柄式", "手把式");
+        put("combo_new", "Combo", null, null, null, "Combo");
+        put("combo_make", "Create", null, null, null, "Crear");
+        put("combo_pick", "Tick the buttons one touch presses together (2 or more)", null, null, null,
+                "Marca los botones que una pulsación presiona a la vez (2 o más)");
         put("skin_souls",
                 "Souls icons (drawn)", null, null, null,
                 "Iconos Souls (dibujados)");
