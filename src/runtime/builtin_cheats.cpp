@@ -1,4 +1,5 @@
 #include "runtime/builtin_cheats.h"
+#include "runtime/hud_hide.h"
 #include "runtime/cheats.h"
 #include "runtime/trophy_guard.h"
 
@@ -222,6 +223,7 @@ void SetHumanity(int humanity) {
 }
 
 void Tick() {
+    hud::Tick();  // the second screen's HUD hiding, applied on the game's thread
     if (!g_b) return;
     // The Cheats tab's switch off: every switch acts as off (their flags cleared once), one-off actions dropped.
     const bool master = dsr::cheats::Master();

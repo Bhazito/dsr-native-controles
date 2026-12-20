@@ -69,7 +69,8 @@ public final class SettingsMenu {
     static native int nativeGpuHasBc();
     static native String nativeBuildId();
     static native int nativeStatus(int[] out);
-    static native void nativeSetHudLevel(int level);  // second screen: 0 HUD shown, 1 gauges + souls hidden, 2 all  // second screen: the player's numbers (Companion), 0 without a player
+    static native void nativeSetHudLevel(int level);
+    static native int nativePhase();  // second screen: 0 title / other, 1 loading screen, 2 playing  // second screen: 0 HUD shown, 1 gauges + souls hidden, 2 all  // second screen: the player's numbers (Companion), 0 without a player
     static native float nativeFrameAspect();  // the game frame's width / height while it runs (0 before)  // the commit this build was made from (7 characters)
 
     // Cheats (native runtime/cheats.h); text as UTF-8 bytes.
@@ -1015,9 +1016,6 @@ public final class SettingsMenu {
         toggle("second_screen_fps", Strings.t("second_fps_t"), null, "1", "0", "1");
         choice("hide_hud", Strings.t("hidehud_t"), Strings.t("hidehud_n"), new String[] {"off", "companion", "all"},
                 new String[] {Strings.t("hidehud_off"), Strings.t("hidehud_companion"), Strings.t("hidehud_all")}, "off");
-        choice("game_screen", Strings.t("game_screen_t"), Strings.t("game_screen_n") + " " + Strings.t("changes_next"),
-                new String[] {"main", "other"}, new String[] {Strings.t("game_screen_main"), Strings.t("game_screen_other")},
-                "main");
 
         section(Strings.t("sec_folder"));
         String custom = mValues.containsKey("game_dir") ? mValues.get("game_dir") : "";

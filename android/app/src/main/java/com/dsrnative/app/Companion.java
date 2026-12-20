@@ -41,8 +41,8 @@ import java.util.Map;
  * only redrawn when something on it changes, a few times a second at most outside short animations.
  *
  * settings.txt: second_screen = companion (default) | black (kept black) | off (left to Android);
- * second_screen_fps = 1 (default) | 0; game_screen = main (default) | other (GameActivity moves the game to the
- * other screen at start: for devices where Android puts apps on the small screen).
+ * second_screen_fps = 1 (default) | 0; hide_hud = off (default) | companion | all. The game runs on the screen the
+ * player opened the app on; the page goes on the other one.
  *
  * The page window is not focusable, so a controller keeps driving the game; touching it still works.
  */
@@ -285,6 +285,11 @@ final class Companion {
         boolean mSleeping;  // "Screen off": the game's HUD comes back meanwhile
         private final int[] mSt = new int[9];
         private boolean mHollow = true;  // ChrType 8: the counter's digits are grey, as in the HUD
+        // What the page shows: the title screen and other screens before play get an unlit bonfire on black, a
+        // loading screen a lit one, and play (the HUD running and the character loaded) the numbers.
+        static final int VIEW_UNLIT = 0, VIEW_LIT = 1, VIEW_PLAY = 2;
+        private int mView = VIEW_UNLIT;
+        private long mViewAt;  // when mView last changed (the numbers fade in)
         private boolean mInGame;
         private int mHp, mMaxHp = 1, mSp, mMaxSp = 1, mSouls, mHumanity, mEstus = -1, mEstusLevel = -1;
         private float mTrail;           // HP a moment ago: the pale part of the bar that follows damage
@@ -369,6 +374,20 @@ final class Companion {
                 // not registered yet (before the game starts)
             }
             final boolean inGame = got == 1;
+            int phase = 2;
+            try {
+                phase = SettingsMenu.nativePhase();
+            } catch (Throwable ignored) {
+                // not registered yet: before the game starts
+                phase = 0;
+            }
+            int view = phase == 1 ? VIEW_LIT : phase == 2 && inGame ? VIEW_PLAY
+                    : phase == 2 && mView == VIEW_PLAY ? VIEW_PLAY : VIEW_UNLIT;
+            if (view != mView) {
+                mView = view;
+                mViewAt = now;
+                dirty = true;
+            }
             boolean fresh = false;  // a character just came in: its numbers are not changes
             if (inGame != mInGame) {
                 mInGame = inGame;
@@ -482,7 +501,9 @@ final class Companion {
 
         /** Something moves: the damage trail, the souls counter fading, low HP pulsing, the idle flame. */
         private boolean animating(long now) {
-            if (!mInGame) return true;  // the flame
+            if (mView == VIEW_LIT) return true;  // the fire
+            if (mView == VIEW_UNLIT) return false;
+            if (now - mViewAt < 450) return true;  // fading in
             if (mTrail > mHp) return true;
             if (mSoulDelta != 0 && now - mSoulDeltaAt < 3000) return true;
             return mHp > 0 && mHp < mMaxHp * 0.3f;
@@ -507,6 +528,17 @@ final class Companion {
                 if (since > 450) mTrail = Math.max(mHp, mTrail - mMaxHp * 0.045f);
             }
 
+            if (mView != VIEW_PLAY) {  // title / loading: black, one bonfire, nothing else
+                c.drawColor(0xFF000000);
+                c.save();
+                c.translate(mOffX, mOffY);
+                c.scale(mScale, mScale);
+                drawBonfire(c, now, mView == VIEW_LIT);
+                c.restore();
+                return;
+            }
+            final float fade = Math.min(1f, (now - mViewAt) / 450f);
+            if (fade < 1f) c.saveLayerAlpha(0, 0, getWidth(), getHeight(), Math.round(fade * 255));
             c.save();
             c.translate(mOffX, mOffY);
             c.scale(mScale, mScale);
@@ -518,12 +550,13 @@ final class Companion {
                 drawSouls(c, now);
                 if (mHp <= 0) drawDied(c);
             } else {
-                drawIdle(c, now);
+                drawBonfire(c, now, false);
             }
             drawButton(c, mMenuBtn, Strings.t("cmp_menu"), mPressed == 0);
             drawButton(c, mSleepBtn, Strings.t("cmp_sleep"), mPressed == 1);
             c.restore();
             if (mInGame && mHp > 0 && mHp < mMaxHp * 0.3f) lowHpEdges(c, now);
+            if (fade < 1f) c.restore();
         }
 
         /** The still background: warm dark centre, darker edges, faint ornament lines. Drawn once per size. */
@@ -862,38 +895,152 @@ final class Companion {
             text(c, upper(Strings.t("cmp_died")), W / 2, 548, 120, BLOOD, Paint.Align.CENTER, false, 0.12f);
         }
 
-        /** Title screen and loading: a small bonfire flame, and a line of text. */
-        private void drawIdle(Canvas c, long now) {
-            final float cx = W / 2, base = 640;
-            double t = now / 1000.0;
-            // Embers glow on the ground.
-            mFill.setShader(new RadialGradient(cx, base, 230, new int[] {0x66E07A2A, 0x00E07A2A}, null, Shader.TileMode.CLAMP));
-            c.drawCircle(cx, base, 230, mFill);
+        // ---- the bonfire (title and loading screens) ------------------------------------------------------------
+
+        private final Path mBlade = new Path();
+        private static final float[][] STONES = {  // ash and stones of the mound: x, y (from the base), r, shade
+                {-150, -6, 15, 0.55f}, {-120, -22, 13, 0.7f}, {-92, -8, 17, 0.5f}, {-70, -34, 12, 0.8f},
+                {-44, -18, 16, 0.62f}, {-18, -44, 13, 0.75f}, {10, -24, 18, 0.55f}, {36, -46, 12, 0.85f},
+                {58, -14, 16, 0.6f}, {84, -32, 14, 0.72f}, {110, -10, 15, 0.52f}, {134, -24, 12, 0.66f},
+                {158, -6, 13, 0.58f}, {-136, -30, 9, 0.9f}, {-30, -56, 10, 0.95f}, {70, -52, 9, 0.9f},
+                {-176, -4, 10, 0.5f}, {176, -4, 11, 0.5f}};
+        private static final float[][] BONES = {  // x, y, length, angle
+                {-104, -30, 52, -14}, {96, -38, 46, 22}};
+
+        /**
+         * A bonfire: a coiled sword thrust into a mound of ash, stones and bones. Unlit: cold greys. Lit: flames
+         * around the blade, a warm glow and rising embers. Our own drawing, centred on the page.
+         */
+        private void drawBonfire(Canvas c, long now, boolean lit) {
+            final float cx = W / 2f, base = 700f;
+            final double t = now / 1000.0;
+            if (lit) {  // warm light on the ground and in the air
+                float flick = 0.92f + 0.08f * (float) Math.sin(t * 7.1) * (float) Math.sin(t * 3.3 + 1);
+                mFill.setShader(new RadialGradient(cx, base - 80, 420 * flick, new int[] {0x66E0762A, 0x22B04A18,
+                        0x00000000}, new float[] {0f, 0.45f, 1f}, Shader.TileMode.CLAMP));
+                c.drawCircle(cx, base - 80, 420 * flick, mFill);
+                mFill.setShader(null);
+            }
+            // The sword, behind the front of the mound: blade into the ash, slightly leaning.
+            c.save();
+            c.rotate(-5f, cx, base - 30);
+            final float top = base - 320, bottom = base - 20;
+            mBlade.reset();
+            final int steps = 24;
+            for (int i = 0; i <= steps; i++) {  // left edge, twisted
+                float y = top + (bottom - top) * i / steps;
+                float wv = 13f - 4f * i / steps;
+                float x = cx - wv + 2.2f * (float) Math.sin((y - top) / 22f);
+                if (i == 0) mBlade.moveTo(x, y);
+                else mBlade.lineTo(x, y);
+            }
+            for (int i = steps; i >= 0; i--) {  // right edge
+                float y = top + (bottom - top) * i / steps;
+                float wv = 13f - 4f * i / steps;
+                mBlade.lineTo(cx + wv + 2.2f * (float) Math.sin((y - top) / 22f + (float) Math.PI), y);
+            }
+            mBlade.close();
+            int b0 = lit ? 0xFF8A6A50 : 0xFF57524C, b1 = lit ? 0xFF3A2A20 : 0xFF2C2926;
+            mFill.setShader(new LinearGradient(cx - 14, 0, cx + 14, 0, new int[] {b1, b0, b1}, null, Shader.TileMode.CLAMP));
+            c.drawPath(mBlade, mFill);
             mFill.setShader(null);
-            mFill.setColor(0xFF1E1914);
-            c.drawOval(new RectF(cx - 150, base - 18, cx + 150, base + 30), mFill);
-            // Three tongues of flame, swaying out of step.
-            int[][] cols = {{0xFFB3401A, 0x00B3401A}, {0xFFE8822C, 0x00E8822C}, {0xFFFFD27A, 0x00FFD27A}};
-            float[] hs = {250, 190, 120}, ws = {95, 70, 42};
-            for (int i = 0; i < 3; i++) {
-                float sway = (float) Math.sin(t * (2.1 + i * 0.7) + i) * (10 - i * 2);
-                float h = hs[i] * (1f + 0.06f * (float) Math.sin(t * (3.3 + i) + i * 2));
-                mPath.reset();
-                mPath.moveTo(cx - ws[i], base);
-                mPath.cubicTo(cx - ws[i] * 1.1f, base - h * 0.45f, cx + sway - ws[i] * 0.2f, base - h * 0.7f, cx + sway, base - h);
-                mPath.cubicTo(cx + sway + ws[i] * 0.2f, base - h * 0.7f, cx + ws[i] * 1.1f, base - h * 0.45f, cx + ws[i], base);
-                mPath.close();
-                mFill.setShader(new LinearGradient(0, base, 0, base - h, cols[i][0], cols[i][1], Shader.TileMode.CLAMP));
-                c.drawPath(mPath, mFill);
+            // The twist: short highlights across the blade.
+            mStroke.setStrokeWidth(2.2f);
+            mStroke.setColor(lit ? 0x90FFC98A : 0x50A8A29A);
+            for (float y = top + 14; y < bottom - 10; y += 26) {
+                float x = cx + 2.2f * (float) Math.sin((y - top) / 22f);
+                c.drawLine(x - 9, y + 6, x + 9, y - 6, mStroke);
+            }
+            // Guard, grip and pommel.
+            int hilt = lit ? 0xFF4A3426 : 0xFF34302C;
+            mFill.setColor(hilt);
+            c.drawRoundRect(new RectF(cx - 62, top - 14, cx + 62, top + 4), 6, 6, mFill);
+            mFill.setColor(lit ? 0xFF3A281C : 0xFF2A2622);
+            c.drawRoundRect(new RectF(cx - 9, top - 92, cx + 9, top - 12), 4, 4, mFill);
+            mStroke.setStrokeWidth(2f);
+            mStroke.setColor(lit ? 0x70000000 : 0x60000000);
+            for (float y = top - 86; y < top - 16; y += 10) c.drawLine(cx - 9, y, cx + 9, y + 5, mStroke);
+            mFill.setColor(hilt);
+            c.drawCircle(cx, top - 102, 14, mFill);
+            c.restore();
+            if (lit) drawFire(c, cx, base, t);
+            // The mound of ash.
+            mPath.reset();
+            mPath.moveTo(cx - 200, base);
+            mPath.cubicTo(cx - 170, base - 48, cx - 80, base - 78, cx, base - 74);
+            mPath.cubicTo(cx + 80, base - 78, cx + 170, base - 48, cx + 200, base);
+            mPath.cubicTo(cx + 120, base + 18, cx - 120, base + 18, cx - 200, base);
+            mPath.close();
+            mFill.setShader(new LinearGradient(0, base - 78, 0, base + 16, lit ? new int[] {0xFF4A3A30, 0xFF1C1612}
+                    : new int[] {0xFF3A3734, 0xFF151413}, null, Shader.TileMode.CLAMP));
+            c.drawPath(mPath, mFill);
+            mFill.setShader(null);
+            for (float[] st : STONES) {
+                int g = Math.round(st[3] * (lit ? 92 : 78));
+                int col = lit ? (0xFF000000 | Math.min(255, g + 26) << 16 | (g + 6) << 8 | Math.max(0, g - 12))
+                        : (0xFF000000 | g << 16 | g << 8 | g);
+                mFill.setColor(col);
+                c.drawOval(new RectF(cx + st[0] - st[2], base + st[1] - st[2] * 0.62f, cx + st[0] + st[2],
+                        base + st[1] + st[2] * 0.62f), mFill);
+            }
+            mFill.setColor(lit ? 0xC0A08C74 : 0xA0706A62);
+            for (float[] bo : BONES) {
+                c.save();
+                c.rotate(bo[3], cx + bo[0], base + bo[1]);
+                c.drawRoundRect(new RectF(cx + bo[0] - bo[2] / 2, base + bo[1] - 3, cx + bo[0] + bo[2] / 2,
+                        base + bo[1] + 3), 3, 3, mFill);
+                c.drawCircle(cx + bo[0] - bo[2] / 2, base + bo[1], 4.5f, mFill);
+                c.drawCircle(cx + bo[0] + bo[2] / 2, base + bo[1], 4.5f, mFill);
+                c.restore();
+            }
+            if (lit) {  // embers in the ash glow
+                for (int i = 0; i < STONES.length; i += 3) {
+                    float a = 0.35f + 0.35f * (float) Math.sin(t * (2.0 + i * 0.37) + i);
+                    mFill.setColor((Math.round(a * 200) << 24) | 0xFF7A2A);
+                    c.drawCircle(cx + STONES[i][0] * 0.8f, base + STONES[i][1] - 6, 4f, mFill);
+                }
+            }
+        }
+
+        // Tongues of the fire: x offset, height, half width, seed (each sways on its own).
+        private static final float[][] TONGUES = {{-58, 150, 34, 0}, {-30, 230, 40, 1}, {-6, 300, 46, 2},
+                {20, 255, 42, 3}, {46, 190, 36, 4}, {70, 130, 28, 5}, {-80, 100, 24, 6}};
+        // Layers from the outside in: colour at the base, height and width factors.
+        private static final int[] FIRE_COLOURS = {0xF09A2A14, 0xF0D9601F, 0xF0FFA640, 0xE8FFE3A0};
+        private static final float[] FIRE_H = {1f, 0.8f, 0.58f, 0.34f}, FIRE_W = {1f, 0.78f, 0.55f, 0.32f};
+
+        /** Flames of several tongues and layers around the blade, and embers drifting up. */
+        private void drawFire(Canvas c, float cx, float base, double t) {
+            final float yb = base - 36;
+            for (int li = 0; li < FIRE_COLOURS.length; li++) {
+                final float spread = li == 0 ? 0.9f : (float) Math.pow(0.75, li);
+                for (float[] tg : TONGUES) {
+                    final float seed = tg[3];
+                    float h = tg[1] * FIRE_H[li] * (1f + 0.12f * (float) Math.sin(t * (3.1 + seed * 0.43) + seed * 1.7));
+                    float w = tg[2] * FIRE_W[li] * (1f + 0.08f * (float) Math.sin(t * 2.3 + seed));
+                    float sway = (float) Math.sin(t * (1.9 + seed * 0.31) + seed) * (10 + (seed % 3) * 4) * FIRE_H[li];
+                    float x0 = cx + tg[0] * spread;
+                    mPath.reset();
+                    mPath.moveTo(x0 - w, yb);
+                    mPath.cubicTo(x0 - w * 1.1f, yb - h * 0.38f, x0 + sway * 0.4f - w * 0.45f, yb - h * 0.7f, x0 + sway, yb - h);
+                    mPath.cubicTo(x0 + sway * 0.4f + w * 0.45f, yb - h * 0.7f, x0 + w * 1.1f, yb - h * 0.38f, x0 + w, yb);
+                    mPath.close();
+                    mFill.setShader(new LinearGradient(0, yb, 0, yb - h, FIRE_COLOURS[li], FIRE_COLOURS[li] & 0x00FFFFFF,
+                            Shader.TileMode.CLAMP));
+                    c.drawPath(mPath, mFill);
+                }
             }
             mFill.setShader(null);
-            // A sword thrust into the embers: a plain blade and hilt (our own drawing).
-            mFill.setColor(0xFF3A342D);
-            c.drawRect(cx - 7, base - 300, cx + 7, base + 6, mFill);
-            mFill.setColor(0xFF2A2520);
-            c.drawRect(cx - 46, base - 300, cx + 46, base - 286, mFill);
-            c.drawRect(cx - 9, base - 360, cx + 9, base - 300, mFill);
-            text(c, Strings.t("cmp_waiting"), cx, 790, 38, DIM, Paint.Align.CENTER, false, 0.04f);
+            // Embers: each rises, sways and fades over its own cycle.
+            for (int i = 0; i < 18; i++) {
+                double period = 2.0 + (i % 5) * 0.41;
+                double ph = ((t + i * 0.53) % period) / period;
+                float y = base - 90 - (float) ph * 440;
+                float x = cx + (float) Math.sin(i * 12.9898) * 90 + (float) Math.sin(t * 1.7 + i) * 26 * (float) ph;
+                float a = (float) (ph < 0.12 ? ph / 0.12 : 1 - (ph - 0.12) / 0.88);
+                mFill.setColor((Math.round(a * 230) << 24) | (i % 3 == 0 ? 0xFFD890 : 0xFF7A32));
+                c.drawCircle(x, y, i % 4 == 0 ? 3.2f : 2.2f, mFill);
+            }
         }
 
         private void drawButton(Canvas c, RectF r, String label, boolean pressed) {
@@ -940,6 +1087,7 @@ final class Companion {
         @Override
         public boolean onTouchEvent(MotionEvent e) {
             if (MODE_BLACK.equals(mMode)) return true;  // kept black: touches do nothing
+            if (mView != VIEW_PLAY && !mSleeping) return true;  // title / loading: nothing to press
             if (mSleeping) {
                 if (e.getActionMasked() == MotionEvent.ACTION_UP) {
                     mSleeping = false;  // a tap wakes the page

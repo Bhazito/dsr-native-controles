@@ -1,49 +1,66 @@
-// Hiding the game's HUD (see hud_hide.h).
+// The game's HUD and screens for the second screen (see hud_hide.h).
 //
-// The HUD is a set of menu dialogs (FrpgMenuDlg* classes): FrpgMenuDlgPCGauge (HP / stamina gauges and the
-// humanity counter), FrpgMenuDlgFEGetSoul (the souls counter), FrpgMenuDlgFEPlayerState (the equipped item slots)
-// and FrpgMenuDlgFECondition (status build-up bars). Every dialog class shares the base dialog's draw method at
-// vtable slot 19 (1.0.0: main+0x9a6260; it returns at once when the dialog's "shown" byte +0xdc is clear) and has
-// an empty method (a lone `ret`, main+0x9ab690) at slot 25. Hiding a dialog = its vtable's slot 19 pointing at the
-// empty method; showing = the draw method again. The vtables are in the writable data segment: a pointer store,
-// no code patch, reversible at any time. Its update (slot 17) still runs, so nothing in the game's state changes.
+// How the HUD is built (1.0.0 addresses; everything is found by code at run time):
+//   The HUD is one menu dialog, FrpgMenuDlgPCGauge (layout "F20-00"), created by name like every dialog. Its
+//   layout holds the HP / stamina gauge pieces as objects (bar_0_hp ... HP_endbar, SP_startbar, bar_BG_0 ...) and
+//   child dialogs for the rest: "F20-02" FEPlayerState (the humanity counter: ring_BG, humanNum_00-19,
+//   icon_stone), "soul_param" FEGetSoul (souls), "F20-00_magic/_item/_arms_l/_arms_r/_arrow_l/_arrow_r"
+//   FeShortcut (equipped slots), "F20_state_abnormal" FECondition (status build-up), and also the boss and enemy
+//   gauges, the lock-on cursor, the area name and messages. So hiding the PCGauge dialog hides everything (the
+//   first version did that); the pieces are hidden one by one instead.
+//   A dialog keeps its children in an array at +0x18 (count at +0x20); a child's name is the UTF-16 string at
+//   **(child + 0x30) (main+0x9aa920 looks children up by it). Every dialog and layout object draws through vtable
+//   slot 19 (dialogs main+0x9a6260, objects main+0x9ac4c4; a parent calls child->vtable[19](child, parent)).
+//   A piece is hidden by pointing that one object at a copy of its vtable whose slot 19 is an empty function
+//   (`ret`), and shown by pointing it back. The classes' own vtables are never changed, so boss / enemy gauges
+//   that use the same gauge classes are not affected. Updates still run: nothing in the game's state changes.
 //
-// The vtables are found by code, so every build works: each class registers its name with the game's type system
-// (adrp / add of the "\0FrpgMenuDlg...\0" string), just after loading its type object's vtable through the GOT
-// (adrp x8 / ldr x8, [x8, #...]); the type's slot 15 creates the dialog, and the dialog's own vtable is the GOT
-// pointer that the create function (or the constructor it calls) stores into the new object. A candidate is only
-// taken when its slot 19 is the draw method every dialog shares and its slot 25 is a `ret`.
+// Finding the live HUD and the screen in use: a dialog's slot 17 is its per-frame update (s0 = frame time). For
+// FrpgMenuDlgPCGauge, FrpgMenuDlgNowLoading (loading screens) and FrpgMenuDlgTitle (title screen), slot 17 in the
+// class vtable is pointed at a small generated stub that records `this` and counts the call, then jumps to the
+// original update (x16 / x17 only, the call scratch registers). The counters tell which of them is running.
+//
+// Finding the vtables: each class registers its name with the game's type system (adrp / add of the
+// "\0FrpgMenuDlg...\0" string) just after loading its type object's vtable through the GOT; the type's slot 15
+// creates the dialog, and the dialog's own vtable is the GOT pointer the create function (or a constructor it
+// calls) stores into the new object; taken only when its slot 19 is the draw method dialogs share and its slot 25
+// a `ret`.
 #include "runtime/hud_hide.h"
 
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <map>
+#include <mutex>
+#include <string>
 #include <vector>
 
 #include "common/log.h"
+#include "hle/os/heap.h"
 #include "loader/nso.h"
 
 namespace dsr {
 namespace hud {
 namespace {
 constexpr const char* kTag = "hud";
-constexpr int kDrawSlot = 19, kEmptySlot = 25, kCreateSlot = 15;
+constexpr int kUpdateSlot = 17, kDrawSlot = 19, kEmptySlot = 25, kCreateSlot = 15;
 constexpr uint32_t kRet = 0xD65F03C0;
 
-struct Dialog {
-    const char* name;
-    int level;  // hidden from this level up
-    uint64_t* slot = nullptr;  // the vtable's draw slot
+// What one call of a dialog's update leaves behind (written by guest code through the stub).
+struct Probe {
+    volatile uint64_t self;
+    volatile uint64_t count;
 };
-Dialog g_dialogs[] = {
-    {"FrpgMenuDlgPCGauge", kCompanion},
-    {"FrpgMenuDlgFEGetSoul", kCompanion},
-    {"FrpgMenuDlgFEPlayerState", kAll},
-    {"FrpgMenuDlgFECondition", kAll},
-};
-uint64_t g_draw = 0, g_empty = 0;  // the shared draw method and the empty method (absolute)
+enum { kProbeGauge, kProbeLoading, kProbeTitle, kProbes };
+const char* const kProbeClass[kProbes] = {"FrpgMenuDlgPCGauge", "FrpgMenuDlgNowLoading", "FrpgMenuDlgTitle"};
+Probe g_probe[kProbes];
+
+uint64_t g_draw = 0;  // the dialogs' shared draw method
+uint64_t g_ret = 0;   // our own `ret`, for vtable copies
 std::atomic<int> g_level{kShown};
-bool g_ready = false;
 
 struct Image {
     uintptr_t base;
@@ -65,7 +82,7 @@ bool IsAdrp(uint32_t w) { return (w & 0x9F000000) == 0x90000000; }
 // GOT loads "adrp xN, page / ldr xN, [xN, #imm]" in [lo, hi): the loaded pointers, in code order.
 std::vector<uint64_t> GotLoads(const Image& im, uint64_t lo, uint64_t hi) {
     std::vector<uint64_t> out;
-    int64_t page[32];
+    int64_t page[32] = {};
     bool have[32] = {};
     for (uint64_t pc = lo; pc < hi && im.InText(pc); pc += 4) {
         const uint32_t w = im.Insn(pc);
@@ -84,32 +101,201 @@ std::vector<uint64_t> GotLoads(const Image& im, uint64_t lo, uint64_t hi) {
     return out;
 }
 
-// A dialog vtable: slot 19 is the shared draw method (once known) and slot 25 a lone `ret`.
-bool LooksLikeVtable(const Image& im, uint64_t vt) {
-    if (!im.InData(vt) || !im.InData(vt + 0x10 + 8 * kEmptySlot)) return false;
-    const uint64_t draw = im.Ptr(vt + 0x10 + 8 * kDrawSlot), empty = im.Ptr(vt + 0x10 + 8 * kEmptySlot);
+uint64_t Slot(uint64_t vt, int k) { return vt + 0x10 + 8 * uint64_t(k); }
+
+// A dialog vtable: slot 25 is a lone `ret`, and (unless `own_draw`) slot 19 is the draw method dialogs share.
+bool LooksLikeVtable(const Image& im, uint64_t vt, bool own_draw) {
+    if (!im.InData(vt) || !im.InData(Slot(vt, kEmptySlot))) return false;
+    const uint64_t draw = im.Ptr(Slot(vt, kDrawSlot)), empty = im.Ptr(Slot(vt, kEmptySlot));
     if (!im.InText(draw) || !im.InText(empty) || im.Insn(empty) != kRet) return false;
-    return g_draw == 0 || draw == g_draw || draw == g_empty;
+    return own_draw || g_draw == 0 || draw == g_draw;
 }
 
-// The dialog's vtable stored by its create function (or by a constructor it calls).
-uint64_t FindVtable(const Image& im, uint64_t create) {
-    for (uint64_t v : GotLoads(im, create, create + 4 * 200))
-        if (LooksLikeVtable(im, v)) return v;
+// Vtables stored into an object in one function (from `fn` to its first `ret`): "adrp xA / ldr xA, [xA, #got] /
+// ... / add xA, xA, #0x10 / str xA, [xB]". In code order: a constructor stores its base class's vtable first and
+// its own last.
+std::vector<uint64_t> VtableStores(const Image& im, uint64_t fn, int max_insns) {
+    std::vector<uint64_t> out;
+    int64_t page[32] = {};
+    bool have[32] = {};
+    uint64_t loaded[32] = {};
+    bool plus16[32] = {};
+    for (uint64_t pc = fn; pc < fn + 4 * uint64_t(max_insns) && im.InText(pc); pc += 4) {
+        const uint32_t w = im.Insn(pc);
+        if (w == kRet) break;
+        if (IsAdrp(w)) {
+            page[w & 31] = AdrpPage(pc, w);
+            have[w & 31] = true;
+            loaded[w & 31] = 0;
+        } else if ((w & 0xFFC00000) == 0xF9400000) {  // ldr xt, [xn, #imm*8]
+            const int rn = (w >> 5) & 31, rt = w & 31;
+            if (rn < 31 && have[rn]) {
+                const uint64_t slot = uint64_t(page[rn]) + ((w >> 10) & 0xFFF) * 8;
+                loaded[rt] = im.InData(slot) ? im.Ptr(slot) : 0;
+                plus16[rt] = false;
+                have[rn] = false;
+            }
+        } else if ((w & 0xFFC00000) == 0x91000000 && ((w >> 10) & 0xFFF) == 0x10 && ((w >> 5) & 31) == (w & 31)) {
+            plus16[w & 31] = loaded[w & 31] != 0;  // add xA, xA, #0x10
+        } else if ((w & 0xFFC003E0) == 0xF9000000 || (w & 0xFFC00000) == 0xF9000000) {  // str xt, [xn, #imm]
+            const int rt = w & 31;
+            if (((w >> 10) & 0xFFF) == 0 && plus16[rt]) out.push_back(loaded[rt]);
+        }
+    }
+    return out;
+}
+
+// The dialog's own vtable: the last vtable its create function stores, or else the last one stored by the first
+// function it calls that stores one (its constructor).
+uint64_t FindVtable(const Image& im, uint64_t create, bool own_draw) {
+    uint64_t found = 0;
+    for (uint64_t v : VtableStores(im, create, 200))
+        if (LooksLikeVtable(im, v, own_draw)) found = v;
+    if (found) return found;
     int calls = 0;
     for (uint64_t pc = create; pc < create + 4 * 200 && calls < 12 && im.InText(pc); pc += 4) {
         const uint32_t w = im.Insn(pc);
+        if (w == kRet) break;
         if ((w & 0xFC000000) != 0x94000000) continue;  // bl
         int64_t imm = int64_t(w & 0x03FFFFFF);
         if (imm & (1 << 25)) imm -= (1 << 26);
         const uint64_t target = pc + uint64_t(imm * 4);
         calls++;
         if (!im.InText(target)) continue;
-        for (uint64_t v : GotLoads(im, target, target + 4 * 48))
-            if (LooksLikeVtable(im, v)) return v;
+        for (uint64_t v : VtableStores(im, target, 64))
+            if (LooksLikeVtable(im, v, own_draw)) found = v;
+        if (found) return found;
     }
     return 0;
 }
+
+// Executable page for the update stubs and our `ret`.
+uint32_t* g_code = nullptr;
+size_t g_code_used = 0;  // in 32-bit words
+constexpr size_t kCodeWords = 1024;
+
+bool MakeCodePage() {
+    if (g_code) return true;
+    void* p = mmap(nullptr, kCodeWords * 4, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return false;
+    g_code = static_cast<uint32_t*>(p);
+    g_code[0] = kRet;
+    g_code_used = 4;  // keep the stubs 16-byte aligned
+    return true;
+}
+
+bool SealCodePage() {
+    __builtin___clear_cache(reinterpret_cast<char*>(g_code), reinterpret_cast<char*>(g_code + kCodeWords));
+    return mprotect(g_code, kCodeWords * 4, PROT_READ | PROT_EXEC) == 0;
+}
+
+// Stub: probe->self = x0; probe->count++; jump to `original`. 48 bytes.
+uint64_t MakeProbeStub(Probe* probe, uint64_t original) {
+    uint32_t* s = g_code + g_code_used;
+    s[0] = 0x58000110;  // ldr x16, #32        (probe)
+    s[1] = 0xF9000200;  // str x0, [x16]
+    s[2] = 0xF9400611;  // ldr x17, [x16, #8]
+    s[3] = 0x91000631;  // add x17, x17, #1
+    s[4] = 0xF9000611;  // str x17, [x16, #8]
+    s[5] = 0x580000B0;  // ldr x16, #20        (original)
+    s[6] = 0xD61F0200;  // br x16
+    s[7] = 0xD503201F;  // nop
+    const uint64_t lit[2] = {reinterpret_cast<uint64_t>(probe), original};
+    memcpy(s + 8, lit, sizeof lit);
+    g_code_used += 12;
+    return reinterpret_cast<uint64_t>(s);
+}
+
+// ---- hiding pieces of the live HUD ------------------------------------------------------------------------------
+
+// The level from which a child of the HUD dialog is hidden, by its name; 0 = never.
+int LevelFor(const std::string& n0) {
+    std::string n = n0;
+    if (n.rfind("Ins_", 0) == 0) n = n.substr(4);
+    while (!n.empty() && n[0] == ' ') n.erase(0, 1);
+    static const char* const kGauge[] = {"plate_hp1", "plate_hp", "bar_0_hp", "bar_1_hp", "bar_2_hp", "plate_sp",
+                                         "bar_0_sp", "bar_1_sp", "bar_2_sp", "HP icon", "SP icon", "HP_endbar",
+                                         "SP_endbar", "HP_startbar", "SP_startbar", "bar_BG_0", "bar_BG_1",
+                                         "bar_start", "bar_start1", "F20-02", "soul_param"};
+    for (const char* g : kGauge)
+        if (n == g) return kCompanion;
+    static const char* const kRest[] = {"F20-00_", "text_magic_name", "text_item_name", "F20_state_abnormal",
+                                        "icon_state", "icon_broke_"};
+    for (const char* g : kRest)
+        if (n.rfind(g, 0) == 0) return kAll;
+    return 0;
+}
+
+bool InHeap(uint64_t p) { return p && hle::os::GuestHeapContains(reinterpret_cast<void*>(p)); }
+
+uint64_t g_image_lo = 0, g_image_hi = 0;  // the game image (its strings can live there too)
+bool Readable(uint64_t p) { return InHeap(p) || (p >= g_image_lo && p + 8 <= g_image_hi); }
+
+// The UTF-16 name as ASCII ('?' for anything else).
+std::string ChildName(uint64_t child) {
+    const uint64_t np = *reinterpret_cast<const uint64_t*>(child + 0x30);
+    if (!Readable(np)) return {};
+    const uint64_t sp = *reinterpret_cast<const uint64_t*>(np);
+    if (!Readable(sp)) return {};
+    const char16_t* s = reinterpret_cast<const char16_t*>(sp);
+    std::string out;
+    for (int i = 0; i < 64 && s[i]; i++) out.push_back(s[i] < 128 ? char(s[i]) : '?');
+    return out;
+}
+
+std::map<uint64_t, uint64_t> g_clone_of;  // original vtable address point -> copy with an empty draw slot
+std::map<uint64_t, uint64_t> g_orig_of;   // copy -> original
+
+uint64_t CloneOf(uint64_t vptr) {
+    auto it = g_clone_of.find(vptr);
+    if (it != g_clone_of.end()) return it->second;
+    constexpr size_t kSlots = 72;  // more than any dialog or object vtable uses
+    auto* copy = new uint64_t[2 + kSlots];
+    memcpy(copy, reinterpret_cast<const void*>(vptr - 0x10), sizeof(uint64_t) * (2 + kSlots));
+    copy[2 + kDrawSlot] = g_ret;
+    const uint64_t point = reinterpret_cast<uint64_t>(copy + 2);
+    g_clone_of[vptr] = point;
+    g_orig_of[point] = vptr;
+    return point;
+}
+
+uint64_t g_hud = 0;          // the HUD dialog the level was applied to
+int g_applied = kShown;
+uint64_t g_seen_count = 0;   // its update count when last looked at
+
+void Apply(uint64_t hud, int level) {
+    const int32_t count = *reinterpret_cast<const int32_t*>(hud + 0x20);
+    const uint64_t arr = *reinterpret_cast<const uint64_t*>(hud + 0x18);
+    if (count <= 0 || count > 1024 || !InHeap(arr)) {
+        LOGW(kTag, "game HUD: its pieces were not found (%d)", int(count));
+        return;
+    }
+    int hidden = 0, known = 0;
+    for (int i = 0; i < count; i++) {
+        const uint64_t c = reinterpret_cast<const uint64_t*>(arr)[i];
+        if (!InHeap(c)) continue;
+        const int from = LevelFor(ChildName(c));
+        if (!from) continue;
+        known++;
+        uint64_t* vp = reinterpret_cast<uint64_t*>(c);
+        const uint64_t cur = __atomic_load_n(vp, __ATOMIC_ACQUIRE);
+        const auto orig_it = g_orig_of.find(cur);
+        const uint64_t orig = orig_it != g_orig_of.end() ? orig_it->second : cur;
+        const uint64_t want = level >= from ? CloneOf(orig) : orig;
+        if (want != cur) __atomic_store_n(vp, want, __ATOMIC_RELEASE);
+        if (level >= from) hidden++;
+    }
+    LOGI(kTag, "game HUD: %s (%d of %d known pieces hidden, %d children)",
+         level >= kAll ? "hidden" : level >= kCompanion ? "gauges, humanity and souls hidden" : "shown", hidden,
+         known, int(count));
+}
+
+// ---- phases -----------------------------------------------------------------------------------------------------
+std::mutex g_phase_mutex;
+uint64_t g_last_count[kProbes];
+std::chrono::steady_clock::time_point g_last_change[kProbes];
+int g_phase = kOther;
+bool g_ready = false;
 }  // namespace
 
 void Init(uintptr_t base, const loader::NsoImage& nso) {
@@ -117,20 +303,21 @@ void Init(uintptr_t base, const loader::NsoImage& nso) {
              base + nso.text.mem_offset, base + nso.text.mem_offset + nso.text.size,
              base + nso.rodata.mem_offset, base + nso.rodata.mem_offset + nso.rodata.size,
              base + nso.data.mem_offset, base + nso.data.mem_offset + nso.data.size};
+    g_image_lo = base;
+    g_image_hi = base + nso.image_size();
     // 1. The class names in .rodata.
-    std::map<uint64_t, Dialog*> by_string;
-    for (Dialog& d : g_dialogs) {
+    std::map<uint64_t, int> by_string;
+    for (int k = 0; k < kProbes; k++) {
         std::string needle(1, '\0');
-        needle += d.name;
+        needle += kProbeClass[k];
         needle.push_back('\0');
-        const char* lo = reinterpret_cast<const char*>(im.ro_lo);
-        const size_t len = size_t(im.ro_hi - im.ro_lo);
-        const void* hit = memmem(lo, len, needle.data(), needle.size());
-        if (hit) by_string[uint64_t(reinterpret_cast<uintptr_t>(hit)) + 1] = &d;
-        else LOGW(kTag, "HUD hiding: %s not found", d.name);
+        const void* hit = memmem(reinterpret_cast<const void*>(im.ro_lo), size_t(im.ro_hi - im.ro_lo), needle.data(),
+                                 needle.size());
+        if (hit) by_string[uint64_t(reinterpret_cast<uintptr_t>(hit)) + 1] = k;
+        else LOGW(kTag, "%s not found", kProbeClass[k]);
     }
-    // 2. One pass over .text for "adrp / add" pairs that address one of them: the type registrations.
-    std::map<Dialog*, uint64_t> reg;
+    // 2. One pass over .text for "adrp / add" pairs addressing one of them: the type registrations.
+    std::map<int, uint64_t> reg;
     for (uint64_t pc = im.text_lo; pc + 4 < im.text_hi; pc += 4) {
         const uint32_t w = im.Insn(pc);
         if (!IsAdrp(w)) continue;
@@ -146,49 +333,92 @@ void Init(uintptr_t base, const loader::NsoImage& nso) {
             break;
         }
     }
-    // 3. Type object -> create -> vtable. The PC gauge first: its draw slot becomes the reference.
-    int found = 0;
-    for (Dialog& d : g_dialogs) {
-        auto it = reg.find(&d);
-        if (it == reg.end()) {
-            LOGW(kTag, "HUD hiding: %s's registration not found", d.name);
+    // 3. Type object -> create -> vtable (PCGauge first: its draw slot is the reference); then the update stubs.
+    std::vector<uint64_t> vts(kProbes, 0);
+    for (int k = 0; k < kProbes; k++) {
+        auto it = reg.find(k);
+        if (it != reg.end())
+            for (uint64_t type_vt : GotLoads(im, it->second - 4 * 16, it->second)) {
+                const uint64_t create = im.Ptr(type_vt + 0x10 + 8 * kCreateSlot);
+                if (!im.InData(type_vt) || !im.InText(create)) continue;
+                vts[k] = FindVtable(im, create, k == kProbeTitle);  // the title draws itself
+                if (vts[k]) break;
+            }
+        if (!vts[k]) {
+            LOGW(kTag, "%s's vtable not found", kProbeClass[k]);
             continue;
         }
-        uint64_t vt = 0;
-        for (uint64_t type_vt : GotLoads(im, it->second - 4 * 16, it->second)) {
-            const uint64_t create = im.Ptr(type_vt + 0x10 + 8 * kCreateSlot);
-            if (!im.InData(type_vt) || !im.InText(create)) continue;
-            vt = FindVtable(im, create);
-            if (vt) break;
-        }
-        if (!vt) {
-            LOGW(kTag, "HUD hiding: %s's vtable not found", d.name);
-            continue;
-        }
-        if (!g_draw) {
-            g_draw = im.Ptr(vt + 0x10 + 8 * kDrawSlot);
-            g_empty = im.Ptr(vt + 0x10 + 8 * kEmptySlot);
-        }
-        d.slot = reinterpret_cast<uint64_t*>(vt + 0x10 + 8 * kDrawSlot);
-        found++;
-        LOGI(kTag, "HUD hiding: %s vtable main+0x%llx", d.name, (unsigned long long)(vt - base));
+        if (!g_draw) g_draw = im.Ptr(Slot(vts[k], kDrawSlot));
     }
-    g_ready = found > 0;
-    if (g_ready)
-        LOGI(kTag, "HUD hiding ready (%d of 4 dialogs; draw main+0x%llx, empty main+0x%llx)", found,
-             (unsigned long long)(g_draw - base), (unsigned long long)(g_empty - base));
-    SetLevel(g_level.load());
+    if (!vts[kProbeGauge]) return;  // nothing to do without the HUD
+    if (!MakeCodePage()) {
+        LOGW(kTag, "no code page for the HUD probes");
+        return;
+    }
+    g_ret = reinterpret_cast<uint64_t>(g_code);
+    uint64_t stubs[kProbes] = {};
+    for (int k = 0; k < kProbes; k++) {
+        if (!vts[k]) continue;
+        const uint64_t update = im.Ptr(Slot(vts[k], kUpdateSlot));
+        if (im.InText(update)) stubs[k] = MakeProbeStub(&g_probe[k], update);
+    }
+    if (!SealCodePage()) {  // the vtables are not touched yet: nothing to undo
+        LOGW(kTag, "could not make the HUD probes executable");
+        return;
+    }
+    int found = 0;
+    for (int k = 0; k < kProbes; k++) {
+        if (!stubs[k]) continue;
+        __atomic_store_n(reinterpret_cast<uint64_t*>(Slot(vts[k], kUpdateSlot)), stubs[k], __ATOMIC_RELEASE);
+        found++;
+        LOGI(kTag, "%s: vtable main+0x%llx, update probed", kProbeClass[k], (unsigned long long)(vts[k] - base));
+    }
+    g_ready = stubs[kProbeGauge] != 0;
+    LOGI(kTag, "HUD and screen probes ready (%d of %d)", found, int(kProbes));
 }
 
-void SetLevel(int level) {
-    const int old = g_level.exchange(level);
+void SetLevel(int level) { g_level.store(level, std::memory_order_relaxed); }
+
+void Tick() {
     if (!g_ready) return;
-    for (Dialog& d : g_dialogs) {
-        if (!d.slot) continue;
-        const uint64_t want = level >= d.level ? g_empty : g_draw;
-        __atomic_store_n(d.slot, want, __ATOMIC_RELEASE);
+    const uint64_t hud = g_probe[kProbeGauge].self, count = g_probe[kProbeGauge].count;
+    if (!InHeap(hud)) return;
+    const int level = g_level.load(std::memory_order_relaxed);
+    if (hud != g_hud) {  // a new HUD (a game loaded): the old one and its children are gone
+        g_hud = hud;
+        g_applied = kShown;
+        g_seen_count = count;
+        return;
     }
-    if (old != level) LOGI(kTag, "game HUD: %s", level >= kAll ? "hidden" : level >= kCompanion ? "gauges and souls hidden" : "shown");
+    // Applied while the HUD updates (it exists and is set up), on each change of level.
+    if (level != g_applied && count != g_seen_count) {
+        Apply(hud, level);
+        g_applied = level;
+    }
+    g_seen_count = count;
+}
+
+int CurrentPhase() {
+    std::lock_guard<std::mutex> lk(g_phase_mutex);
+    if (!g_ready) return kPlaying;  // without probes: the page decides from the player data alone
+    const auto now = std::chrono::steady_clock::now();
+    bool active[kProbes];
+    for (int k = 0; k < kProbes; k++) {
+        const uint64_t c = g_probe[k].count;
+        if (c != g_last_count[k]) {
+            g_last_count[k] = c;
+            g_last_change[k] = now;
+        }
+        active[k] = c != 0 && now - g_last_change[k] < std::chrono::milliseconds(400);
+    }
+    const int before = g_phase;
+    if (active[kProbeLoading]) g_phase = kLoading;
+    else if (active[kProbeTitle]) g_phase = kOther;
+    else if (active[kProbeGauge]) g_phase = kPlaying;
+    // Otherwise unchanged: menus or a pause can stop an update for a while.
+    if (g_phase != before)
+        LOGI(kTag, "screen: %s", g_phase == kLoading ? "loading" : g_phase == kPlaying ? "playing" : "title / other");
+    return g_phase;
 }
 
 }  // namespace hud

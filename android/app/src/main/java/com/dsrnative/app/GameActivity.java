@@ -630,7 +630,6 @@ public class GameActivity extends NativeActivity {
             w.setAttributes(lp);
         }
         hideSystemBars();
-        moveToGameScreen();
     }
 
     private static boolean uiGpuSetting() {
@@ -653,32 +652,6 @@ public class GameActivity extends NativeActivity {
             // no settings yet, or no storage access yet
         }
         return found;
-    }
-
-    // ---- dual-screen devices: the game on the other screen (settings.txt game_screen = other) -------------------
-    // Some devices (AYANEO Pocket DS, Retroid Dual Screen Add-on) start apps on the small screen. With game_screen =
-    // other the game moves to the other screen once, at the first start in this process; Companion then uses the
-    // screen it left. Experimental: how Android moves a running single-task activity varies by device.
-    private static boolean sMoved;
-
-    private void moveToGameScreen() {
-        if (sMoved || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
-        sMoved = true;
-        if (!"other".equals(startSetting("game_screen"))) return;
-        android.view.Display other = Companion.target(this);
-        if (other == null) {
-            android.util.Log.i("DSRNative", "game_screen = other: no other screen found, the game stays here");
-            return;
-        }
-        try {
-            android.app.ActivityOptions o = android.app.ActivityOptions.makeBasic();
-            o.setLaunchDisplayId(other.getDisplayId());
-            startActivity(new Intent(this, GameActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), o.toBundle());
-            android.util.Log.i("DSRNative", "game_screen = other: moving the game from display "
-                    + Companion.gameDisplay(this) + " to display " + other.getDisplayId() + " (" + other.getName() + ")");
-        } catch (Exception e) {
-            android.util.Log.w("DSRNative", "game_screen = other: could not move the game", e);
-        }
     }
 
     @Override

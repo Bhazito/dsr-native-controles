@@ -1578,6 +1578,9 @@ jint JNICALL MenuStatus(JNIEnv* env, jclass, jintArray out) {
 
 // Second screen: hide the game's HUD (0 shown, 1 gauges and souls, 2 all; runtime/hud_hide.h).
 void JNICALL MenuSetHudLevel(JNIEnv*, jclass, jint level) { dsr::hud::SetLevel(level); }
+
+// Second screen: what the game shows (0 title / other, 1 loading screen, 2 playing; runtime/hud_hide.h).
+jint JNICALL MenuPhase(JNIEnv*, jclass) { return g_game_started ? dsr::hud::CurrentPhase() : 0; }
 // 1: the GPU samples BC textures itself, 0: it does not (converted on the CPU), -1: not known yet.
 jint JNICALL MenuGpuHasBc(JNIEnv*, jclass) { return jint(dsr::GpuHasBc()); }
 jstring JNICALL MenuBuildId(JNIEnv* env, jclass) { return env->NewStringUTF(DSR_BUILD_ID); }
@@ -1704,6 +1707,7 @@ void StartSettingsMenu(android_app* app, const std::string& base, const dsr::Run
         {const_cast<char*>("nativeFrameAspect"), const_cast<char*>("()F"), reinterpret_cast<void*>(&MenuFrameAspect)},
         {const_cast<char*>("nativeStatus"), const_cast<char*>("([I)I"), reinterpret_cast<void*>(&MenuStatus)},
         {const_cast<char*>("nativeSetHudLevel"), const_cast<char*>("(I)V"), reinterpret_cast<void*>(&MenuSetHudLevel)},
+        {const_cast<char*>("nativePhase"), const_cast<char*>("()I"), reinterpret_cast<void*>(&MenuPhase)},
         {const_cast<char*>("nativeCheats"), const_cast<char*>("()[B"), reinterpret_cast<void*>(&CheatList)},
         {const_cast<char*>("nativeCheatSet"), const_cast<char*>("(IZ)Z"), reinterpret_cast<void*>(&CheatSet)},
         {const_cast<char*>("nativeCheatAdd"), const_cast<char*>("([B)[B"), reinterpret_cast<void*>(&CheatAdd)},
