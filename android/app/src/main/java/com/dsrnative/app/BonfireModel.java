@@ -591,9 +591,9 @@ final class BonfireModel {
                         float g = tg * (q0 * lg[a] + q1 * lg[b] + q2 * lg[c]);
                         float bb = tb * (q0 * lb[a] + q1 * lb[b] + q2 * lb[c]);
                         if (m.sword && lit) {  // the ember glow in the sword's own texture
-                            r += tr * tr * 1.08f;
-                            g += tg * tg * 0.45f;
-                            bb += tb * tb * 0.135f;
+                            r += tr * tr * 0.28f;
+                            g += tg * tg * 0.12f;
+                            bb += tb * tb * 0.035f;
                         }
                         int o = pi * 3;
                         if (m.blend) {

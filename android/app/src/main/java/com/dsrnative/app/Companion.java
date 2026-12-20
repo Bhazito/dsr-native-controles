@@ -337,7 +337,7 @@ final class Companion {
         static final int VIEW_UNLIT = 0, VIEW_LIT = 1, VIEW_PLAY = 2;
         private int mView = VIEW_UNLIT;
         private long mViewAt;  // when mView last changed (the numbers fade in)
-        private long mIgniteAt;  // when the bonfire started to light (title -> loading)
+        private final BonfireCycle mFire = new BonfireCycle();
         private boolean mInGame;
         private int mHp, mMaxHp = 1, mSp, mMaxSp = 1, mSouls, mHumanity, mEstus = -1, mEstusLevel = -1;
         private float mTrail;           // HP a moment ago: the pale part of the bar that follows damage
@@ -432,8 +432,7 @@ final class Companion {
             int view = phase == 1 ? VIEW_LIT : phase == 2 && inGame ? VIEW_PLAY
                     : phase == 2 && mView == VIEW_PLAY ? VIEW_PLAY : VIEW_UNLIT;
             if (view != mView) {
-                // Lit from the title screen: the fire catches. Otherwise (shown first while loading): already lit.
-                if (view == VIEW_LIT) mIgniteAt = mView == VIEW_UNLIT ? now : now - 60_000;
+                if (view != VIEW_PLAY) mFire.transition(now, view == VIEW_LIT, mView == VIEW_PLAY);
                 mView = view;
                 mViewAt = now;
                 dirty = true;
@@ -552,7 +551,7 @@ final class Companion {
         /** Something moves: the damage trail, the souls counter fading, low HP pulsing, the idle flame. */
         private boolean animating(long now) {
             if (mView == VIEW_LIT) return true;  // the fire
-            if (mView == VIEW_UNLIT) return false;
+            if (mView == VIEW_UNLIT) return mFire.active(now);
             if (now - mViewAt < 450) return true;  // fading in
             if (mTrail > mHp) return true;
             if (mSoulDelta != 0 && now - mSoulDeltaAt < 3000) return true;
@@ -966,19 +965,13 @@ final class Companion {
         private void drawBonfire(Canvas c, long now, boolean lit) {
             // The game's own model when it could be read from the game files; this drawing otherwise.
             if (Bonfire3D.started() && Bonfire3D.state() != Bonfire3D.FAILED) {
-                float k = 0f;
-                if (lit) {
-                    float x = Math.max(0f, Math.min(1f, (now - mIgniteAt) / IGNITE_MS));
-                    k = x * x * (3 - 2 * x);
-                }
-                Bonfire3D.draw(c, BONFIRE_BOX, Math.round(BONFIRE_BOX.width() * mScale), now / 1000.0, k);
-                if (lit) postInvalidateOnAnimation();  // flames at the display's rate
+                Bonfire3D.draw(getResources().getAssets(), c, BONFIRE_BOX, Math.round(BONFIRE_BOX.width() * mScale), now, mFire);
+                if (mFire.active(now)) postInvalidateDelayed(33);
                 return;
             }
             drawBonfire2d(c, now, lit);
         }
 
-        private static final float IGNITE_MS = 1700f;  // flash, then the flames climb the sword
         private static final RectF BONFIRE_BOX = new RectF(W / 2f - 380, 160, W / 2f + 380, 920);
 
         /** Our own drawing, when the model is not available. */
