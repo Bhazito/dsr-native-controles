@@ -1750,7 +1750,10 @@ public:
         if (window_ && swapchain_ && window_fps_ && window_fps_ != dsr::FixedFps(dsr::GetRuntime().config))
             SetWindowFrameRate();
         Image* src = tex.valid ? FindImage(tex) : nullptr;
-        if (src && !(src->written && !IsDepthFormat(src->nvn_format))) src = nullptr;
+        // A frame shown through its sharp image counts as drawn: after a renderer restart in the middle of play,
+        // every draw went into the sharp image from the first frame on and the game's own image was never written
+        // (issue #136: a black screen with the game still running, until a menu drew into the frame directly).
+        if (src && !((src->written || SharpActive(*src)) && !IsDepthFormat(src->nvn_format))) src = nullptr;
         // sharp_hud: the frame shown is the sharp image (the HUD drawn into it, or at least the frame enlarged into
         // it), every frame, so the swapchain keeps one size.
         Image* sharp = nullptr;
