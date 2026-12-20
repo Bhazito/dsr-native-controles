@@ -578,7 +578,8 @@ final class Achievements {
     // ---- the notification -------------------------------------------------------------------------------------------
 
     private static final Handler sHandler = new Handler(Looper.getMainLooper());
-    private static final ArrayDeque<Object[]> sQueue = new ArrayDeque<>();  // {Activity, index, window token}
+    // {Activity, index, window token} for an achievement; {Activity, -1, token, title, text} for a notice (Updates).
+    private static final ArrayDeque<Object[]> sQueue = new ArrayDeque<>();
     private static View sShowing, sShowingCard;
     private static WindowManager sShowingWm;
     private static Runnable sHide;
@@ -591,6 +592,14 @@ final class Achievements {
     static void show(final Activity activity, final int index, final IBinder token) {
         sHandler.post(() -> {
             sQueue.add(new Object[] {activity, index, token});
+            if (sShowing == null) next();
+        });
+    }
+
+    /** A notice in the trophy notification's style, with the GitHub logo (Settings > Updates: "Update available"). */
+    static void showNotice(final Activity activity, final String title, final String text) {
+        sHandler.post(() -> {
+            sQueue.add(new Object[] {activity, -1, null, title, text});
             if (sShowing == null) next();
         });
     }
@@ -638,7 +647,7 @@ final class Achievements {
         }
         final float dp = a.getResources().getDisplayMetrics().density;
         final int margin = Math.round(16 * dp);
-        final View card = buildCard(a, index, dp);
+        final View card = index < 0 ? buildNoticeCard(a, (String) item[3], (String) item[4], dp) : buildCard(a, index, dp);
         // The window reaches the screen's right edge; the card sits `margin` in from it and slides in from beyond it.
         android.widget.FrameLayout holder = new android.widget.FrameLayout(a);
         android.widget.FrameLayout.LayoutParams flp = new android.widget.FrameLayout.LayoutParams(
@@ -745,6 +754,56 @@ final class Achievements {
         texts.addView(titleRow, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
 
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        dlp.topMargin = Math.round(2 * dp);
+        texts.addView(desc, dlp);
+        return card;
+    }
+
+    /** The notice's card: the GitHub logo on the left, the title and a line of text, as an achievement's card. */
+    private static View buildNoticeCard(Activity a, String titleText, String text, float dp) {
+        LinearLayout card = new LinearLayout(a);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        int pad = Math.round(8 * dp);
+        card.setPadding(pad, pad, Math.round(16 * dp), pad);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xF01E1E1E);
+        bg.setCornerRadius(6 * dp);
+        bg.setStroke(Math.max(1, Math.round(dp)), 0x33FFFFFF);
+        card.setBackground(bg);
+        card.setElevation(6 * dp);
+
+        int icon = Math.round(48 * dp);
+        android.widget.ImageView logo = new android.widget.ImageView(a);
+        logo.setImageResource(R.drawable.ic_github);
+        int ip = Math.round(6 * dp);
+        logo.setPadding(ip, ip, ip, ip);
+        card.addView(logo, new LinearLayout.LayoutParams(icon, icon));
+
+        TextView title = new TextView(a);
+        title.setText(titleText);
+        title.setTextSize(15);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(Color.WHITE);
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        TextView desc = new TextView(a);
+        desc.setText(text);
+        desc.setTextSize(13);
+        desc.setTextColor(0xFFD0D0D0);
+        desc.setMaxLines(2);
+        desc.setEllipsize(TextUtils.TruncateAt.END);
+        int maxW = Math.min(Math.round(420 * dp), Math.round(a.getResources().getDisplayMetrics().widthPixels * 0.45f));
+        int colW = Math.min(maxW, Math.max((int) Math.ceil(title.getPaint().measureText(titleText)),
+                (int) Math.ceil(desc.getPaint().measureText(text))) + Math.round(2 * dp));
+        LinearLayout texts = new LinearLayout(a);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(colW, LinearLayout.LayoutParams.WRAP_CONTENT);
+        tlp.leftMargin = Math.round(10 * dp);
+        card.addView(texts, tlp);
+        texts.addView(title);
         LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
         dlp.topMargin = Math.round(2 * dp);

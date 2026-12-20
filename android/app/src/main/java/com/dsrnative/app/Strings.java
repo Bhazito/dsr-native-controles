@@ -2435,6 +2435,7 @@ final class Strings {
         put("share_none", "No log files found in %s.", "Aucun journal trouvé dans %s.", "Keine Logdateien in %s gefunden.", "Nessun file di log in %s.", "No se encontraron registros en %s.", "Nenhum log encontrado em %s.", "В %s нет файлов логов.", "%s にログファイルがありません。", "%s에 로그 파일이 없습니다.", "%s 中没有日志文件。", "%s 中沒有記錄檔。");
         put("share_failed", "Could not make the zip: %s", "Impossible de créer le zip : %s", "Zip konnte nicht erstellt werden: %s", "Impossibile creare lo zip: %s", "No se pudo crear el zip: %s", "Não foi possível criar o zip: %s", "Не удалось создать zip: %s", "zip を作成できませんでした：%s", "zip을 만들 수 없습니다: %s", "无法创建 zip：%s", "無法建立 zip：%s");
         appFolderStrings();
+        updateStrings();
     }
 
     // The app folder (AppFolder.java, issue #164).
@@ -2581,5 +2582,115 @@ final class Strings {
                 "Scegli un'altra cartella dell'app…", "Elegir otra carpeta de la app…", "Escolher outra pasta do app…",
                 "Выбрать другую папку приложения…", "別のアプリフォルダーを選ぶ…", "다른 앱 폴더 선택…", "选择其他应用文件夹…",
                 "選擇其他應用程式資料夾…");
+    }
+
+    // Settings > Updates (UpdateCheck.java).
+    private static void updateStrings() {
+        put("sec_updates", "Updates", "Mises à jour", "Updates", "Aggiornamenti", "Actualizaciones", "Atualizações",
+                "Обновления", "アップデート", "업데이트", "更新", "更新");
+        put("upd_checking", "Checking for updates…", "Recherche de mises à jour…", "Suche nach Updates …",
+                "Ricerca di aggiornamenti…", "Buscando actualizaciones…", "Procurando atualizações…",
+                "Проверка обновлений…", "アップデートを確認中…", "업데이트 확인 중…", "正在检查更新…", "正在檢查更新…");
+        put("upd_available", "Version %s is available.", "La version %s est disponible.", "Version %s ist verfügbar.",
+                "La versione %s è disponibile.", "La versión %s está disponible.", "A versão %s está disponível.",
+                "Доступна версия %s.", "バージョン %s が利用できます。", "버전 %s을(를) 사용할 수 있습니다.",
+                "版本 %s 现已推出。", "版本 %s 現已推出。");
+        put("upd_latest", "You have the latest version (%s).", "Vous avez la dernière version (%s).",
+                "Du hast die neueste Version (%s).", "Hai l'ultima versione (%s).", "Tienes la última versión (%s).",
+                "Você tem a versão mais recente (%s).", "У вас последняя версия (%s).", "最新バージョンです（%s）。",
+                "최신 버전입니다(%s).", "已是最新版本（%s）。", "已是最新版本（%s）。");
+        put("upd_newer", "This build is newer than the latest release (%s).",
+                "Cette version est plus récente que la dernière publiée (%s).",
+                "Dieser Build ist neuer als das letzte Release (%s).",
+                "Questa build è più recente dell'ultima versione pubblicata (%s).",
+                "Esta compilación es más reciente que la última versión publicada (%s).",
+                "Esta build é mais recente que a última versão publicada (%s).",
+                "Эта сборка новее последнего релиза (%s).",
+                "このビルドは最新リリース（%s）より新しいです。",
+                "이 빌드는 최신 릴리스(%s)보다 최신입니다.",
+                "此版本比最新发布版（%s）更新。",
+                "此版本比最新發布版（%s）更新。");
+        put("upd_test", "This is a test build that is not part of a release (latest release: %s).",
+                "Ceci est une version de test qui ne fait partie d'aucune publication (dernière : %s).",
+                "Dies ist ein Test-Build, der zu keinem Release gehört (letztes Release: %s).",
+                "Questa è una build di prova che non fa parte di una versione pubblicata (ultima: %s).",
+                "Esta es una compilación de prueba que no forma parte de ninguna versión (última: %s).",
+                "Esta é uma build de teste que não faz parte de uma versão publicada (última: %s).",
+                "Это тестовая сборка, не входящая в релиз (последний релиз: %s).",
+                "これはリリースに含まれないテストビルドです（最新リリース：%s）。",
+                "릴리스에 포함되지 않은 테스트 빌드입니다(최신 릴리스: %s).",
+                "这是不属于任何发布版的测试版本（最新发布版：%s）。",
+                "這是不屬於任何發布版的測試版本（最新發布版：%s）。");
+        put("upd_failed", "Could not check for updates: %s", "Impossible de rechercher des mises à jour : %s",
+                "Updates konnten nicht geprüft werden: %s", "Impossibile cercare aggiornamenti: %s",
+                "No se pudieron buscar actualizaciones: %s", "Não foi possível procurar atualizações: %s",
+                "Не удалось проверить обновления: %s", "アップデートを確認できませんでした：%s",
+                "업데이트를 확인할 수 없습니다: %s", "无法检查更新：%s", "無法檢查更新：%s");
+        put("upd_off", "Checking for updates is off.", "La recherche de mises à jour est désactivée.",
+                "Die Suche nach Updates ist aus.", "La ricerca di aggiornamenti è disattivata.",
+                "La búsqueda de actualizaciones está desactivada.", "A procura de atualizações está desativada.",
+                "Проверка обновлений выключена.", "アップデートの確認はオフです。", "업데이트 확인이 꺼져 있습니다.",
+                "检查更新已关闭。", "檢查更新已關閉。");
+        put("upd_github", "Open GitHub", "Ouvrir GitHub", "GitHub öffnen", "Apri GitHub", "Abrir GitHub",
+                "Abrir GitHub", "Открыть GitHub", "GitHub を開く", "GitHub 열기", "打开 GitHub", "開啟 GitHub");
+        put("upd_download", "Download", "Télécharger", "Herunterladen", "Scarica", "Descargar", "Baixar", "Скачать",
+                "ダウンロード", "다운로드", "下载", "下載");
+        put("upd_downloading", "Downloading… %d%%", "Téléchargement… %d%%", "Wird geladen … %d%%",
+                "Download… %d%%", "Descargando… %d%%", "Baixando… %d%%", "Загрузка… %d%%", "ダウンロード中… %d%%",
+                "다운로드 중… %d%%", "正在下载… %d%%", "正在下載… %d%%");
+        put("upd_download_q",
+                "Download %s and open Android's installer? The game closes while the update installs: go back to the title screen first so nothing is lost. Your saves and settings are kept.",
+                "Télécharger %s et ouvrir l'installateur d'Android ? Le jeu se ferme pendant l'installation : revenez d'abord à l'écran titre pour ne rien perdre. Vos sauvegardes et réglages sont conservés.",
+                "%s herunterladen und den Android-Installer öffnen? Das Spiel wird während der Installation geschlossen: Kehre vorher zum Titelbildschirm zurück, damit nichts verloren geht. Spielstände und Einstellungen bleiben erhalten.",
+                "Scaricare %s e aprire il programma di installazione di Android? Il gioco si chiude durante l'installazione: torna prima alla schermata del titolo per non perdere nulla. Salvataggi e impostazioni restano.",
+                "¿Descargar %s y abrir el instalador de Android? El juego se cierra mientras se instala: vuelve antes a la pantalla de título para no perder nada. Tus partidas y ajustes se conservan.",
+                "Baixar %s e abrir o instalador do Android? O jogo fecha durante a instalação: volte antes à tela de título para não perder nada. Seus saves e configurações são mantidos.",
+                "Скачать %s и открыть установщик Android? Во время установки игра закроется: сначала вернитесь на титульный экран, чтобы ничего не потерять. Сохранения и настройки останутся.",
+                "%s をダウンロードして Android のインストーラーを開きますか？インストール中はゲームが終了します。何も失わないよう、先にタイトル画面に戻ってください。セーブデータと設定は残ります。",
+                "%s을(를) 다운로드하고 Android 설치 프로그램을 열까요? 설치하는 동안 게임이 종료되니, 잃는 것이 없도록 먼저 타이틀 화면으로 돌아가세요. 세이브와 설정은 유지됩니다.",
+                "下载 %s 并打开 Android 安装程序？安装期间游戏会关闭：请先返回标题画面，以免丢失进度。存档和设置会保留。",
+                "下載 %s 並開啟 Android 安裝程式？安裝期間遊戲會關閉：請先返回標題畫面，以免遺失進度。存檔和設定會保留。");
+        put("upd_download_failed", "The update could not be downloaded: %s",
+                "La mise à jour n'a pas pu être téléchargée : %s", "Das Update konnte nicht heruntergeladen werden: %s",
+                "Impossibile scaricare l'aggiornamento: %s", "No se pudo descargar la actualización: %s",
+                "Não foi possível baixar a atualização: %s", "Не удалось скачать обновление: %s",
+                "アップデートをダウンロードできませんでした：%s", "업데이트를 다운로드할 수 없습니다: %s",
+                "无法下载更新：%s", "無法下載更新：%s");
+        put("upd_check_t", "Check for updates", "Rechercher des mises à jour", "Nach Updates suchen",
+                "Cerca aggiornamenti", "Buscar actualizaciones", "Procurar atualizações", "Проверять обновления",
+                "アップデートを確認", "업데이트 확인", "检查更新", "檢查更新");
+        put("upd_check_n", "Looks for a new release on GitHub each time the game starts.",
+                "Cherche une nouvelle version sur GitHub à chaque lancement du jeu.",
+                "Sucht bei jedem Spielstart auf GitHub nach einem neuen Release.",
+                "Cerca una nuova versione su GitHub a ogni avvio del gioco.",
+                "Busca una nueva versión en GitHub cada vez que se inicia el juego.",
+                "Procura uma nova versão no GitHub sempre que o jogo inicia.",
+                "Ищет новый релиз на GitHub при каждом запуске игры.",
+                "ゲームを起動するたびに GitHub で新しいリリースを探します。",
+                "게임을 시작할 때마다 GitHub에서 새 릴리스를 찾습니다.",
+                "每次启动游戏时在 GitHub 上查找新版本。",
+                "每次啟動遊戲時在 GitHub 上尋找新版本。");
+        put("upd_popup_set_t", "Update notice", "Avis de mise à jour", "Update-Hinweis", "Avviso di aggiornamento",
+                "Aviso de actualización", "Aviso de atualização", "Уведомление об обновлении", "アップデートの通知",
+                "업데이트 알림", "更新提示", "更新提示");
+        put("upd_popup_set_n", "Shows a notice at the top right when an update is available.",
+                "Affiche un avis en haut à droite quand une mise à jour est disponible.",
+                "Zeigt oben rechts einen Hinweis, wenn ein Update verfügbar ist.",
+                "Mostra un avviso in alto a destra quando è disponibile un aggiornamento.",
+                "Muestra un aviso arriba a la derecha cuando hay una actualización.",
+                "Mostra um aviso no canto superior direito quando há uma atualização.",
+                "Показывает уведомление в правом верхнем углу, когда доступно обновление.",
+                "アップデートがあるとき、右上に通知を表示します。",
+                "업데이트가 있으면 오른쪽 위에 알림을 표시합니다.",
+                "有可用更新时在右上角显示提示。",
+                "有可用更新時在右上角顯示提示。");
+        put("upd_popup_t", "Update available", "Mise à jour disponible", "Update verfügbar", "Aggiornamento disponibile",
+                "Actualización disponible", "Atualização disponível", "Доступно обновление", "アップデートがあります",
+                "업데이트 가능", "有可用更新", "有可用更新");
+        put("upd_popup_n", "%s is out: Settings → Updates", "%s est sortie : Paramètres → Mises à jour",
+                "%s ist da: Einstellungen → Updates", "%s è disponibile: Impostazioni → Aggiornamenti",
+                "%s ya está disponible: Ajustes → Actualizaciones", "%s saiu: Configurações → Atualizações",
+                "Вышла %s: Настройки → Обновления", "%s が公開されました：設定 → アップデート",
+                "%s 출시: 설정 → 업데이트", "%s 已发布：设置 → 更新", "%s 已發布：設定 → 更新");
     }
 }
