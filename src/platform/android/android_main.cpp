@@ -1,7 +1,8 @@
 // Android entry point (NativeActivity + native_app_glue).
 //
-// Files: everything lives in Download/DSRNative on the phone's shared storage (needs "All files access", asked
-// for on first launch; refused -> the app's private folder Android/data/com.dsrnative.app/files instead):
+// Files: everything lives in the app folder the player chose (AppFolder.java, issue #164): Download/DSRNative as
+// before, the system folder Android/data/com.dsrnative.app/files, or a folder of their own (needs "All files
+// access", asked for on first launch; refused -> the system folder):
 //   game/          the extracted game (the folder containing exefs/, dvdbnd0.bdt, ...); if it is not there, the
 //                  player picks a folder (system file picker), remembered as `game_dir` in settings.txt
 //   save/ cache/   save data, GPU pipeline cache
@@ -14,6 +15,7 @@
 #include <android_native_app_glue.h>
 #include <spawn.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <strings.h>
 #include <sys/stat.h>
@@ -205,6 +207,41 @@ void StartLogcatMirror(int fd) {
 }
 
 android_app* g_app_for_files = nullptr;
+// The folder logs/ is in when it is not Download/DSRNative (plain files there instead of MediaStore), and the
+// run log's name while it waits for the app folder to be chosen (lines kept in memory meanwhile).
+std::string g_log_dir;
+std::string g_log_pending_name;
+constexpr const char* kDownloadsDir = "/storage/emulated/0/Download/DSRNative";
+
+// GameActivity.appDir(): the app folder, or "" while the player chooses it (or its files are being moved).
+std::string JString(JNIEnv* env, jstring js);
+std::string AppDirFromJava(android_app* app) {
+    JavaVM* vm = app->activity->vm;
+    JNIEnv* env = nullptr;
+    bool attached_here = false;
+    if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK || !env) {
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return "";
+        attached_here = true;
+    }
+    std::string dir;
+    jclass cls = env->GetObjectClass(app->activity->clazz);
+    jmethodID m = cls ? env->GetStaticMethodID(cls, "appDir", "()Ljava/lang/String;") : nullptr;
+    if (m && !env->ExceptionCheck()) {
+        jstring js = static_cast<jstring>(env->CallStaticObjectMethod(cls, m));
+        if (!env->ExceptionCheck() && js) dir = JString(env, js);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (cls) env->DeleteLocalRef(cls);
+    if (attached_here) vm->DetachCurrentThread();
+    while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    return dir;
+}
+
+// A file in g_log_dir (frame captures, shader dumps, the logcat mirror): a writable fd, or -1.
+int CreateInLogDir(const char* name) {
+    MakeDirs(g_log_dir);
+    return open((g_log_dir + "/" + name).c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+}
 
 // The current activity (global ref), for threads that outlive one: Android can destroy the activity and create a
 // new one while the game keeps running, and the old android_app (and its activity) are gone then. Null between
@@ -330,6 +367,11 @@ int ReportAchievementImpl(int index) {
 int CreateUserFileImpl(const char* name, const char* mime_type) {
     if (!g_app_for_files) return -1;
     std::string why;
+    if (!g_log_dir.empty()) {
+        const int fd = CreateInLogDir(name);
+        if (fd < 0) LOGW(kTag, "could not create %s/%s: %s", g_log_dir.c_str(), name, strerror(errno));
+        return fd;
+    }
     int fd = CreateDownloadViaMediaStore(g_app_for_files, name, &why, mime_type);
     if (fd < 0) LOGW(kTag, "could not create %s: %s", name, why.c_str());
     return fd;
@@ -382,6 +424,16 @@ void ApplyLogMode(android_app* app, const dsr::RuntimeConfig& cfg, const std::st
         } else {
             LOGW(kTag, "logcat file not created: %s", why.c_str());
         }
+    } else if (!g_log_dir.empty()) {
+        char logcat_name[80];
+        strftime(logcat_name, sizeof(logcat_name), "dsr_%Y%m%d_%H%M%S_logcat.txt", &g_log_time);
+        const int lfd = CreateInLogDir(logcat_name);
+        if (lfd >= 0) {
+            LOGI(kTag, "logcat file: %s/%s", g_log_dir.c_str(), logcat_name);
+            StartLogcatMirror(lfd);
+        } else {
+            LOGW(kTag, "logcat file not created in %s: %s", g_log_dir.c_str(), strerror(errno));
+        }
     }
     if (cfg.detailed_logs) {
         LOGI(kTag, "detailed diagnostic files on: shader dump%s, all log files kept",
@@ -431,6 +483,28 @@ void SetupLogFile(android_app* app) {
     char name[64];
     strftime(name, sizeof(name), "dsr_%Y%m%d_%H%M%S.txt", &t);
 
+    // The run log goes into the app folder's logs/. Not chosen yet (first start of this version, or its files are
+    // being moved): the lines are kept until StartGame knows the folder (OpenPendingLog).
+    const std::string app_folder = AppDirFromJava(app);
+    if (app_folder.empty()) {
+        dsr::StartLogBuffer();
+        g_log_pending_name = name;
+        g_log_time = t;
+        return;
+    }
+    if (app_folder != kDownloadsDir) {
+        const std::string dir = app_folder + "/logs";
+        MakeDirs(dir);
+        if (dsr::OpenLogFile((dir + "/" + name).c_str())) {
+            g_log_dir = dir;
+            g_log_time = t;
+            g_log_via_media_store = false;
+            LOGI(kTag, "log file: %s/%s", dir.c_str(), name);
+            return;
+        }
+        LOGW(kTag, "log file not created in %s (%s): trying Download/DSRNative/logs", dir.c_str(), strerror(errno));
+    }
+    g_log_dir.clear();
     std::vector<std::string> failures;
     std::string why;
     int fd = CreateDownloadViaMediaStore(app, name, &why);
@@ -463,6 +537,35 @@ void SetupLogFile(android_app* app) {
     }
     for (const auto& f : failures) LOGW(kTag, "log location failed: %s", f.c_str());
     LOGW(kTag, "could not create a log file (logcat only)");
+}
+
+// The run log that waited for the app folder (SetupLogFile), now that StartGame knows it.
+void OpenPendingLog(android_app* app, const std::string& base) {
+    if (g_log_pending_name.empty()) return;
+    const std::string name = g_log_pending_name;
+    g_log_pending_name.clear();
+    if (base == kDownloadsDir) {
+        std::string why;
+        const int fd = CreateDownloadViaMediaStore(app, name.c_str(), &why);
+        if (fd >= 0) {
+            dsr::SetLogFileFd(fd);
+            g_log_dir.clear();
+            g_log_via_media_store = true;
+            LOGI(kTag, "log file: Download/DSRNative/logs/%s (via MediaStore)", name.c_str());
+            return;
+        }
+        LOGW(kTag, "log file not created through MediaStore: %s", why.c_str());
+    }
+    const std::string dir = base + "/logs";
+    MakeDirs(dir);
+    if (dsr::OpenLogFile((dir + "/" + name).c_str())) {
+        g_log_dir = dir;
+        g_log_via_media_store = false;
+        LOGI(kTag, "log file: %s/%s", dir.c_str(), name.c_str());
+    } else {
+        LOGW(kTag, "could not create the log file %s/%s: %s (logcat only)", dir.c_str(), name.c_str(), strerror(errno));
+        dsr::SetLogFileFd(-1);  // the kept lines are dropped
+    }
 }
 
 void LogDeviceInfo() {
@@ -966,9 +1069,6 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
     if (cfg->profile) dsr::profiler::Enable();
 }
 
-// The app's folder for everything the player handles: game/, save/, cache/, settings.txt (logs, frame captures
-// and shader dumps go to logs/ inside it, through MediaStore).
-constexpr const char* kSharedDir = "/storage/emulated/0/Download/DSRNative";
 
 // GameActivity.storageAccess(): 0 = still waiting for the player's answer, 1 = granted, 2 = refused.
 int CallActivityStaticInt(android_app* app, const char* name, int fallback);
@@ -1845,9 +1945,19 @@ void StartGame(android_app* app) {
     StartState& st = g_start;
     dsr::RuntimeConfig& cfg = st.cfg;
     if (!st.prepared) {
+        // The app folder (issue #164): chosen by the player on the first start of this version, and moved there by
+        // the Java side before it is given here.
+        const std::string chosen = AppDirFromJava(app);
+        if (chosen.empty()) {
+            static bool logged = false;
+            if (!logged) LOGI(kTag, "waiting for the app folder to be chosen (or its files to be moved)");
+            logged = true;
+            g_start_retry = true;
+            return;
+        }
         st.prepared = true;
         st.old_dir = app->activity->externalDataPath ? app->activity->externalDataPath : "";
-        st.base = kSharedDir;
+        st.base = chosen;
         if (access == 1) MakeDirs(st.base);
         // Access granted but the folder not writable yet (shared storage still starting up right after the device
         // booted): retried for a few seconds before falling back to the private folder (which has no settings or
@@ -1857,7 +1967,7 @@ void StartGame(android_app* app) {
             const auto now = std::chrono::steady_clock::now();
             if (first_try.time_since_epoch().count() == 0) {
                 first_try = now;
-                LOGW(kTag, "%s not writable yet (%s): retrying", kSharedDir, strerror(errno));
+                LOGW(kTag, "%s not writable yet (%s): retrying", st.base.c_str(), strerror(errno));
             }
             if (now - first_try < std::chrono::seconds(8)) {
                 st.prepared = false;
@@ -1865,13 +1975,16 @@ void StartGame(android_app* app) {
                 return;
             }
         }
-        if (access != 1 || !CanWriteIn(st.base)) {
-            LOGW(kTag, "no access to %s (%s): using the app's private folder %s instead", kSharedDir,
-                 access == 1 ? strerror(errno) : "storage access refused", st.old_dir.c_str());
+        if (st.base != st.old_dir && (access != 1 || !CanWriteIn(st.base))) {
+            const std::string wanted = st.base;
             st.base = st.old_dir.empty() ? "/sdcard" : st.old_dir;
+            OpenPendingLog(app, st.base);
+            LOGW(kTag, "no access to %s (%s): using the app's private folder %s instead", wanted.c_str(),
+                 access == 1 ? strerror(errno) : "storage access refused", st.base.c_str());
         } else {
+            OpenPendingLog(app, st.base);
             LOGI(kTag, "app folder: %s", st.base.c_str());
-            MigrateFromAppFolder(st.old_dir, st.base);
+            if (st.base == kDownloadsDir) MigrateFromAppFolder(st.old_dir, st.base);
         }
         cfg.game_dir = st.base + "/game";
         cfg.save_dir = st.base + "/save";
