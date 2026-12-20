@@ -2740,6 +2740,7 @@ final class Strings {
         put("colors_red", "Red", "Rouge", "Rot", "Rosso", "Rojo", "Vermelho", "Красный", "レッド", "빨강", "红色", "紅色");
         put("colors_pink", "Pink", "Rose", "Rosa", "Rosa", "Rosa", "Rosa", "Розовый", "ピンク", "분홍", "粉色", "粉色");
         put("colors_gray", "Gray", "Gris", "Grau", "Grigio", "Gris", "Cinza", "Серый", "グレー", "회색", "灰色", "灰色");
+        put("sec_app", "App", "Application", "App", "App", "App", "App", "Приложение", "アプリ", "앱", "应用", "應用程式");
         put("colors_reset", "Reset to default", "Rétablir par défaut", "Auf Standard zurücksetzen",
                 "Ripristina predefinito", "Restablecer predeterminado", "Restaurar padrão", "Сбросить по умолчанию",
                 "デフォルトに戻す", "기본값으로 재설정", "恢复默认", "恢復預設");

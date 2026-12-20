@@ -578,37 +578,20 @@ public final class SettingsMenu {
         // Colour scheme: the menu reopens in it. A dot of each scheme's accent beside its name.
         section(Strings.t("menu_colors"));
         if (mStyle != STYLE_SIDEBAR) note(Strings.t("menu_colors_n"));
-        final String curScheme = SCHEMES[schemeIndex(mValues.get("menu_colors"))];
-        for (int i = 0; i < SCHEMES.length; i++) {
-            final String v = SCHEMES[i];
-            final TextView c = chip(Strings.t("colors_" + v), false);
-            c.setSelected(v.equals(curScheme));
-            int[] sc = SCHEME_COLORS[i] != null ? SCHEME_COLORS[i] : androidColors();
-            GradientDrawable dot = new GradientDrawable();
-            dot.setShape(GradientDrawable.OVAL);
-            dot.setColor(i == 0 && mStyle != STYLE_SIDEBAR ? 0xFFC9A55C : sc[7]);
-            dot.setStroke(Math.max(1, dp(1)), 0x66FFFFFF);
-            dot.setSize(dp(14), dp(14));
-            dot.setBounds(0, 0, dp(14), dp(14));
-            c.setCompoundDrawablesRelative(dot, null, null, null);
-            c.setCompoundDrawablePadding(dp(12));
-            c.setOnClickListener(x -> {
-                if (c.isSelected()) return;
-                if (!writeSetting("menu_colors", v)) {
-                    cantSave();
-                    return;
-                }
-                switchStyle();
-            });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.topMargin = dp(8);
-            mBody.addView(c, lp);
-        }
+        final int curScheme = schemeIndex(mValues.get("menu_colors"));
+        // A drop-down: the scheme in use (its colour dot, its name); a tap lists them all, each with its dot.
+        final TextView drop = chip(Strings.t("colors_" + SCHEMES[curScheme]) + "  \u25BE", false);
+        drop.setCompoundDrawablesRelative(schemeDot(curScheme), null, null, null);
+        drop.setCompoundDrawablePadding(dp(12));
+        drop.setOnClickListener(x -> showSchemeMenu(drop, curScheme));
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        dlp.topMargin = dp(8);
+        mBody.addView(drop, dlp);
         final TextView reset = chip(Strings.t("colors_reset"), false);
         reset.setGravity(Gravity.CENTER);
         reset.setOnClickListener(x -> {
-            if ("default".equals(curScheme)) return;
+            if (curScheme == 0) return;
             if (!writeSetting("menu_colors", "default")) {
                 cantSave();
                 return;
@@ -619,6 +602,53 @@ public final class SettingsMenu {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         rlp.topMargin = dp(16);
         mBody.addView(reset, rlp);
+    }
+
+    /** A colour scheme's dot: its accent (Default: gold in the classic menu, the phone's colour in the sidebar). */
+    private GradientDrawable schemeDot(int i) {
+        int[] sc = SCHEME_COLORS[i] != null ? SCHEME_COLORS[i] : androidColors();
+        GradientDrawable dot = new GradientDrawable();
+        dot.setShape(GradientDrawable.OVAL);
+        dot.setColor(i == 0 && mStyle != STYLE_SIDEBAR ? 0xFFC9A55C : sc[7]);
+        dot.setStroke(Math.max(1, dp(1)), 0x66FFFFFF);
+        dot.setSize(dp(14), dp(14));
+        dot.setBounds(0, 0, dp(14), dp(14));
+        return dot;
+    }
+
+    /** The colour scheme list under its drop-down; a pick reopens the menu in it. */
+    private void showSchemeMenu(final View anchor, final int cur) {
+        final android.content.Context ctx = new android.view.ContextThemeWrapper(mA, android.R.style.Theme_DeviceDefault);
+        final android.widget.ListPopupWindow pw = new android.widget.ListPopupWindow(ctx);
+        final String[] labels = new String[SCHEMES.length];
+        for (int i = 0; i < SCHEMES.length; i++) labels[i] = Strings.t("colors_" + SCHEMES[i]);
+        pw.setAdapter(new android.widget.ArrayAdapter<String>(ctx, android.R.layout.simple_list_item_1, labels) {
+            @Override
+            public View getView(int position, View convertView, ViewGroup parent) {
+                TextView tv = (TextView) super.getView(position, convertView, parent);
+                tv.setCompoundDrawablesRelative(schemeDot(position), null, null, null);
+                tv.setCompoundDrawablePadding(dp(14));
+                tv.setPadding(dp(20), 0, dp(20), 0);
+                tv.setTextColor(position == cur ? GOLD : TEXT);
+                tv.setTypeface(Typeface.create("sans-serif-medium", position == cur ? Typeface.BOLD : Typeface.NORMAL));
+                return tv;
+            }
+        });
+        pw.setBackgroundDrawable(rounded(CARD, 12, 0));
+        pw.setAnchorView(anchor);
+        pw.setWidth(Math.max(anchor.getWidth(), dp(220)));
+        pw.setModal(true);
+        pw.setOnItemClickListener((parent, view, position, id) -> {
+            pw.dismiss();
+            if (position == cur) return;
+            if (!writeSetting("menu_colors", SCHEMES[position])) {
+                cantSave();
+                return;
+            }
+            switchStyle();
+        });
+        pw.show();
+        if (pw.getListView() != null) pw.getListView().setSelection(cur);
     }
 
     private void switchStyle() {
@@ -1256,12 +1286,17 @@ public final class SettingsMenu {
         mDrawer.setElevation(dp(2));
         mDrawer.setClickable(true);
         mDrawer.setPadding(dp(12), dp(12), dp(12), dp(12));
-        mMenuButton = navItem(mDrawer, R.drawable.ic_m_menu, v -> setExpanded(!mExpanded), false);
-        mDrawerTitle = text("Dark Souls Remastered", 22, ON_SURFACE, false);
-        mDrawerTitle.setPadding(dp(16), dp(10), dp(12), dp(16));
+        // The menu button (always there: brings the drawer back over a page) with the app's name beside it.
+        mMenuButton = navItem(mDrawer, R.drawable.ic_m_menu, v -> {
+            if (mPageIndex >= 0) setExpanded(!mExpanded);
+        }, false);
+        mDrawerTitle = text("dsr-native", 20, ON_SURFACE, false);
+        mDrawerTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        mDrawerTitle.setPadding(dp(16), 0, dp(8), 0);
         mDrawerTitle.setSingleLine(true);
         mDrawerTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        mDrawer.addView(mDrawerTitle);
+        mMenuButton.addView(mDrawerTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        mDrawer.addView(new View(mA), new LinearLayout.LayoutParams(1, dp(16)));
         ScrollView listScroll = new ScrollView(mA);
         listScroll.setVerticalScrollBarEnabled(false);
         LinearLayout list = new LinearLayout(mA);
@@ -1286,7 +1321,6 @@ public final class SettingsMenu {
         mRoot.addView(mDrawer, new FrameLayout.LayoutParams(mDrawerW, ViewGroup.LayoutParams.MATCH_PARENT,
                 Gravity.START));
         relabelSidebar();
-        mMenuButton.setVisibility(View.GONE);  // only while a page is open (to bring the drawer back)
 
         mDialog = new Dialog(mA, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen);
         mDialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -1452,9 +1486,9 @@ public final class SettingsMenu {
             l.setAlpha(1f);
             if (!rail) l.animate().alpha(1f).setDuration(150).start();
         }
-        mDrawerTitle.setVisibility(rail ? View.INVISIBLE : View.VISIBLE);
+        mDrawerTitle.setVisibility(rail ? View.GONE : View.VISIBLE);
         mDrawerTitle.setAlpha(1f);
-        mMenuButton.setVisibility(mPageIndex >= 0 ? View.VISIBLE : View.GONE);
+        mMenuButton.setVisibility(View.VISIBLE);
         List<LinearLayout> all = new ArrayList<>(java.util.Arrays.asList(mItems));
         all.add(mReturn);
         all.add(mExit);
@@ -1581,6 +1615,7 @@ public final class SettingsMenu {
         if (heading.equals(Strings.t("sec_quality"))) return Strings.t("tab_graphics");
         if (heading.equals(Strings.t("sec_gpu"))) return Strings.t("sec_advanced");
         if (heading.equals(Strings.t("sec_touch"))) return Strings.t("sec_touch_short");
+        if (heading.equals(Strings.t("sec_display"))) return Strings.t("sec_game");  // the Display page's first tab
         return heading;
     }
 
@@ -1591,7 +1626,7 @@ public final class SettingsMenu {
         if (heading.equals(Strings.t("sec_rumble"))) return Strings.t("sec_controls");
         if (heading.equals(Strings.t("sec_layout")) || heading.equals(Strings.t("sec_presets")))
             return Strings.t("sec_touch_short");
-        if (heading.equals(Strings.t("sec_hud"))) return Strings.t("sec_display");
+        if (heading.equals(Strings.t("sec_hud"))) return Strings.t("sec_game");  // its tab: Display, shown as Game
         if (heading.equals(Strings.t("sec_updates"))) return Strings.t("sec_game");
         if (heading.equals(Strings.t("menu_colors"))) return Strings.t("menu_style");
         return null;
@@ -2439,6 +2474,7 @@ public final class SettingsMenu {
         mBody.addView(logRow, slp);
 
         section(Strings.t("sec_game"));
+        if (mStyle == STYLE_SIDEBAR) mBody.addView(categoryTitle(Strings.t("sec_app")));  // under Updates
         toggle("skip_intro", Strings.t("skip_t"), Strings.t("skip_n"), "1", "0", "0");
         toggle("keep_alive", Strings.t("keep_t"), Strings.t("keep_n"), "1", "0", "1");
         toggle("detailed_logs", Strings.t("logs_t"), Strings.t("logs_n") + " " + Strings.t("changes_next"), "1", "0",
