@@ -30,6 +30,7 @@ final class Strings {
     }
 
     static void setLanguage(String code) { sLang = indexOf(code); }
+    static int currentLanguage() { return sLang; }
 
     /** The menu language in use (index into CODES). */
     static int language() { return sLang; }
@@ -1577,17 +1578,17 @@ final class Strings {
                 "需要存储访问权限",
                 "需要儲存空間存取權");
         put("perm_n",
-                "DSR Native keeps the game files, your saves and its settings in Download/DSRNative. Turn on \"All files access\" for DSR Native on the next screen, then come back.",
-                "DSR Native garde les fichiers du jeu, vos sauvegardes et ses réglages dans Download/DSRNative. Activez « Accès à tous les fichiers » pour DSR Native sur l'écran suivant, puis revenez.",
-                "DSR Native speichert die Spieldateien, deine Spielstände und seine Einstellungen in Download/DSRNative. Aktiviere auf dem nächsten Bildschirm „Zugriff auf alle Dateien“ für DSR Native und kehre dann zurück.",
-                "DSR Native tiene i file del gioco, i tuoi salvataggi e le sue impostazioni in Download/DSRNative. Attiva \"Accesso a tutti i file\" per DSR Native nella schermata successiva, poi torna qui.",
-                "DSR Native guarda los archivos del juego, tus partidas y sus ajustes en Download/DSRNative. Activa «Acceso a todos los archivos» para DSR Native en la siguiente pantalla y vuelve.",
-                "O DSR Native guarda os arquivos do jogo, seus saves e as configurações em Download/DSRNative. Ative \"Acesso a todos os arquivos\" para o DSR Native na próxima tela e depois volte.",
-                "DSR Native хранит файлы игры, ваши сохранения и настройки в Download/DSRNative. Включите «Доступ ко всем файлам» для DSR Native на следующем экране и вернитесь.",
-                "DSR Native はゲームファイル、セーブデータ、設定を Download/DSRNative に保存します。次の画面で DSR Native の「すべてのファイルへのアクセス」をオンにしてから戻ってください。",
-                "DSR Native는 게임 파일, 세이브, 설정을 Download/DSRNative에 보관합니다. 다음 화면에서 DSR Native의 '모든 파일 액세스'를 켠 뒤 돌아오세요.",
-                "DSR Native 将游戏文件、存档和设置保存在 Download/DSRNative。请在下一个界面为 DSR Native 开启“所有文件访问权限”，然后返回。",
-                "DSR Native 將遊戲檔案、存檔和設定保存在 Download/DSRNative。請在下一個畫面為 DSR Native 開啟「所有檔案存取權」，然後返回。");
+                "DSR Native needs \"All files access\" to reach its app folder, the game files and the folders you choose for them. Turn it on for DSR Native on the next screen, then come back.",
+                "DSR Native a besoin de « Accès à tous les fichiers » pour atteindre son dossier, les fichiers du jeu et les dossiers que vous choisissez. Activez-le pour DSR Native sur l'écran suivant, puis revenez.",
+                "DSR Native braucht „Zugriff auf alle Dateien“, um seinen App-Ordner, die Spieldateien und die von dir gewählten Ordner zu erreichen. Aktiviere es auf dem nächsten Bildschirm für DSR Native und kehre dann zurück.",
+                "DSR Native ha bisogno di \"Accesso a tutti i file\" per raggiungere la sua cartella, i file del gioco e le cartelle che scegli. Attivalo per DSR Native nella schermata successiva, poi torna qui.",
+                "DSR Native necesita «Acceso a todos los archivos» para llegar a su carpeta, a los archivos del juego y a las carpetas que elijas. Actívalo para DSR Native en la siguiente pantalla y vuelve.",
+                "O DSR Native precisa de \"Acesso a todos os arquivos\" para chegar à pasta do app, aos arquivos do jogo e às pastas que você escolher. Ative-o para o DSR Native na próxima tela e depois volte.",
+                "DSR Native нужен «Доступ ко всем файлам», чтобы работать со своей папкой, файлами игры и выбранными вами папками. Включите его для DSR Native на следующем экране и вернитесь.",
+                "DSR Native がアプリフォルダー、ゲームファイル、選んだフォルダーにアクセスするには「すべてのファイルへのアクセス」が必要です。次の画面で DSR Native に対してオンにしてから戻ってください。",
+                "DSR Native가 앱 폴더, 게임 파일, 선택한 폴더에 접근하려면 '모든 파일 액세스'가 필요합니다. 다음 화면에서 DSR Native에 대해 켠 뒤 돌아오세요.",
+                "DSR Native 需要“所有文件访问权限”才能访问其应用文件夹、游戏文件和你选择的文件夹。请在下一个界面为 DSR Native 开启，然后返回。",
+                "DSR Native 需要「所有檔案存取權」才能存取其應用程式資料夾、遊戲檔案和你選擇的資料夾。請在下一個畫面為 DSR Native 開啟，然後返回。");
         put("perm_open",
                 "Open settings",
                 "Ouvrir les réglages",
@@ -2433,5 +2434,152 @@ final class Strings {
         put("share_working", "Making the zip…", "Création du zip…", "Zip wird erstellt …", "Creazione dello zip…", "Creando el zip…", "Criando o zip…", "Создаётся zip…", "zip を作成中…", "zip 만드는 중…", "正在打包…", "正在打包…");
         put("share_none", "No log files found in %s.", "Aucun journal trouvé dans %s.", "Keine Logdateien in %s gefunden.", "Nessun file di log in %s.", "No se encontraron registros en %s.", "Nenhum log encontrado em %s.", "В %s нет файлов логов.", "%s にログファイルがありません。", "%s에 로그 파일이 없습니다.", "%s 中没有日志文件。", "%s 中沒有記錄檔。");
         put("share_failed", "Could not make the zip: %s", "Impossible de créer le zip : %s", "Zip konnte nicht erstellt werden: %s", "Impossibile creare lo zip: %s", "No se pudo crear el zip: %s", "Não foi possível criar o zip: %s", "Не удалось создать zip: %s", "zip を作成できませんでした：%s", "zip을 만들 수 없습니다: %s", "无法创建 zip：%s", "無法建立 zip：%s");
+        appFolderStrings();
+    }
+
+    // The app folder (AppFolder.java, issue #164).
+    private static void appFolderStrings() {
+        put("af_title", "Where should DSR Native keep its files?",
+                "Où DSR Native doit-il garder ses fichiers ?",
+                "Wo soll DSR Native seine Dateien speichern?",
+                "Dove deve tenere i suoi file DSR Native?",
+                "¿Dónde debe guardar DSR Native sus archivos?",
+                "Onde o DSR Native deve guardar os arquivos?",
+                "Где DSR Native хранить свои файлы?",
+                "DSR Native のファイルをどこに保存しますか？",
+                "DSR Native 파일을 어디에 보관할까요?",
+                "DSR Native 的文件要保存在哪里？",
+                "DSR Native 的檔案要儲存在哪裡？");
+        put("af_new",
+                "Choose the folder for your saves, settings, logs, mods and other app files (the game files can go there too).\n\nThe system folder (%s) needs nothing more, but Android deletes it when the app is uninstalled.",
+                "Choisissez le dossier de vos sauvegardes, réglages, journaux, mods et autres fichiers de l'app (les fichiers du jeu peuvent aussi y aller).\n\nLe dossier système (%s) ne demande rien de plus, mais Android le supprime quand l'app est désinstallée.",
+                "Wähle den Ordner für deine Spielstände, Einstellungen, Logs, Mods und weitere App-Dateien (auch die Spieldateien können dort liegen).\n\nDer Systemordner (%s) braucht nichts weiter, aber Android löscht ihn, wenn die App deinstalliert wird.",
+                "Scegli la cartella per salvataggi, impostazioni, log, mod e altri file dell'app (anche i file del gioco possono stare lì).\n\nLa cartella di sistema (%s) non richiede altro, ma Android la elimina quando l'app viene disinstallata.",
+                "Elige la carpeta para tus partidas, ajustes, registros, mods y demás archivos de la app (los archivos del juego también pueden ir ahí).\n\nLa carpeta del sistema (%s) no necesita nada más, pero Android la borra al desinstalar la app.",
+                "Escolha a pasta para seus saves, configurações, logs, mods e outros arquivos do app (os arquivos do jogo também podem ficar lá).\n\nA pasta do sistema (%s) não precisa de mais nada, mas o Android a apaga quando o app é desinstalado.",
+                "Выберите папку для сохранений, настроек, логов, модов и других файлов приложения (файлы игры тоже можно хранить там).\n\nСистемная папка (%s) не требует ничего больше, но Android удаляет её при удалении приложения.",
+                "セーブデータ、設定、ログ、MOD などアプリのファイルを保存するフォルダーを選んでください（ゲームファイルも置けます）。\n\nシステムフォルダー（%s）は追加の手順が不要ですが、アプリをアンインストールすると Android が削除します。",
+                "세이브, 설정, 로그, 모드 등 앱 파일을 보관할 폴더를 선택하세요(게임 파일도 둘 수 있습니다).\n\n시스템 폴더(%s)는 추가 설정이 필요 없지만, 앱을 삭제하면 Android가 함께 지웁니다.",
+                "选择用于保存存档、设置、日志、模组及其他应用文件的文件夹（游戏文件也可以放在那里）。\n\n系统文件夹（%s）无需其他操作，但卸载应用时 Android 会将其删除。",
+                "選擇用於保存存檔、設定、記錄、模組及其他應用程式檔案的資料夾（遊戲檔案也可以放在那裡）。\n\n系統資料夾（%s）不需其他操作，但解除安裝應用程式時 Android 會將其刪除。");
+        put("af_existing",
+                "Your saves, settings and other app files are in Download/DSRNative, a folder that cleaner apps and file managers often empty.\n\nChoose where to keep them from now on: they are moved there, nothing is lost. The system folder (%s) is deleted by Android when the app is uninstalled.",
+                "Vos sauvegardes, réglages et autres fichiers de l'app sont dans Download/DSRNative, un dossier que les apps de nettoyage et gestionnaires de fichiers vident souvent.\n\nChoisissez où les garder désormais : ils y sont déplacés, rien n'est perdu. Le dossier système (%s) est supprimé par Android quand l'app est désinstallée.",
+                "Deine Spielstände, Einstellungen und weiteren App-Dateien liegen in Download/DSRNative, einem Ordner, den Aufräum-Apps und Dateimanager oft leeren.\n\nWähle, wo sie ab jetzt liegen sollen: Sie werden dorthin verschoben, nichts geht verloren. Den Systemordner (%s) löscht Android, wenn die App deinstalliert wird.",
+                "Salvataggi, impostazioni e altri file dell'app sono in Download/DSRNative, una cartella che le app di pulizia e i file manager svuotano spesso.\n\nScegli dove tenerli d'ora in poi: vengono spostati lì, non si perde nulla. La cartella di sistema (%s) viene eliminata da Android quando l'app viene disinstallata.",
+                "Tus partidas, ajustes y demás archivos de la app están en Download/DSRNative, una carpeta que las apps de limpieza y los gestores de archivos suelen vaciar.\n\nElige dónde guardarlos a partir de ahora: se mueven allí, no se pierde nada. Android borra la carpeta del sistema (%s) al desinstalar la app.",
+                "Seus saves, configurações e outros arquivos do app estão em Download/DSRNative, uma pasta que apps de limpeza e gerenciadores de arquivos costumam esvaziar.\n\nEscolha onde guardá-los daqui em diante: eles são movidos para lá, nada se perde. A pasta do sistema (%s) é apagada pelo Android quando o app é desinstalado.",
+                "Ваши сохранения, настройки и другие файлы приложения лежат в Download/DSRNative — эту папку часто очищают приложения-чистильщики и файловые менеджеры.\n\nВыберите, где хранить их дальше: они будут перемещены туда, ничего не потеряется. Системную папку (%s) Android удаляет при удалении приложения.",
+                "セーブデータや設定などのアプリのファイルは Download/DSRNative にあります。このフォルダーはクリーナーアプリやファイルマネージャーに空にされがちです。\n\n今後の保存先を選んでください。ファイルはそこへ移動され、何も失われません。システムフォルダー（%s）はアプリのアンインストール時に Android が削除します。",
+                "세이브, 설정 등 앱 파일이 Download/DSRNative에 있습니다. 이 폴더는 정리 앱이나 파일 관리자가 자주 비웁니다.\n\n앞으로 보관할 곳을 선택하세요. 파일이 그곳으로 이동되며 아무것도 잃지 않습니다. 시스템 폴더(%s)는 앱을 삭제하면 Android가 지웁니다.",
+                "你的存档、设置和其他应用文件位于 Download/DSRNative，清理应用和文件管理器经常会清空这个文件夹。\n\n请选择今后保存它们的位置：文件会被移动过去，不会丢失任何内容。卸载应用时 Android 会删除系统文件夹（%s）。",
+                "你的存檔、設定和其他應用程式檔案位於 Download/DSRNative，清理應用程式和檔案管理器經常會清空這個資料夾。\n\n請選擇今後保存它們的位置：檔案會被移動過去，不會遺失任何內容。解除安裝應用程式時 Android 會刪除系統資料夾（%s）。");
+        put("af_missing",
+                "The app folder chosen before (%s) cannot be found (an SD card that is not inserted?).",
+                "Le dossier de l'app choisi auparavant (%s) est introuvable (une carte SD non insérée ?).",
+                "Der zuvor gewählte App-Ordner (%s) ist nicht auffindbar (eine nicht eingelegte SD-Karte?).",
+                "La cartella dell'app scelta prima (%s) non si trova (una scheda SD non inserita?).",
+                "No se encuentra la carpeta de la app elegida antes (%s) (¿una tarjeta SD sin insertar?).",
+                "A pasta do app escolhida antes (%s) não foi encontrada (um cartão SD não inserido?).",
+                "Выбранная ранее папка приложения (%s) не найдена (не вставлена SD-карта?).",
+                "以前選んだアプリフォルダー（%s）が見つかりません（SD カードが挿入されていない？）。",
+                "이전에 선택한 앱 폴더(%s)를 찾을 수 없습니다(SD 카드가 빠져 있나요?).",
+                "找不到之前选择的应用文件夹（%s）（SD 卡未插入？）。",
+                "找不到之前選擇的應用程式資料夾（%s）（SD 卡未插入？）。");
+        put("af_pick", "Select folder", "Choisir un dossier", "Ordner wählen", "Scegli cartella", "Elegir carpeta",
+                "Escolher pasta", "Выбрать папку", "フォルダーを選択", "폴더 선택", "选择文件夹", "選擇資料夾");
+        put("af_system", "Use system folder", "Dossier système", "Systemordner verwenden", "Cartella di sistema",
+                "Carpeta del sistema", "Pasta do sistema", "Системная папка", "システムフォルダー", "시스템 폴더 사용",
+                "使用系统文件夹", "使用系統資料夾");
+        put("af_downloads", "Continue using Downloads", "Garder Download", "Weiter Download nutzen",
+                "Continua con Download", "Seguir con Download", "Continuar em Download", "Оставить Download",
+                "Download を使い続ける", "Download 계속 사용", "继续使用 Download", "繼續使用 Download");
+        put("af_moving_t", "Moving app files", "Déplacement des fichiers de l'app", "App-Dateien werden verschoben",
+                "Spostamento dei file dell'app", "Moviendo los archivos de la app", "Movendo os arquivos do app",
+                "Перемещение файлов приложения", "アプリのファイルを移動中", "앱 파일 이동 중", "正在移动应用文件",
+                "正在移動應用程式檔案");
+        put("af_moving_start", "Getting ready…", "Préparation…", "Wird vorbereitet …", "Preparazione…", "Preparando…",
+                "Preparando…", "Подготовка…", "準備中…", "준비 중…", "正在准备…", "正在準備…");
+        put("af_moving", "Moving… %1$s of %2$s", "Déplacement… %1$s sur %2$s", "Verschieben … %1$s von %2$s",
+                "Spostamento… %1$s di %2$s", "Moviendo… %1$s de %2$s", "Movendo… %1$s de %2$s",
+                "Перемещение… %1$s из %2$s", "移動中… %1$s / %2$s", "이동 중… %1$s / %2$s", "正在移动… %1$s / %2$s",
+                "正在移動… %1$s / %2$s");
+        put("af_done", "App files moved to %s.", "Fichiers de l'app déplacés vers %s.", "App-Dateien nach %s verschoben.",
+                "File dell'app spostati in %s.", "Archivos de la app movidos a %s.", "Arquivos do app movidos para %s.",
+                "Файлы приложения перемещены в %s.", "アプリのファイルを %s に移動しました。", "앱 파일을 %s(으)로 옮겼습니다.",
+                "应用文件已移动到 %s。", "應用程式檔案已移動到 %s。");
+        put("af_failed_t", "Files not moved", "Fichiers non déplacés", "Dateien nicht verschoben", "File non spostati",
+                "Archivos no movidos", "Arquivos não movidos", "Файлы не перемещены", "ファイルを移動できませんでした",
+                "파일을 옮기지 못했습니다", "文件未移动", "檔案未移動");
+        put("af_failed",
+                "The app files could not be moved to %1$s: %2$s\n\nThey are still in %3$s, nothing was lost.",
+                "Les fichiers de l'app n'ont pas pu être déplacés vers %1$s : %2$s\n\nIls sont toujours dans %3$s, rien n'est perdu.",
+                "Die App-Dateien konnten nicht nach %1$s verschoben werden: %2$s\n\nSie sind weiterhin in %3$s, nichts ging verloren.",
+                "Non è stato possibile spostare i file dell'app in %1$s: %2$s\n\nSono ancora in %3$s, non si è perso nulla.",
+                "No se pudieron mover los archivos de la app a %1$s: %2$s\n\nSiguen en %3$s, no se ha perdido nada.",
+                "Não foi possível mover os arquivos do app para %1$s: %2$s\n\nEles continuam em %3$s, nada foi perdido.",
+                "Не удалось переместить файлы приложения в %1$s: %2$s\n\nОни по-прежнему в %3$s, ничего не потеряно.",
+                "アプリのファイルを %1$s に移動できませんでした：%2$s\n\nファイルは %3$s に残っており、何も失われていません。",
+                "앱 파일을 %1$s(으)로 옮기지 못했습니다: %2$s\n\n파일은 그대로 %3$s에 있으며 잃은 것은 없습니다.",
+                "无法将应用文件移动到 %1$s：%2$s\n\n文件仍在 %3$s 中，没有丢失任何内容。",
+                "無法將應用程式檔案移動到 %1$s：%2$s\n\n檔案仍在 %3$s 中，沒有遺失任何內容。");
+        put("af_failed_new", "The folder %1$s cannot be used: %2$s", "Le dossier %1$s ne peut pas être utilisé : %2$s",
+                "Der Ordner %1$s kann nicht verwendet werden: %2$s", "La cartella %1$s non può essere usata: %2$s",
+                "No se puede usar la carpeta %1$s: %2$s", "A pasta %1$s não pode ser usada: %2$s",
+                "Папку %1$s нельзя использовать: %2$s", "フォルダー %1$s は使用できません：%2$s",
+                "%1$s 폴더를 사용할 수 없습니다: %2$s", "无法使用文件夹 %1$s：%2$s", "無法使用資料夾 %1$s：%2$s");
+        put("af_space", "not enough free space (%1$s needed, %2$s free)",
+                "pas assez d'espace libre (%1$s nécessaires, %2$s libres)",
+                "nicht genug freier Speicher (%1$s nötig, %2$s frei)",
+                "spazio libero insufficiente (servono %1$s, liberi %2$s)",
+                "no hay suficiente espacio libre (se necesitan %1$s, hay %2$s)",
+                "espaço livre insuficiente (%1$s necessários, %2$s livres)",
+                "недостаточно свободного места (нужно %1$s, свободно %2$s)",
+                "空き容量が足りません（必要 %1$s、空き %2$s）",
+                "여유 공간이 부족합니다(필요 %1$s, 남은 공간 %2$s)",
+                "可用空间不足（需要 %1$s，可用 %2$s）",
+                "可用空間不足（需要 %1$s，可用 %2$s）");
+        put("af_unwritable", "this folder cannot be written to", "impossible d'écrire dans ce dossier",
+                "in diesen Ordner kann nicht geschrieben werden", "impossibile scrivere in questa cartella",
+                "no se puede escribir en esta carpeta", "não é possível gravar nesta pasta",
+                "в эту папку нельзя записывать", "このフォルダーには書き込めません", "이 폴더에 쓸 수 없습니다",
+                "无法写入此文件夹", "無法寫入此資料夾");
+        put("af_inside", "one folder is inside the other", "un dossier est à l'intérieur de l'autre",
+                "ein Ordner liegt im anderen", "una cartella è dentro l'altra", "una carpeta está dentro de la otra",
+                "uma pasta está dentro da outra", "одна папка находится внутри другой", "一方のフォルダーがもう一方の中にあります",
+                "한 폴더가 다른 폴더 안에 있습니다", "一个文件夹位于另一个文件夹内", "一個資料夾位於另一個資料夾內");
+        put("af_same", "DSR Native already keeps its files in that folder.",
+                "DSR Native garde déjà ses fichiers dans ce dossier.",
+                "DSR Native speichert seine Dateien bereits in diesem Ordner.",
+                "DSR Native tiene già i suoi file in quella cartella.",
+                "DSR Native ya guarda sus archivos en esa carpeta.",
+                "O DSR Native já guarda os arquivos nessa pasta.",
+                "DSR Native уже хранит файлы в этой папке.",
+                "DSR Native はすでにそのフォルダーにファイルを保存しています。",
+                "DSR Native는 이미 그 폴더에 파일을 보관하고 있습니다.",
+                "DSR Native 已将文件保存在该文件夹中。",
+                "DSR Native 已將檔案儲存在該資料夾中。");
+        put("af_restart_t", "Move app files", "Déplacer les fichiers de l'app", "App-Dateien verschieben",
+                "Sposta i file dell'app", "Mover los archivos de la app", "Mover os arquivos do app",
+                "Переместить файлы приложения", "アプリのファイルを移動", "앱 파일 이동", "移动应用文件", "移動應用程式檔案");
+        put("af_restart",
+                "DSR Native closes now. When you open it again, it moves its files to:\n%s",
+                "DSR Native va se fermer. À sa prochaine ouverture, il déplacera ses fichiers vers :\n%s",
+                "DSR Native wird jetzt geschlossen. Beim nächsten Öffnen verschiebt es seine Dateien nach:\n%s",
+                "DSR Native ora si chiude. Alla prossima apertura sposterà i suoi file in:\n%s",
+                "DSR Native se cerrará ahora. Al abrirlo de nuevo moverá sus archivos a:\n%s",
+                "O DSR Native será fechado agora. Ao abri-lo de novo, ele moverá os arquivos para:\n%s",
+                "DSR Native сейчас закроется. При следующем запуске оно переместит файлы в:\n%s",
+                "DSR Native を終了します。次に開いたとき、ファイルを次の場所へ移動します：\n%s",
+                "DSR Native를 지금 종료합니다. 다시 열면 파일을 다음 위치로 옮깁니다:\n%s",
+                "DSR Native 即将关闭。再次打开时，它会将文件移动到：\n%s",
+                "DSR Native 即將關閉。再次開啟時，它會將檔案移動到：\n%s");
+        put("af_close_move", "Close and move", "Fermer et déplacer", "Schließen und verschieben", "Chiudi e sposta",
+                "Cerrar y mover", "Fechar e mover", "Закрыть и переместить", "終了して移動", "종료 후 이동", "关闭并移动",
+                "關閉並移動");
+        put("af_menu", "Choose another app folder…", "Choisir un autre dossier de l'app…", "Anderen App-Ordner wählen…",
+                "Scegli un'altra cartella dell'app…", "Elegir otra carpeta de la app…", "Escolher outra pasta do app…",
+                "Выбрать другую папку приложения…", "別のアプリフォルダーを選ぶ…", "다른 앱 폴더 선택…", "选择其他应用文件夹…",
+                "選擇其他應用程式資料夾…");
     }
 }

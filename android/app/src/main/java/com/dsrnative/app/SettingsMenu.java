@@ -91,6 +91,11 @@ public final class SettingsMenu {
             sDefaultGameDir = "";
     private static SettingsMenu sOpen;
 
+    /** configure() was called (the game started): the menu's language and folders are known. */
+    static boolean configured() {
+        return !sSettingsPath.isEmpty();
+    }
+
     /** Called by native code at game start. */
     public static void configure(Activity activity, String settingsPath, String driversDir, String runningDriver,
             String gameDir, String defaultGameDir) {
@@ -990,6 +995,16 @@ public final class SettingsMenu {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = dp(8);
         mBody.addView(pick, lp);
+        if (mA instanceof GameActivity) {
+            // Where saves, settings, logs and mods are kept (issue #164): moved there at the next start.
+            TextView appFolder = chip(Strings.t("af_menu"), false);
+            appFolder.setGravity(Gravity.CENTER);
+            appFolder.setOnClickListener(v -> AppFolder.pick(mA, true));
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            alp.topMargin = dp(8);
+            mBody.addView(appFolder, alp);
+        }
         if (mA instanceof GameActivity) {
             note(Strings.t("install_n"));
             TextView inst = chip(Strings.t("install_pkg"), false);
