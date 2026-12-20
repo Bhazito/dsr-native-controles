@@ -431,9 +431,80 @@ public final class SettingsMenu {
         return STYLE_CLASSIC;
     }
 
+    // ---- colour schemes (settings.txt menu_colors) ------------------------------------------------------------
+    // Each: surface, surface (raised), text, text (dim), selection, text on the selection, divider, accent,
+    // text on the accent, outline, switch track (off). Material 3 dark tones of the scheme's colour.
+    static final String[] SCHEMES = {"default", "purple", "blue", "teal", "green", "gold", "orange", "red", "pink",
+            "gray"};
+    private static final int[][] SCHEME_COLORS = {
+            null,  // default: the phone's Android colours (sidebar), gold (classic)
+            {0xFF141218, 0xFF2B2930, 0xFFE6E0E9, 0xFFCAC4D0, 0xFF4A4458, 0xFFE8DEF8, 0xFF49454F, 0xFFD0BCFF, 0xFF381E72, 0xFF938F99, 0xFF36343B},
+            {0xFF111318, 0xFF282A2F, 0xFFE2E2E9, 0xFFC4C6D0, 0xFF3E4759, 0xFFDAE2F9, 0xFF44474E, 0xFFA8C7FA, 0xFF062E6F, 0xFF8E9099, 0xFF33353A},
+            {0xFF0E1514, 0xFF252B2B, 0xFFDDE4E2, 0xFFBEC9C7, 0xFF334B49, 0xFFCCE8E5, 0xFF3F4947, 0xFF80D5D0, 0xFF003735, 0xFF889391, 0xFF2F3635},
+            {0xFF10140F, 0xFF272B25, 0xFFE0E4DB, 0xFFC2C9BD, 0xFF3A4B37, 0xFFD5E8CF, 0xFF424940, 0xFFA1D39A, 0xFF0A3912, 0xFF8C9388, 0xFF31362F},
+            {0xFF16130B, 0xFF2D2A21, 0xFFE9E2D4, 0xFFCDC6B4, 0xFF4F4630, 0xFFF2E1BB, 0xFF4B4639, 0xFFE9C16C, 0xFF3F2E00, 0xFF969080, 0xFF38342A},
+            {0xFF19120D, 0xFF30271F, 0xFFF0DFD7, 0xFFD7C3B8, 0xFF5B4130, 0xFFFFDCC5, 0xFF52443B, 0xFFFFB781, 0xFF4F2500, 0xFF9F8D83, 0xFF3B3029},
+            {0xFF1A1110, 0xFF322827, 0xFFF1DEDC, 0xFFD8C2BF, 0xFF5D3F3B, 0xFFFFDAD5, 0xFF534341, 0xFFFFB4AB, 0xFF690005, 0xFFA08C8A, 0xFF3D3231},
+            {0xFF191113, 0xFF31282A, 0xFFEFDFE1, 0xFFD5C2C6, 0xFF5C3F47, 0xFFFFD9E2, 0xFF514347, 0xFFFFB0CB, 0xFF5E1133, 0xFF9E8C90, 0xFF3C3235},
+            {0xFF131313, 0xFF2A2A2A, 0xFFE5E2E1, 0xFFC4C7C5, 0xFF474747, 0xFFE2E2E2, 0xFF444746, 0xFFC6C6C6, 0xFF303030, 0xFF8E918F, 0xFF353535}};
+
+    private static int schemeIndex(String v) {
+        for (int i = 0; i < SCHEMES.length; i++)
+            if (SCHEMES[i].equals(v)) return i;
+        return 0;
+    }
+
+    /** The phone's Android colours (Material You, Android 12+); before that the Blue scheme. */
+    private int[] androidColors() {
+        if (android.os.Build.VERSION.SDK_INT < 31) return SCHEME_COLORS[2];
+        android.content.res.Resources r = mA.getResources();
+        try {
+            return new int[] {r.getColor(android.R.color.system_neutral1_900, null),
+                    r.getColor(android.R.color.system_neutral1_800, null),
+                    r.getColor(android.R.color.system_neutral1_100, null),
+                    r.getColor(android.R.color.system_neutral2_200, null),
+                    r.getColor(android.R.color.system_accent2_700, null),
+                    r.getColor(android.R.color.system_accent2_100, null),
+                    r.getColor(android.R.color.system_neutral2_700, null),
+                    r.getColor(android.R.color.system_accent1_200, null),
+                    r.getColor(android.R.color.system_accent1_800, null),
+                    r.getColor(android.R.color.system_neutral2_400, null),
+                    r.getColor(android.R.color.system_neutral1_800, null)};
+        } catch (Exception e) {
+            return SCHEME_COLORS[2];
+        }
+    }
+
+    /** The menu's colours from menu_colors, for the style about to open. */
+    private void applyColors() {
+        final int i = schemeIndex(mValues.get("menu_colors"));
+        int[] c = SCHEME_COLORS[i];
+        if (mStyle == STYLE_SIDEBAR) {
+            if (c == null) c = androidColors();
+            SURFACE = c[0];
+            SURFACE_HI = c[1];
+            ON_SURFACE = c[2];
+            ON_SURFACE_DIM = c[3];
+            INDICATOR = c[4];
+            ON_INDICATOR = c[5];
+            OUTLINE = c[6];
+            M3_PRIMARY = c[7];
+            M3_ON_PRIMARY = c[8];
+            M3_OUTLINE = c[9];
+            M3_TRACK_OFF = c[10];
+        } else if (c != null) {  // classic / console: the scheme's accent and surfaces (Default: the gold look)
+            GOLD = c[7];
+            PANEL = (c[0] & 0x00FFFFFF) | 0xF2000000;
+            CARD = c[1];
+            TEXT = c[2];
+            DIM = c[3];
+        }
+    }
+
     private void open(int tab) {
         mValues = readSettings();
         mStyle = styleOf(mValues.get("menu_style"));
+        applyColors();
         if (mStyle == STYLE_SIDEBAR) openSidebar(tab);
         else if (mStyle == STYLE_CONSOLE) openConsole(tab < 0 ? TAB_SETTINGS : tab);
         else openClassic(tab < 0 ? TAB_SETTINGS : tab);
@@ -503,6 +574,51 @@ public final class SettingsMenu {
             lp.topMargin = dp(8);
             mBody.addView(c, lp);
         }
+
+        // Colour scheme: the menu reopens in it. A dot of each scheme's accent beside its name.
+        section(Strings.t("menu_colors"));
+        if (mStyle != STYLE_SIDEBAR) note(Strings.t("menu_colors_n"));
+        final String curScheme = SCHEMES[schemeIndex(mValues.get("menu_colors"))];
+        for (int i = 0; i < SCHEMES.length; i++) {
+            final String v = SCHEMES[i];
+            final TextView c = chip(Strings.t("colors_" + v), false);
+            c.setSelected(v.equals(curScheme));
+            int[] sc = SCHEME_COLORS[i] != null ? SCHEME_COLORS[i] : androidColors();
+            GradientDrawable dot = new GradientDrawable();
+            dot.setShape(GradientDrawable.OVAL);
+            dot.setColor(i == 0 && mStyle != STYLE_SIDEBAR ? 0xFFC9A55C : sc[7]);
+            dot.setStroke(Math.max(1, dp(1)), 0x66FFFFFF);
+            dot.setSize(dp(14), dp(14));
+            dot.setBounds(0, 0, dp(14), dp(14));
+            c.setCompoundDrawablesRelative(dot, null, null, null);
+            c.setCompoundDrawablePadding(dp(12));
+            c.setOnClickListener(x -> {
+                if (c.isSelected()) return;
+                if (!writeSetting("menu_colors", v)) {
+                    cantSave();
+                    return;
+                }
+                switchStyle();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(8);
+            mBody.addView(c, lp);
+        }
+        final TextView reset = chip(Strings.t("colors_reset"), false);
+        reset.setGravity(Gravity.CENTER);
+        reset.setOnClickListener(x -> {
+            if ("default".equals(curScheme)) return;
+            if (!writeSetting("menu_colors", "default")) {
+                cantSave();
+                return;
+            }
+            switchStyle();
+        });
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.topMargin = dp(16);
+        mBody.addView(reset, rlp);
     }
 
     private void switchStyle() {
@@ -1025,8 +1141,9 @@ public final class SettingsMenu {
     // screen (rows with the current value, single-choice dialogs, switches). The menu button at the top of the rail
     // (or B / Back) opens the drawer again; Return, B with the drawer open and nothing chosen, or a tap on the game
     // close the menu.
-    // Material 3 baseline dark scheme (Android's default dark theme).
-    private static final int SURFACE = 0xFF141218, SURFACE_HI = 0xFF2B2930, ON_SURFACE = 0xFFE6E0E9,
+    // The sidebar's colours: Material 3 dark roles, set from the colour scheme (menu_colors) when the menu opens
+    // (Default: the phone's own Android colours; these values: the Material 3 baseline, Purple).
+    private static int SURFACE = 0xFF141218, SURFACE_HI = 0xFF2B2930, ON_SURFACE = 0xFFE6E0E9,
             ON_SURFACE_DIM = 0xFFCAC4D0, INDICATOR = 0xFF4A4458, ON_INDICATOR = 0xFFE8DEF8, OUTLINE = 0xFF49454F,
             M3_PRIMARY = 0xFFD0BCFF, M3_ON_PRIMARY = 0xFF381E72, M3_OUTLINE = 0xFF938F99, M3_TRACK_OFF = 0xFF36343B;
     private static final int[][] PAGES = {
@@ -1035,7 +1152,7 @@ public final class SettingsMenu {
             {TAB_TROPHIES},
             {TAB_TOUCH},
             {TAB_LANGUAGE}};
-    private static final String[] PAGE_KEYS = {"tab_settings", "tab_graphics", "tab_trophies", "tab_touch",
+    private static final String[] PAGE_KEYS = {"tab_settings", "sec_display", "tab_trophies", "tab_touch",
             "tab_language"};
     private static final int[] PAGE_ICONS = {R.drawable.ic_m_settings, R.drawable.ic_m_graphics,
             R.drawable.ic_m_trophy, R.drawable.ic_m_controls, R.drawable.ic_m_language};
@@ -1440,6 +1557,12 @@ public final class SettingsMenu {
         int tab;
         View view;  // null: not built yet
         String title;
+        int mark = -1;  // the heading it was made from
+    }
+
+    /** Merged parts that go at the top of their tab rather than at its end. */
+    private static boolean mergeAtTop(String heading) {
+        return heading.equals(Strings.t("sec_updates"));
     }
 
     private final List<Sub> mSubs = new ArrayList<>();
@@ -1469,6 +1592,8 @@ public final class SettingsMenu {
         if (heading.equals(Strings.t("sec_layout")) || heading.equals(Strings.t("sec_presets")))
             return Strings.t("sec_touch_short");
         if (heading.equals(Strings.t("sec_hud"))) return Strings.t("sec_display");
+        if (heading.equals(Strings.t("sec_updates"))) return Strings.t("sec_game");
+        if (heading.equals(Strings.t("menu_colors"))) return Strings.t("menu_style");
         return null;
     }
 
@@ -1509,7 +1634,9 @@ public final class SettingsMenu {
         if (marks.isEmpty()) marks.add(new Object[] {0, Strings.t(TAB_KEYS[t]), null});
         else if (marks.size() == 1) marks.set(0, new Object[] {0, Strings.t(TAB_KEYS[t]), null});
         List<Sub> out = new ArrayList<>();
-        // Tabs first (in order), then the merged parts at the end of their tab, under a category title.
+        java.util.Map<Sub, Integer> topAt = new java.util.HashMap<>();  // where the next top part goes in a tab
+        // Tabs first (in order), then the merged parts at the end of their tab (Updates: at its top), under a
+        // category title.
         for (int pass = 0; pass < 2; pass++) {
             for (int k = 0; k < marks.size(); k++) {
                 String into = (String) marks.get(k)[2];
@@ -1521,6 +1648,16 @@ public final class SettingsMenu {
                 int from = k == 0 ? 0 : (Integer) marks.get(k)[0];
                 int to = k + 1 < marks.size() ? (Integer) marks.get(k + 1)[0] : kids.size();
                 LinearLayout sec;
+                if (target != null && mergeAtTop((String) marks.get(k)[1])) {
+                    sec = (LinearLayout) target.view;
+                    int at = topAt.containsKey(target) ? topAt.get(target) : 0;
+                    TextView ct = categoryTitle((String) marks.get(k)[1]);
+                    if (at == 0) ct.setPadding(dp(16), dp(12), dp(16), dp(6));
+                    sec.addView(ct, at++);
+                    for (int i = from; i < to; i++) sec.addView(kids.get(i), at++);
+                    topAt.put(target, at);
+                    continue;
+                }
                 if (target != null) {
                     sec = (LinearLayout) target.view;
                     sec.addView(categoryTitle((String) marks.get(k)[1]));
@@ -1533,11 +1670,15 @@ public final class SettingsMenu {
                     sub.tab = t;
                     sub.view = sec;
                     sub.title = (String) marks.get(k)[1];
+                    sub.mark = k;
                     out.add(sub);
                 }
                 for (int i = from; i < to; i++) sec.addView(kids.get(i));
             }
         }
+        // One tab left, made from the first heading (the rest merged into it, as Menu style + Colour scheme): it is
+        // named after the part (Menu).
+        if (out.size() == 1 && out.get(0).mark == 0 && marks.size() > 1) out.get(0).title = Strings.t(TAB_KEYS[t]);
         mTabBodies.put(t, body);
         return out;
     }
@@ -2003,7 +2144,10 @@ public final class SettingsMenu {
         toggle("lighter_post_fx", Strings.t("post_t"), Strings.t("post_n") + " " + Strings.t("changes_next"), "1", "0",
                 "0");
 
-        section(Strings.t("sec_gpu"));
+        section(Strings.t("sec_advanced"));
+        // Classic menu: the GPU options folded away like the Mali fixes (the sidebar shows them as its Advanced tab).
+        final int gpuFirst = mBody.getChildCount() + 1;
+        TextView gpuHeader = mStyle == STYLE_CLASSIC ? subsection(Strings.t("sec_gpu")) : null;
         toggle("texture_mip_skip", Strings.t("mip_t"), Strings.t("mip_n") + " " + Strings.t("changes_next"), "1", "0",
                 "0");
         choice("geo_cache_mb", Strings.t("geo_t"), Strings.t("geo_n") + " " + Strings.t("changes_next"),
@@ -2025,6 +2169,7 @@ public final class SettingsMenu {
                 "1");
         toggle("pipeline_preload", Strings.t("preload_t"), Strings.t("preload_n") + " " + Strings.t("changes_next"),
                 "1", "0", "1");
+        if (gpuHeader != null) foldable(sGpuOpen, gpuHeader, Strings.t("sec_gpu"), gpuFirst, mBody.getChildCount());
         // Mali fixes: settings for GPUs such as Mali (no BC textures, tile-based), folded away by default.
         final int maliFirst = mBody.getChildCount() + 1;  // after the group's header row
         TextView maliHeader = subsection(Strings.t("sec_mali"));
@@ -4250,6 +4395,7 @@ public final class SettingsMenu {
 
     // A sub-heading row that folds the settings below it away (tap or A to open / close).
     private static boolean sMaliOpen = false;  // remembered while the app runs
+    private static final boolean[] sGpuOpen = {false};
 
     private TextView subsection(String title) {
         TextView t = text("", 14, GOLD, true);
@@ -4421,7 +4567,7 @@ public final class SettingsMenu {
             c.setClickable(true);
             StateListDrawable bg = new StateListDrawable();
             GradientDrawable focus = new GradientDrawable();
-            focus.setColor(0x1FD0BCFF);
+            focus.setColor((M3_PRIMARY & 0x00FFFFFF) | 0x1F000000);
             focus.setCornerRadius(dp(12));
             focus.setStroke(dp(2), GOLD);
             GradientDrawable sel = new GradientDrawable();
@@ -4437,7 +4583,8 @@ public final class SettingsMenu {
             GradientDrawable mask = new GradientDrawable();
             mask.setColor(Color.WHITE);
             mask.setCornerRadius(dp(12));
-            android.graphics.drawable.Drawable rip = new RippleDrawable(ColorStateList.valueOf(0x29D0BCFF), bg, mask);
+            android.graphics.drawable.Drawable rip = new RippleDrawable(
+                    ColorStateList.valueOf((M3_PRIMARY & 0x00FFFFFF) | 0x29000000), bg, mask);
             c.setTextColor(new ColorStateList(new int[][] {{android.R.attr.state_selected}, {}},
                     new int[] {ON_INDICATOR, GOLD}));
             if (compact) {

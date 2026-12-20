@@ -2450,6 +2450,7 @@ final class Strings {
         put("share_failed", "Could not make the zip: %s", "Impossible de créer le zip : %s", "Zip konnte nicht erstellt werden: %s", "Impossibile creare lo zip: %s", "No se pudo crear el zip: %s", "Não foi possível criar o zip: %s", "Не удалось создать zip: %s", "zip を作成できませんでした：%s", "zip을 만들 수 없습니다: %s", "无法创建 zip：%s", "無法建立 zip：%s");
         appFolderStrings();
         updateStrings();
+        colorStrings();
     }
 
     // The app folder (AppFolder.java, issue #164).
@@ -2706,5 +2707,41 @@ final class Strings {
                 "%s ya está disponible: Ajustes → Actualizaciones", "%s saiu: Configurações → Atualizações",
                 "Вышла %s: Настройки → Обновления", "%s が公開されました：設定 → アップデート",
                 "%s 출시: 설정 → 업데이트", "%s 已发布：设置 → 更新", "%s 已發布：設定 → 更新");
+    }
+
+    // Menu tab > Colour scheme.
+    private static void colorStrings() {
+        put("menu_colors", "Color scheme", "Couleurs", "Farbschema", "Colori", "Esquema de colores", "Esquema de cores",
+                "Цветовая схема", "カラーテーマ", "색상 테마", "配色", "配色");
+        put("menu_colors_n", "Default: gold here, your phone's own Android colors in the sidebar menu.",
+                "Par défaut : doré ici, les couleurs Android de votre téléphone dans le menu latéral.",
+                "Standard: Gold hier, die Android-Farben deines Handys im Seitenleisten-Menü.",
+                "Predefinito: oro qui, i colori Android del telefono nel menu laterale.",
+                "Predeterminado: dorado aquí, los colores de Android de tu teléfono en el menú lateral.",
+                "Padrão: dourado aqui, as cores Android do seu celular no menu lateral.",
+                "По умолчанию: золотой здесь, цвета Android вашего телефона в боковом меню.",
+                "デフォルト：ここでは金色、サイドバーメニューではスマホの Android の色。",
+                "기본: 여기서는 금색, 사이드바 메뉴에서는 휴대폰의 Android 색상.",
+                "默认：此处为金色，侧边栏菜单使用手机自身的 Android 配色。",
+                "預設：此處為金色，側邊欄選單使用手機本身的 Android 配色。");
+        put("colors_default", "Default", "Par défaut", "Standard", "Predefinito", "Predeterminado", "Padrão",
+                "По умолчанию", "デフォルト", "기본", "默认", "預設");
+        put("colors_purple", "Purple", "Violet", "Lila", "Viola", "Morado", "Roxo", "Фиолетовый", "パープル", "보라",
+                "紫色", "紫色");
+        put("colors_blue", "Blue", "Bleu", "Blau", "Blu", "Azul", "Azul", "Синий", "ブルー", "파랑", "蓝色", "藍色");
+        put("colors_teal", "Teal", "Sarcelle", "Petrol", "Verde acqua", "Verde azulado", "Verde-azulado", "Бирюзовый",
+                "ティール", "청록", "青绿色", "青綠色");
+        put("colors_green", "Green", "Vert", "Grün", "Verde", "Verde", "Verde", "Зелёный", "グリーン", "초록", "绿色",
+                "綠色");
+        put("colors_gold", "Gold", "Doré", "Gold", "Oro", "Dorado", "Dourado", "Золотой", "ゴールド", "금색", "金色",
+                "金色");
+        put("colors_orange", "Orange", "Orange", "Orange", "Arancione", "Naranja", "Laranja", "Оранжевый", "オレンジ",
+                "주황", "橙色", "橙色");
+        put("colors_red", "Red", "Rouge", "Rot", "Rosso", "Rojo", "Vermelho", "Красный", "レッド", "빨강", "红色", "紅色");
+        put("colors_pink", "Pink", "Rose", "Rosa", "Rosa", "Rosa", "Rosa", "Розовый", "ピンク", "분홍", "粉色", "粉色");
+        put("colors_gray", "Gray", "Gris", "Grau", "Grigio", "Gris", "Cinza", "Серый", "グレー", "회색", "灰色", "灰色");
+        put("colors_reset", "Reset to default", "Rétablir par défaut", "Auf Standard zurücksetzen",
+                "Ripristina predefinito", "Restablecer predeterminado", "Restaurar padrão", "Сбросить по умолчанию",
+                "デフォルトに戻す", "기본값으로 재설정", "恢复默认", "恢復預設");
     }
 }

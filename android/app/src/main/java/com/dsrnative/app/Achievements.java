@@ -500,6 +500,14 @@ final class Achievements {
 
         /** Platinum: a brilliant-cut gem, its point in a setting, on a stem and two steps. */
         private void drawPlatinum(Canvas c, float ox, float oy, float s) {
+            // Drawn 18% larger about its middle: as tall as the cups (top to foot), which reach further out.
+            c.save();
+            c.scale(1.18f, 1.18f, ox + s * 0.5f, oy + s * 0.51f);
+            drawPlatinumShape(c, ox, oy, s);
+            c.restore();
+        }
+
+        private void drawPlatinumShape(Canvas c, float ox, float oy, float s) {
             int[] metal = mLocked ? LOCKED_COLORS : PLATINUM_STAND;
             int[] gem = mLocked ? LOCKED_COLORS : TIER_COLORS[PLATINUM];
             shade(metal, oy + s * 0.56f, oy + s * 0.72f);
