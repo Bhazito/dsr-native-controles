@@ -1266,6 +1266,8 @@ public final class SettingsMenu {
         percentSlider("touch_opacity", Strings.t("opacity_t"), 5, 100, 5, 70);
         toggle("touch_stick_dynamic", Strings.t("dyn_t"), Strings.t("dyn_n"), "1", "0", "0");
         toggle("touch_haptic", Strings.t("haptic_t"), Strings.t("haptic_n"), "1", "0", "0");
+        choice("touch_haptic_mode", Strings.t("haptic_m"), null, new String[] {"both", "vib", "sys"},
+                new String[] {Strings.t("haptic_both"), Strings.t("haptic_motor"), Strings.t("haptic_sys")}, "both");
         choice("touch_haptic_ms", Strings.t("haptic_s"), null, new String[] {"25", "45", "80"},
                 new String[] {Strings.t("haptic_light"), Strings.t("haptic_mid"), Strings.t("haptic_strong")}, "45");
         choice("touch_camera_speed", Strings.t("camspeed_t"), null, new String[] {"0.5", "0.75", "1.0", "1.5", "2.0"},

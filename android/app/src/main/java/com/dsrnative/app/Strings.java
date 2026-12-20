@@ -1735,6 +1735,14 @@ final class Strings {
                 "手机式", "手機式");
         put("tstyle_classic", "Gamepad", "Manette", "Gamepad", "Gamepad", "Mando", "Controle", "Геймпад", "ゲームパッド",
                 "게임패드", "手柄式", "手把式");
+        put("act_attack", "ATTACK", null, null, null, "ATAQUE");
+        put("act_heavy", "HEAVY", null, null, null, "FUERTE");
+        put("act_guard", "GUARD", null, null, null, "GUARDIA");
+        put("act_dodge", "DODGE", null, null, null, "ESQUIVA");
+        put("act_item", "ITEM", null, null, null, "OBJETO");
+        put("act_use", "USE", null, null, null, "USAR");
+        put("act_lock", "LOCK-ON", null, null, null, "FIJAR");
+        put("combo_move", "MOVE", null, null, null, "MOVER");
         put("combo_new", "Combo", null, null, null, "Combo");
         put("combo_make", "Create", null, null, null, "Crear");
         put("combo_pick", "Tick the buttons one touch presses together (2 or more)", null, null, null,

@@ -60,7 +60,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
      * Mobile style: the heavy attack waits this long for a swipe up (two hands) before it is pressed and held; a
      * tap released sooner is pressed when the finger lifts.
      */
-    static final long HEAVY_COMMIT_MS = 150;
+    static final long HEAVY_COMMIT_MS = 200;
     /** Mobile style: a guard/parry touch held this long is a block (shorter: a parry). */
     static final long GUARD_HOLD_MS = 180;
 
@@ -92,6 +92,21 @@ public final class TouchControls extends View implements InputManager.InputDevic
     private static final java.util.regex.Pattern DUP_GROUP = java.util.regex.Pattern
             .compile("^(a|b|x|y|l|r|zl|zr|minus|plus|l3|lock|up|down|left|right)\\+[0-9]{1,2}$");
     static final int MAX_DUPS = 16;
+    /** Combo-only keys: the left stick pushed up / down / left / right (they never reach the game as buttons). */
+    static final int S_UP = 1 << 24, S_DOWN = 1 << 25, S_LEFT = 1 << 26, S_RIGHT = 1 << 27,
+            STICK_BITS = S_UP | S_DOWN | S_LEFT | S_RIGHT;
+    private static final String[] COMBO_KEYS = new String[DUP_KEYS.length + 4];
+    private static final int[] COMBO_BITS = new int[DUP_BITS.length + 4];
+    static {
+        System.arraycopy(DUP_KEYS, 0, COMBO_KEYS, 0, DUP_KEYS.length);
+        System.arraycopy(DUP_BITS, 0, COMBO_BITS, 0, DUP_BITS.length);
+        final String[] sk = {"su", "sd", "sl", "sr"};
+        final int[] sb = {S_UP, S_DOWN, S_LEFT, S_RIGHT};
+        for (int i = 0; i < 4; i++) {
+            COMBO_KEYS[DUP_KEYS.length + i] = sk[i];
+            COMBO_BITS[DUP_BITS.length + i] = sb[i];
+        }
+    }
 
     static boolean isDupGroup(String g) {
         return g != null && (DUP_GROUP.matcher(g).matches() || comboMask(g) != 0);
@@ -111,8 +126,8 @@ public final class TouchControls extends View implements InputManager.InputDevic
         int mask = 0;
         for (String k : g.substring(3, end).split("\\.")) {
             int bit = 0;
-            for (int i = 0; i < DUP_KEYS.length; i++)
-                if (DUP_KEYS[i].equals(k)) bit = DUP_BITS[i];
+            for (int i = 0; i < COMBO_KEYS.length; i++)
+                if (COMBO_KEYS[i].equals(k)) bit = COMBO_BITS[i];
             if (bit == 0) return 0;
             mask |= bit;
         }
@@ -132,8 +147,8 @@ public final class TouchControls extends View implements InputManager.InputDevic
     /** The name of a new combo group for these buttons (a bit mask of DUP_BITS), without the copy number. */
     private static String comboBase(int mask) {
         StringBuilder k = new StringBuilder("cb+");
-        for (int i = 0; i < DUP_KEYS.length; i++)
-            if ((mask & DUP_BITS[i]) != 0) k.append(k.length() > 3 ? "." : "").append(DUP_KEYS[i]);
+        for (int i = 0; i < COMBO_KEYS.length; i++)
+            if ((mask & COMBO_BITS[i]) != 0) k.append(k.length() > 3 ? "." : "").append(COMBO_KEYS[i]);
         return k.toString();
     }
 
@@ -1046,6 +1061,10 @@ public final class TouchControls extends View implements InputManager.InputDevic
     }
 
     private void pulse(final Button b) {
+        pulse(b, 100);
+    }
+
+    private void pulse(final Button b, final long ms) {
         if (b == null) return;
         b.pressCount++;
         sendState();
@@ -1054,7 +1073,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
             if (b.pressCount > 0) b.pressCount--;
             sendState();
             invalidate();
-        }, 100);
+        }, ms);
     }
 
     private void layout(int w, int h) {
@@ -1148,14 +1167,14 @@ public final class TouchControls extends View implements InputManager.InputDevic
             mTool2[i].set(cx - bw2 / 2, y2 - bh / 2, cx + bw2 / 2, y2 + bh / 2);
         }
         // Combo picker: a grid of 4 x 4 chips (one per button) in the middle of the screen, Create / Cancel under it.
-        final float cw = 3.0f * u, ch = 1.0f * u, cg = 0.3f * u;
-        final float cl = w / 2f - (4 * cw + 3 * cg) / 2f, ct = h / 2f - (4 * ch + 3 * cg + 1.6f * u) / 2f + 0.9f * u;
-        for (int i = 0; i < 16; i++) {
+        final float cw = 3.0f * u, ch = 0.9f * u, cg = 0.22f * u;
+        final float cl = w / 2f - (4 * cw + 3 * cg) / 2f, ct = h / 2f - (5 * ch + 4 * cg + 1.9f * u) / 2f + 1.0f * u;
+        for (int i = 0; i < 20; i++) {
             final float x0 = cl + (i % 4) * (cw + cg), y0 = ct + (i / 4) * (ch + cg);
             if (mChip[i] == null) mChip[i] = new RectF();
             mChip[i].set(x0, y0, x0 + cw, y0 + ch);
         }
-        final float by = ct + 4 * (ch + cg) + 0.2f * u;
+        final float by = ct + 5 * (ch + cg) + 0.1f * u;
         mComboOk.set(w / 2f - cw - cg / 2, by, w / 2f - cg / 2, by + ch);
         mComboNo.set(w / 2f + cg / 2, by, w / 2f + cw + cg / 2, by + ch);
     }
@@ -1215,12 +1234,53 @@ public final class TouchControls extends View implements InputManager.InputDevic
     }
 
 
+    /** The action a mobile-style button does, as the name written under it (null: no name). */
+    private String actionName(Button b) {
+        if (!sMobile || mMenuMode || (b.dup && Integer.bitCount(b.bit) > 1)) return null;
+        switch (b.bit) {
+            case R: return Strings.t("act_attack");
+            case ZR: return Strings.t("act_heavy");
+            case L: return Strings.t("act_guard");
+            case A: return Strings.t("act_dodge");
+            case Y: return Strings.t("act_item");
+            case B: return Strings.t("act_use");
+            case R3: return Strings.t("act_lock");
+            default: return null;
+        }
+    }
+
+    /** The action's name just under its button, in light type with a dark edge so any skin shows it. */
+    private void actionCaption(Canvas c, Button b) {
+        final String name = actionName(b);
+        if (name == null) return;
+        final float old = mText.getTextSize();
+        final int oc = mText.getColor();
+        final float want = Math.max(9f, mU * 0.30f), avail = Math.max(b.w, 2.2f * mU);
+        mText.setTextSize(want);
+        final float tw = mText.measureText(name);
+        if (tw > avail) mText.setTextSize(want * avail / tw);
+        final float ty = b.cy + b.h / 2f + mText.getTextSize() * 0.95f;
+        mText.setStyle(Paint.Style.STROKE);
+        mText.setStrokeWidth(Math.max(2f, mText.getTextSize() * 0.22f));
+        mText.setColor(0xFF000000);
+        c.drawText(name, b.cx, ty, mText);
+        mText.setStyle(Paint.Style.FILL);
+        mText.setColor(0xFFF2E3B3);
+        c.drawText(name, b.cx, ty, mText);
+        mText.setTextSize(old);
+        mText.setColor(oc);
+    }
+
     /** A combo's caption: its buttons by the names the layout shows (ATK, DODGE...), joined with +. */
     private String comboLabel(String group) {
         final String[] keys = group.substring(3, group.lastIndexOf('+')).split("\\.");
         StringBuilder b = new StringBuilder();
         for (String k : keys) {
             String name = k.toUpperCase(Locale.ROOT);
+            if (k.equals("su")) name = "MOVE\u2191";
+            else if (k.equals("sd")) name = "MOVE\u2193";
+            else if (k.equals("sl")) name = "MOVE\u2190";
+            else if (k.equals("sr")) name = "MOVE\u2192";
             for (int i = 0; i < DUP_KEYS.length; i++)
                 if (DUP_KEYS[i].equals(k)) {
                     Button o = find(DUP_BITS[i]);
@@ -1246,7 +1306,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
     private final RectF[] mTool2 = {new RectF(), new RectF(), new RectF(), new RectF(), new RectF()};  // Duplicate, Delete, splits, Combo
     private boolean mComboPick;  // the combo picker is open
     private int mComboMask;      // the buttons ticked in it (DUP_BITS)
-    private final RectF[] mChip = new RectF[16];
+    private final RectF[] mChip = new RectF[20];
     private final RectF mComboOk = new RectF(), mComboNo = new RectF();
     private Button mSelButton;  // the button last touched (what Duplicate copies); null for the stick
     private String mSelGroup;  // the group last touched: what - / + resize
@@ -1356,8 +1416,8 @@ public final class TouchControls extends View implements InputManager.InputDevic
             mComboMask = 0;
             return;
         }
-        for (int i = 0; i < 16; i++)
-            if (mChip[i] != null && mChip[i].contains(x, y)) mComboMask ^= DUP_BITS[i];
+        for (int i = 0; i < 20; i++)
+            if (mChip[i] != null && mChip[i].contains(x, y)) mComboMask ^= COMBO_BITS[i];
     }
 
     /** The picker, over the editor: the buttons by the names the layout shows, the ticked ones lit. */
@@ -1368,15 +1428,16 @@ public final class TouchControls extends View implements InputManager.InputDevic
         mText.setTextSize(0.4f * u);
         mText.setColor(0xFFFFFFFF);
         final String head = Strings.t("combo_pick");
-        c.drawText(head, mW / 2f, mChip[0].top - 0.7f * u - (mText.descent() + mText.ascent()) / 2, mText);
-        for (int i = 0; i < 16; i++) {
+        c.drawText(head, mW / 2f, mChip[0].top - 0.6f * u - (mText.descent() + mText.ascent()) / 2, mText);
+        for (int i = 0; i < 20; i++) {
             final RectF r = mChip[i];
-            final boolean on = (mComboMask & DUP_BITS[i]) != 0;
+            final boolean on = (mComboMask & COMBO_BITS[i]) != 0;
             mFill.setColor(on ? 0xFFC9A55C : 0xF0242424);
             c.drawRoundRect(r, 0.25f * u, 0.25f * u, mFill);
             c.drawRoundRect(r, 0.25f * u, 0.25f * u, mStroke);
-            final Button o = find(DUP_BITS[i]);
-            final String lab = o != null ? labelOf(o) : DUP_KEYS[i].toUpperCase(Locale.ROOT);
+            final Button o = i < DUP_BITS.length ? find(DUP_BITS[i]) : null;
+            final String lab = i >= DUP_BITS.length ? Strings.t("combo_move") + " " + new String[] {"\u2191", "\u2193", "\u2190", "\u2192"}[i - DUP_BITS.length]
+                    : o != null ? labelOf(o) : DUP_KEYS[i].toUpperCase(Locale.ROOT);
             mText.setColor(on ? 0xFF151515 : 0xFFFFFFFF);
             final float ts = 0.38f * u, avail = r.width() - 0.3f * u;
             mText.setTextSize(ts);
@@ -1972,10 +2033,11 @@ public final class TouchControls extends View implements InputManager.InputDevic
             case K_HEAVY: {
                 float dx = x - mStartX[id], dy = y - mStartY[id];
                 // swipe up before the heavy attack was pressed: two hands (X), and no heavy attack
-                if (!mSwiped[id] && !mHeavyOn[id] && dy < -0.6f * mU && -dy > Math.abs(dx)) {
+                if (!mSwiped[id] && !mHeavyOn[id] && dy < -0.4f * mU && -dy > Math.abs(dx)) {
                     mSwiped[id] = true;
                     cancelHold(id);
-                    pulse(find(X));
+                    touchLog("two hands: swipe up on the heavy attack");
+                    pulse(find(X), 160);
                 }
                 break;
             }
@@ -2029,7 +2091,15 @@ public final class TouchControls extends View implements InputManager.InputDevic
         if (mKind[id] == K_ITEM && !mSwiped[id]) pulse(find(Y));
         if (mKind[id] == K_HEAVY) {
             if (mHeavyOn[id] && mOn[id] != null) mOn[id].pressCount--;  // was held: let go
-            else if (!mSwiped[id] && mOn[id] != null) pulse(mOn[id]);   // a quick tap: the heavy attack
+            else if (!mSwiped[id] && mOn[id] != null) {
+                // a quick swipe up that ended before a move event was seen is still two hands
+                if (mLastY[id] - mStartY[id] < -0.4f * mU && mStartY[id] - mLastY[id] > Math.abs(mLastX[id] - mStartX[id])) {
+                    touchLog("two hands: swipe up on the heavy attack (at lift)");
+                    pulse(find(X), 160);
+                } else {
+                    pulse(mOn[id]);   // a quick tap: the heavy attack
+                }
+            }
             mHeavyOn[id] = false;
         }
         if (mKind[id] == K_STICK) {
@@ -2046,6 +2116,8 @@ public final class TouchControls extends View implements InputManager.InputDevic
         int bits = 0;
         for (Button b : mButtons)
             if (b.pressCount > 0) bits |= b.bit;
+        final int pushed = bits & STICK_BITS;  // a combo's stick directions: not buttons
+        bits &= ~STICK_BITS;
         float lx = 0, ly = 0;
         if (mStickPointer >= 0) {
             float dx = mStickX - mStickBaseX, dy = mStickY - mStickBaseY;
@@ -2058,6 +2130,10 @@ public final class TouchControls extends View implements InputManager.InputDevic
             ly = -dy / mStickRadius;
             if (Math.abs(lx) < 0.08f && Math.abs(ly) < 0.08f) lx = ly = 0;
         }
+        if ((pushed & S_UP) != 0) ly = 1f;
+        else if ((pushed & S_DOWN) != 0) ly = -1f;
+        if ((pushed & S_LEFT) != 0) lx = -1f;
+        else if ((pushed & S_RIGHT) != 0) lx = 1f;
         float rx = 0, ry = 0;
         if (mRStickPointer >= 0) {
             // Full tilt at 1 / speed of the ring's radius (speed 1: at the edge).
@@ -2117,7 +2193,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
         mIcon.setColor(on ? 0xFF000000 : 0xFFF2E3B3);  // chevrons and captions
         mIcon.setStyle(Paint.Style.STROKE);
         mIcon.setStrokeWidth(Math.max(2f, b.w * 0.06f));
-        final boolean captioned = b.bit == ZR || b.bit == L || b.bit == A;
+        final boolean captioned = false;  // the action names are drawn under the buttons (actionCaption)
         final float size = b.w * (captioned ? 0.60f : 0.70f), iy = captioned ? y - b.w * 0.07f : y;
         switch (b.bit) {
             case R:  // attack
@@ -2125,18 +2201,15 @@ public final class TouchControls extends View implements InputManager.InputDevic
                 break;
             case ZR:  // heavy attack; swipe up = two hands
                 SoulsIcons.draw(c, "heavy", x, iy, size * 1.08f, on, mSoul);
-                caption(c, "2H", x, y + b.w * 0.34f, cap, on);
                 mIcon.setAlpha(150);
                 mIcon.setStrokeWidth(Math.max(2f, b.w * 0.04f));
                 chevron(c, x, y - b.w * 0.38f, 0f, -1f, b.w * 0.055f);
                 break;
             case L:  // guard; tap = parry, hold = block
                 SoulsIcons.draw(c, "guard", x, iy, size, on, mSoul);
-                caption(c, "TAP/HOLD", x, y + b.w * 0.36f, cap, on);
                 break;
             case A:  // dodge; tap = roll, hold = run
                 SoulsIcons.draw(c, "dodge", x, iy, size * 1.05f, on, mSoul);
-                caption(c, "ROLL/RUN", x, y + b.w * 0.36f, cap, on);
                 break;
             case B:  // use / interact
                 SoulsIcons.draw(c, "use", x, y, size, on, mSoul);
@@ -2294,6 +2367,7 @@ public final class TouchControls extends View implements InputManager.InputDevic
         // Buttons.
         for (Button b : mButtons) {
             if (!vis(b)) continue;
+            actionCaption(c, b);
             boolean on = b.pressCount > 0 || (b.bit == 0 && mMore);
             boolean sel = mEditing && (b.group.equals(mDragGroup) || b.group.equals(mSelGroup));
             // The vector Souls icons (SoulsIcons) draw the mobile layout's actions; every other button (the menu mode's
