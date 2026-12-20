@@ -44,7 +44,10 @@ import java.util.Map;
  * second_screen_fps = 1 (default) | 0; hide_hud = off (default) | companion | all. The game runs on the screen the
  * player opened the app on; the page goes on the other one.
  *
- * The page window is not focusable, so a controller keeps driving the game; touching it still works.
+ * Controller: a tap on this screen can make Android move the input focus here, and the game's window would stop
+ * getting the controller (buttons held at that moment stayed held). The page takes the focus itself and forwards
+ * every controller key and stick event to the game (SettingsMenu.nativeInjectKey / nativeInjectMotion), so the
+ * controller works whichever screen has the focus.
  */
 final class Companion {
     private Companion() {}
@@ -242,7 +245,7 @@ final class Companion {
             setContentView(mPage);
             Window w = getWindow();
             if (w != null) {
-                w.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
                         | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_FULLSCREEN);
                 w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xFF000000));
                 GameActivity.hideBars(w, true);
@@ -250,6 +253,46 @@ final class Companion {
             setOnDismissListener(x -> {
                 if (sScreen == this) sScreen = null;
             });
+        }
+
+        private static boolean fromController(int source) {
+            return (source & android.view.InputDevice.SOURCE_GAMEPAD) == android.view.InputDevice.SOURCE_GAMEPAD
+                    || (source & android.view.InputDevice.SOURCE_JOYSTICK) == android.view.InputDevice.SOURCE_JOYSTICK
+                    || (source & android.view.InputDevice.SOURCE_DPAD) == android.view.InputDevice.SOURCE_DPAD;
+        }
+
+        /** Keys that reach this screen go to the game (volume and the like stay with Android). */
+        @Override
+        public boolean dispatchKeyEvent(android.view.KeyEvent e) {
+            final int code = e.getKeyCode();
+            if (code == android.view.KeyEvent.KEYCODE_VOLUME_UP || code == android.view.KeyEvent.KEYCODE_VOLUME_DOWN
+                    || code == android.view.KeyEvent.KEYCODE_VOLUME_MUTE || code == android.view.KeyEvent.KEYCODE_POWER)
+                return super.dispatchKeyEvent(e);
+            if (!fromController(e.getSource()) && code != android.view.KeyEvent.KEYCODE_BACK)
+                return super.dispatchKeyEvent(e);
+            if (e.getAction() == android.view.KeyEvent.ACTION_MULTIPLE) return true;
+            try {
+                if (SettingsMenu.nativeInjectKey(e.getDeviceId(), e.getSource(), code, e.getAction()) != 0) return true;
+            } catch (Throwable ignored) {
+                // before the game starts
+            }
+            return super.dispatchKeyEvent(e);
+        }
+
+        private final float[] mAxes = new float[48];
+
+        /** Sticks, triggers and hat d-pads that reach this screen go to the game. */
+        @Override
+        public boolean dispatchGenericMotionEvent(MotionEvent e) {
+            if ((e.getSource() & android.view.InputDevice.SOURCE_JOYSTICK) != android.view.InputDevice.SOURCE_JOYSTICK)
+                return super.dispatchGenericMotionEvent(e);
+            for (int a = 0; a < mAxes.length; a++) mAxes[a] = e.getAxisValue(a);
+            try {
+                if (SettingsMenu.nativeInjectMotion(e.getDeviceId(), e.getSource(), mAxes) != 0) return true;
+            } catch (Throwable ignored) {
+                // before the game starts
+            }
+            return super.dispatchGenericMotionEvent(e);
         }
     }
 
@@ -534,6 +577,7 @@ final class Companion {
                 c.translate(mOffX, mOffY);
                 c.scale(mScale, mScale);
                 drawBonfire(c, now, mView == VIEW_LIT);
+                drawTopBar(c, false);
                 c.restore();
                 return;
             }
@@ -542,7 +586,7 @@ final class Companion {
             c.save();
             c.translate(mOffX, mOffY);
             c.scale(mScale, mScale);
-            drawTopBar(c);
+            drawTopBar(c, true);
             if (mInGame) {
                 drawStatus(c, now);
                 divider(c, 492);
@@ -610,9 +654,10 @@ final class Companion {
             c.drawPath(mPath, mFill);
         }
 
-        private void drawTopBar(Canvas c) {
+        /** The time and battery; with `full`, also the frame rate and the divider under them. */
+        private void drawTopBar(Canvas c, boolean full) {
             text(c, mClock, 70, 84, 40, PARCHMENT, Paint.Align.LEFT, false, 0.02f);
-            if (mFps && !mFpsText.isEmpty()) text(c, mFpsText, W / 2, 84, 32, GOLD, Paint.Align.CENTER, false, 0.08f);
+            if (full && mFps && !mFpsText.isEmpty()) text(c, mFpsText, W / 2, 84, 32, GOLD, Paint.Align.CENTER, false, 0.08f);
             if (!mBattery.isEmpty()) {
                 // Battery outline, fill and percentage, right-aligned.
                 float right = W - 70, top = 56, bw = 54, bh = 28;
@@ -647,7 +692,7 @@ final class Companion {
                 }
                 text(c, mBattery, left - 14, 84, 36, PARCHMENT, Paint.Align.RIGHT, false, 0.02f);
             }
-            divider(c, 118);
+            if (full) divider(c, 118);
         }
 
         private void drawStatus(Canvas c, long now) {

@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <iterator>
 #include <atomic>
+#include <functional>
 #include <cerrno>
 #include <cstring>
 #include <vector>
@@ -1579,6 +1580,24 @@ jint JNICALL MenuStatus(JNIEnv* env, jclass, jintArray out) {
 // Second screen: hide the game's HUD (0 shown, 1 gauges and souls, 2 all; runtime/hud_hide.h).
 void JNICALL MenuSetHudLevel(JNIEnv*, jclass, jint level) { dsr::hud::SetLevel(level); }
 
+int32_t HandlePadKey(android_app* app, int32_t device, int32_t src, int32_t code, int32_t action);
+int32_t HandlePadStick(android_app* app, int32_t device, const std::function<float(int32_t)>& axis_of);
+
+// Second screen: a controller key / stick event that reached the page because Android moved the focus to its screen
+// (a tap there); handled as if the game's window had it. Returns 1 if used.
+jint JNICALL MenuInjectKey(JNIEnv*, jclass, jint device, jint source, jint code, jint action) {
+    if (!g_game_started) return 0;
+    return HandlePadKey(nullptr, device, source, code, action);
+}
+// `axes`: MotionEvent axis values by axis id (0..47).
+jint JNICALL MenuInjectMotion(JNIEnv* env, jclass, jint device, jint source, jfloatArray axes) {
+    if (!g_game_started || !axes || env->GetArrayLength(axes) < 48) return 0;
+    float v[48];
+    env->GetFloatArrayRegion(axes, 0, 48, v);
+    (void)source;
+    return HandlePadStick(nullptr, device, [&v](int32_t a) { return a >= 0 && a < 48 ? v[a] : 0.f; });
+}
+
 // Second screen: what the game shows (0 title / other, 1 loading screen, 2 playing; runtime/hud_hide.h).
 jint JNICALL MenuPhase(JNIEnv*, jclass) { return g_game_started ? dsr::hud::CurrentPhase() : 0; }
 // 1: the GPU samples BC textures itself, 0: it does not (converted on the CPU), -1: not known yet.
@@ -1708,6 +1727,8 @@ void StartSettingsMenu(android_app* app, const std::string& base, const dsr::Run
         {const_cast<char*>("nativeStatus"), const_cast<char*>("([I)I"), reinterpret_cast<void*>(&MenuStatus)},
         {const_cast<char*>("nativeSetHudLevel"), const_cast<char*>("(I)V"), reinterpret_cast<void*>(&MenuSetHudLevel)},
         {const_cast<char*>("nativePhase"), const_cast<char*>("()I"), reinterpret_cast<void*>(&MenuPhase)},
+        {const_cast<char*>("nativeInjectKey"), const_cast<char*>("(IIII)I"), reinterpret_cast<void*>(&MenuInjectKey)},
+        {const_cast<char*>("nativeInjectMotion"), const_cast<char*>("(II[F)I"), reinterpret_cast<void*>(&MenuInjectMotion)},
         {const_cast<char*>("nativeCheats"), const_cast<char*>("()[B"), reinterpret_cast<void*>(&CheatList)},
         {const_cast<char*>("nativeCheatSet"), const_cast<char*>("(IZ)Z"), reinterpret_cast<void*>(&CheatSet)},
         {const_cast<char*>("nativeCheatAdd"), const_cast<char*>("([B)[B"), reinterpret_cast<void*>(&CheatAdd)},
@@ -2271,31 +2292,31 @@ void TrackEdgeSwipe(android_app* app, AInputEvent* ev) {
         g_edge.pointer = -1;
 }
 
-int32_t OnInput(android_app* app, AInputEvent* ev) {
+// Controller input, from the game's window (OnInput) or forwarded by the second screen's page when Android gave it
+// the focus (Companion.java -> nativeInjectKey / nativeInjectMotion, on the UI thread): one lock, one code path.
+// `app` is null for forwarded events (the touch controls are then not hidden for the controller: that needs the
+// game's thread).
+std::mutex g_input_mutex;
+
+int32_t HandlePadKey(android_app* app, int32_t device, int32_t src, int32_t code, int32_t action) {
     using namespace dsr::input;
-    const int32_t type = AInputEvent_getType(ev);
-    if (type == AINPUT_EVENT_TYPE_MOTION && (AInputEvent_getSource(ev) & AINPUT_SOURCE_TOUCHSCREEN) == AINPUT_SOURCE_TOUCHSCREEN) {
-        if (g_menu_cls) TrackEdgeSwipe(app, ev);
-        return 0;
-    }
+    std::lock_guard<std::mutex> lk(g_input_mutex);
     // Back (button, or the system's back gesture, itself a swipe in from an edge on gesture navigation) opens the
     // settings menu once the game runs, instead of closing the app.
-    if (type == AINPUT_EVENT_TYPE_KEY && AKeyEvent_getKeyCode(ev) == AKEYCODE_BACK && g_menu_cls) {
-        if (AKeyEvent_getAction(ev) == AKEY_EVENT_ACTION_UP) {
+    if (code == AKEYCODE_BACK && g_menu_cls) {
+        if (action == AKEY_EVENT_ACTION_UP) {
             LOGI(kTag, "Back: opening the settings menu");
             g_menu_request = true;
         }
         return 1;
     }
-    if (type == AINPUT_EVENT_TYPE_KEY) {
-        const int32_t src = AInputEvent_getSource(ev);
-        if (g_touch_visible && KeyToButton(AKeyEvent_getKeyCode(ev)) &&
+    {
+        if (app && g_touch_visible && KeyToButton(code) &&
             ((src & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD || (src & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK ||
              (src & AINPUT_SOURCE_DPAD) == AINPUT_SOURCE_DPAD))
             HideTouchControlsForController(app);
-        const int32_t code = AKeyEvent_getKeyCode(ev);
         uint64_t b = KeyToButton(code);
-        if (const auto pad = PadFor(AInputEvent_getDeviceId(ev))) {
+        if (const auto pad = PadFor(device)) {
             // The player's remapping: a remapped source wins; a key whose default button was remapped elsewhere
             // no longer gives it.
             const auto it = pad->keys.find(code);
@@ -2303,24 +2324,30 @@ int32_t OnInput(android_app* app, AInputEvent* ev) {
             else if (b & pad->remapped) b = 0;
         }
         if (!b) return 0;
-        if (AKeyEvent_getAction(ev) == AKEY_EVENT_ACTION_DOWN)
+        if (action == AKEY_EVENT_ACTION_DOWN)
             g_pad.buttons |= b;
-        else if (AKeyEvent_getAction(ev) == AKEY_EVENT_ACTION_UP)
+        else if (action == AKEY_EVENT_ACTION_UP)
             g_pad.buttons &= ~b;
         SetPad(g_pad);
         g_pad_buttons = g_pad.buttons;
         CheckCaptureCombo("controller");
         return 1;
     }
-    if (type == AINPUT_EVENT_TYPE_MOTION && (AInputEvent_getSource(ev) & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK) {
-        if (g_touch_visible) {
+    return 0;
+}
+
+int32_t HandlePadStick(android_app* app, int32_t device, const std::function<float(int32_t)>& axis_of) {
+    using namespace dsr::input;
+    std::lock_guard<std::mutex> lk(g_input_mutex);
+    {
+        if (app && g_touch_visible) {
             float m = 0;
             for (int32_t axis : {AMOTION_EVENT_AXIS_X, AMOTION_EVENT_AXIS_Y, AMOTION_EVENT_AXIS_Z, AMOTION_EVENT_AXIS_RZ})
-                m = std::fmax(m, std::fabs(AMotionEvent_getAxisValue(ev, axis, 0)));
+                m = std::fmax(m, std::fabs(axis_of(axis)));
             if (m > 0.5f) HideTouchControlsForController(app);  // a real push, not stick noise
         }
-        const auto pad = PadFor(AInputEvent_getDeviceId(ev));
-        auto axis = [ev](int32_t a) { return AMotionEvent_getAxisValue(ev, a, 0); };
+        const auto pad = PadFor(device);
+        const auto& axis = axis_of;
         g_pad.lx = AxisToStick(axis(AMOTION_EVENT_AXIS_X));
         g_pad.ly = -AxisToStick(axis(AMOTION_EVENT_AXIS_Y));
         // The right stick: per controller (#148: RX / RY on pads Android lists as "Generic X-Box pad").
@@ -2350,6 +2377,21 @@ int32_t OnInput(android_app* app, AInputEvent* ev) {
         g_pad_buttons = g_pad.buttons;
         return 1;
     }
+    return 0;
+}
+
+int32_t OnInput(android_app* app, AInputEvent* ev) {
+    const int32_t type = AInputEvent_getType(ev);
+    if (type == AINPUT_EVENT_TYPE_MOTION && (AInputEvent_getSource(ev) & AINPUT_SOURCE_TOUCHSCREEN) == AINPUT_SOURCE_TOUCHSCREEN) {
+        if (g_menu_cls) TrackEdgeSwipe(app, ev);
+        return 0;
+    }
+    if (type == AINPUT_EVENT_TYPE_KEY)
+        return HandlePadKey(app, AInputEvent_getDeviceId(ev), AInputEvent_getSource(ev), AKeyEvent_getKeyCode(ev),
+                            AKeyEvent_getAction(ev));
+    if (type == AINPUT_EVENT_TYPE_MOTION && (AInputEvent_getSource(ev) & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK)
+        return HandlePadStick(app, AInputEvent_getDeviceId(ev),
+                              [ev](int32_t a) { return AMotionEvent_getAxisValue(ev, a, 0); });
     return 0;
 }
 
