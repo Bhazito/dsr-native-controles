@@ -32,7 +32,9 @@ import java.util.Locale;
  * Settings > Updates: when the game starts, the latest release on GitHub (kvse/dsr-native) is compared with the
  * commit this build was made from. A newer release shows a notice like a trophy's (the GitHub logo, "Update
  * available"), and the Updates section offers Open GitHub (the repository in the browser) and Download (the
- * release's APK, then Android's installer). settings.txt: update_check (look at all), update_popup (the notice).
+ * release's APK, then Android's installer). settings.txt: update_check (look at all), update_popup (the notice),
+ * update_test = 1 (testing: the latest release is offered as an update whatever this build is, so the notice and
+ * Download can be tried; Download then installs that release over this build).
  */
 final class UpdateCheck {
     private UpdateCheck() {}
@@ -111,9 +113,14 @@ final class UpdateCheck {
                 sApkSize = size;
                 sDigest = digest;
                 sRelation = relation;
-                sState = "ahead".equals(relation) ? AVAILABLE : LATEST;
+                boolean test = false;
+                try {
+                    test = "1".equals(SettingsMenu.readSettings().get("update_test"));
+                } catch (Exception ignored) {
+                }
+                sState = "ahead".equals(relation) || (test && !tag.isEmpty()) ? AVAILABLE : LATEST;
                 android.util.Log.i(TAG, "update check: latest release " + tag + ", this build " + build + ": " + relation
-                        + (sState == AVAILABLE ? " (update available)" : ""));
+                        + (test ? " (update_test = 1: offered as an update)" : sState == AVAILABLE ? " (update available)" : ""));
             } catch (Exception e) {
                 sError = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 sState = FAILED;
