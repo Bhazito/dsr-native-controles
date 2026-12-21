@@ -35,6 +35,8 @@ final class GameArt {
     static Bitmap sRed, sGreen, sYellow, sGrey, sFrame, sRingWhite, sRingBlack, sDisc, sEstusFull, sEstusEmpty;
     // The HUD's four equipment slot frames (Menu08, the cross at its top left): left, top, right, bottom.
     static Bitmap sSlotLeft, sSlotTop, sSlotRight, sSlotBottom;
+    // The game's menu leather and the bronze rails along its menu panels (Menu01), for the souls box.
+    static Bitmap sLeather, sRailTop, sRailBottom;
     // The item icon sheets (menu_0 / menu_3), kept to cut icons from as they are needed (icon()): 164 x 184 cells,
     // 12 to a row. Weapons 0+ (Icon00, Icon01), goods 2000+ (Icon20, Icon21), spells 3000+ (Icon30).
     private static Texture[] sWeaponSheets, sGoodsSheets, sSpellSheets;
@@ -77,7 +79,7 @@ final class GameArt {
         Map<Integer, long[]> index = readIndex(new File(dir, "dvdbnd1.bhd5"));
         File bdt = new File(dir, "dvdbnd1.bdt");
         Map<String, byte[]> menu1 = readTextures(bdt, index, "/menu/menu_1.tpf.dcx", "Menu08", "Menu12");
-        Map<String, byte[]> menu0 = readTextures(bdt, index, "/menu/menu_0.tpf.dcx", "Icon20", "Icon00", "Icon01", "Icon30");
+        Map<String, byte[]> menu0 = readTextures(bdt, index, "/menu/menu_0.tpf.dcx", "Icon20", "Icon00", "Icon01", "Icon30", "Menu01");
         Texture m8 = new Texture(menu1.get("Menu08")), m12 = new Texture(menu1.get("Menu12"));
         Texture icons = new Texture(menu0.get("Icon20"));
         sRed = m8.crop(7, 489, 137, 511);
@@ -98,6 +100,14 @@ final class GameArt {
         sSlotTop = m8.crop(199, 12, 385, 239);
         sSlotRight = m8.crop(387, 124, 571, 348);
         sSlotBottom = m8.crop(199, 241, 386, 468);
+        try {
+            Texture m1 = new Texture(menu0.get("Menu01"));
+            sLeather = m1.crop(640, 260, 1480, 507);  // from the large leather panel (562-1558 x 4-782)
+            sRailTop = m1.crop(362, 821, 1198, 851);
+            sRailBottom = m1.crop(362, 866, 1198, 895);
+        } catch (IOException e) {
+            android.util.Log.w("DSRNative", "second screen: menu leather not loaded: " + e);
+        }
         try {
             Map<String, byte[]> sheets0 = menu0;
             Map<String, byte[]> sheets3 = readTextures(bdt, index, "/menu/menu_3.tpf.dcx", "Icon21");

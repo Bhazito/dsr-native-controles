@@ -111,7 +111,8 @@ uint8_t* g_status_player = nullptr;  // the Estus entry last logged (id * 100 + 
 //   +0xa4   the same 20 slots as item (param) ids, -1 empty
 //   +0x138 / +0x148 / +0x158 / +0x160  the inventory (see ForEachItem)
 //   +0x1a0  -> the attunement (MagicData): 12 entries of (spell id, uses) from +0x18, the selected one's index at
-//           +0x78 (the HUD: 0x4dad78, then 0x25dbcc which returns entry[i].id for i 0..11)
+//           +0x78 (the HUD: 0x4dad78, then 0x25dbcc which returns entry[i].id for i 0..11); uses are in
+//           thirds (shown / 3)
 //   +0x1d4  the inventory index of the quick item selected (the HUD: 0x4dabd4)
 void UpdateEquipment(uint8_t* pgd, const std::function<void(int, int32_t)>& put) {
     uint8_t* egd = pgd + g_b->egd;
@@ -142,7 +143,9 @@ void UpdateEquipment(uint8_t* pgd, const std::function<void(int, int32_t)>& put)
                 const int32_t id = *At<int32_t>(magic, 0x18 + 8 * sel);
                 if (id >= 0) {
                     spell = id;
-                    uses = *At<int32_t>(magic, 0x1c + 8 * sel);
+                    // Uses are kept in thirds: attuning sets maxQuantity * 3 (0x25d474), so Fireball's 8 is 24.
+                    const int32_t thirds = *At<int32_t>(magic, 0x1c + 8 * sel);
+                    uses = thirds < 0 ? -1 : (thirds + 2) / 3;
                 }
             }
         }

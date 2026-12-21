@@ -359,7 +359,7 @@ final class Companion {
         private int mPressed = -1;      // button held down: 0 menu, 1 screen off
 
         // Buttons in design space.
-        private final RectF mMenuBtn = new RectF(877, 942, 1005, 1022), mSleepBtn = new RectF(1017, 942, 1175, 1022);
+        private final RectF mMenuBtn = new RectF(812, 942, 940, 1022), mSleepBtn = new RectF(952, 942, 1175, 1022);
 
         Page(Context c) {
             super(c);
@@ -611,14 +611,16 @@ final class Companion {
             if (mInGame) {
                 drawGauges(c, now);
                 drawEquipment(c);
-                drawEstusPlaque(c);
-                drawSoulsPlaque(c, now);
+                drawSoulsPlaque(c, now);  // (the Estus count is on the quick item slot)
                 if (mHp <= 0) drawDied(c);
             } else {
                 drawBonfire(c, now, false);
             }
-            drawButton(c, mMenuBtn, Strings.t("cmp_menu"), mPressed == 0);
-            drawButton(c, mSleepBtn, Strings.t("cmp_sleep"), mPressed == 1);
+            // Both labels at one size: the largest (up to 34) at which each fits its button.
+            final float bs = Math.min(buttonTextSize(mMenuBtn, Strings.t("cmp_menu")),
+                    buttonTextSize(mSleepBtn, Strings.t("cmp_sleep")));
+            drawButton(c, mMenuBtn, Strings.t("cmp_menu"), mPressed == 0, bs);
+            drawButton(c, mSleepBtn, Strings.t("cmp_sleep"), mPressed == 1, bs);
             c.restore();
             if (mInGame && mHp > 0 && mHp < mMaxHp * 0.3f) lowHpEdges(c, now);
             if (fade < 1f) c.restore();
@@ -838,7 +840,7 @@ final class Companion {
             return new String[] {first.toString(), rest.toString()};
         }
 
-        private static final RectF ESTUS_PLAQUE = new RectF(877, 640, 1175, 750), SOULS_PLAQUE = new RectF(877, 787, 1175, 897);
+        private static final RectF ESTUS_PLAQUE = new RectF(877, 640, 1175, 750), SOULS_PLAQUE = new RectF(812, 790, 1175, 897);
 
         /** A dark rounded plaque with a thin grey edge. */
         private void plaqueBox(Canvas c, RectF r) {
@@ -869,7 +871,14 @@ final class Companion {
 
         private void drawSoulsPlaque(Canvas c, long now) {
             final RectF r = SOULS_PLAQUE;
-            plaqueBox(c, r);
+            if (GameArt.sLeather != null) {
+                // As the game's menus: dark leather between bronze rails.
+                art(c, GameArt.sLeather, r.left, r.top + 4, r.right, r.bottom - 4, null, 255);
+                art(c, GameArt.sRailTop, r.left - 4, r.top - 6, r.right + 4, r.top + 8, null, 255);
+                art(c, GameArt.sRailBottom, r.left - 4, r.bottom - 8, r.right + 4, r.bottom + 6, null, 255);
+            } else {
+                plaqueBox(c, r);
+            }
             if (mSoulIcon == null && GameArt.ready()) {
                 android.graphics.Bitmap cell = GameArt.icon(GameArt.SOUL_ICON);
                 if (cell != null && cell.getWidth() > 1) mSoulIcon = GameArt.trimmed(cell);  // the wisp alone
@@ -877,24 +886,20 @@ final class Companion {
             if (mSoulIcon != null) {
                 // The wisp fitted into the plaque's height (it fills little of its icon cell), centred where the
                 // Estus flask sits above it, a little larger than the flask.
-                float ih = r.height() - 14, iw = ih * mSoulIcon.getWidth() / mSoulIcon.getHeight();
-                if (iw > 92) {
-                    ih *= 92 / iw;
-                    iw = 92;
-                }
-                float x = r.left + 62 - iw / 2f, y = r.centerY() - ih / 2f;
+                float ih = 70, iw = ih * mSoulIcon.getWidth() / mSoulIcon.getHeight();
+                float x = r.left + 66 - iw / 2f, y = r.centerY() - ih / 2f;
                 art(c, mSoulIcon, x, y, x + iw, y + ih, null, 255);
             }
             String n = mNumbers.format(mSouls);
-            float size = n.length() > 9 ? 50 : n.length() > 7 ? 60 : 74;
-            text(c, n, r.right - 34, r.centerY() + size * 0.35f, size, PARCHMENT, Paint.Align.RIGHT, false, 0.01f);
+            float size = n.length() > 9 ? 44 : n.length() > 7 ? 52 : 62;
+            text(c, n, r.right - 40, r.centerY() + size * 0.35f, size, PARCHMENT, Paint.Align.RIGHT, false, 0.01f);
             final long since = now - mSoulDeltaAt;
             if (mSoulDelta != 0 && since < 3000) {  // souls gained or spent: a small figure rising off the plaque
                 float a = since < 2000 ? 1f : 1f - (since - 2000) / 1000f;
                 int base = mSoulDelta > 0 ? GOLD : 0xFFB0574A;
                 int col = (Math.round(a * 255) << 24) | (base & 0xFFFFFF);
                 String s = (mSoulDelta > 0 ? "+" : "−") + mNumbers.format(Math.abs(mSoulDelta));
-                text(c, s, r.right - 34, r.top + 30 - Math.min(1f, since / 2000f) * 10, 28, col, Paint.Align.RIGHT, false, 0.02f);
+                text(c, s, r.right - 40, r.top - 16 - Math.min(1f, since / 2000f) * 10, 28, col, Paint.Align.RIGHT, false, 0.02f);
             }
         }
 
@@ -1304,18 +1309,20 @@ final class Companion {
             }
         }
 
-        private void drawButton(Canvas c, RectF r, String label, boolean pressed) {
+        private float buttonTextSize(RectF r, String label) {
+            mText.setTypeface(mSerif);
+            mText.setLetterSpacing(0.04f);
+            mText.setTextSize(34);
+            float w = mText.measureText(label);
+            return w > r.width() - 30 ? 34 * (r.width() - 30) / w : 34;
+        }
+
+        private void drawButton(Canvas c, RectF r, String label, boolean pressed, float size) {
             mFill.setColor(pressed ? 0xFF2E2E2E : 0xFF151515);
             c.drawRoundRect(r, 24, 24, mFill);
             mStroke.setStrokeWidth(2.5f);
             mStroke.setColor(pressed ? GOLD : GOLD_DIM);
             c.drawRoundRect(r, 24, 24, mStroke);
-            float size = 34;  // smaller if the label (any language) would not fit
-            mText.setTypeface(mSerif);
-            mText.setLetterSpacing(0.04f);
-            mText.setTextSize(size);
-            float w = mText.measureText(label);
-            if (w > r.width() - 26) size *= (r.width() - 26) / w;
             text(c, label, r.centerX(), r.centerY() + size * 0.36f, size, pressed ? GOLD : PARCHMENT, Paint.Align.CENTER,
                     false, 0.04f);
         }
