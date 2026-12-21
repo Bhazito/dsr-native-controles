@@ -36,7 +36,7 @@ final class GameArt {
     // The HUD's four equipment slot frames (Menu08, the cross at its top left): left, top, right, bottom.
     static Bitmap sSlotLeft, sSlotTop, sSlotRight, sSlotBottom;
     // The game's menu leather and the bronze rails along its menu panels (Menu01), for the souls box.
-    static Bitmap sLeather, sRailTop, sRailBottom;
+    static Bitmap sLeather;  // torn at its edges (tornLeather), drawn 10 units past the box on each side
     // The item icon sheets (menu_0 / menu_3), kept to cut icons from as they are needed (icon()): 164 x 184 cells,
     // 12 to a row. Weapons 0+ (Icon00, Icon01), goods 2000+ (Icon20, Icon21), spells 3000+ (Icon30).
     private static Texture[] sWeaponSheets, sGoodsSheets, sSpellSheets;
@@ -100,17 +100,25 @@ final class GameArt {
         sSlotTop = m8.crop(199, 12, 385, 239);
         sSlotRight = m8.crop(387, 124, 571, 348);
         sSlotBottom = m8.crop(199, 241, 386, 468);
+        Map<String, byte[]> menu3 = new HashMap<>();
+        try {
+            menu3 = readTextures(bdt, index, "/menu/menu_3.tpf.dcx", "Menu03", "Icon21");
+        } catch (IOException e) {
+            android.util.Log.w("DSRNative", "second screen: menu_3 not read: " + e);
+        }
+        final Map<String, byte[]> m3 = menu3;
         try {
             Texture m1 = new Texture(menu0.get("Menu01"));
-            sLeather = m1.crop(640, 260, 1480, 507);  // from the large leather panel (562-1558 x 4-782)
-            sRailTop = m1.crop(362, 821, 1198, 851);
-            sRailBottom = m1.crop(362, 866, 1198, 895);
+            Bitmap leather = m1.crop(640, 260, 1480, 507);  // from the large leather panel (562-1558 x 4-782)
+            // The torn outline of one of Menu03's ragged panels (its alpha), roughened further (tornLeather).
+            Bitmap outline = new Texture(m3.get("Menu03")).crop(1226, 1503, 1855, 1702);
+            sLeather = tornLeather(leather, outline);
         } catch (IOException e) {
             android.util.Log.w("DSRNative", "second screen: menu leather not loaded: " + e);
         }
         try {
             Map<String, byte[]> sheets0 = menu0;
-            Map<String, byte[]> sheets3 = readTextures(bdt, index, "/menu/menu_3.tpf.dcx", "Icon21");
+            Map<String, byte[]> sheets3 = menu3;
             sWeaponSheets = new Texture[] {new Texture(sheets0.get("Icon00")), new Texture(sheets0.get("Icon01"))};
             sGoodsSheets = new Texture[] {icons, new Texture(sheets3.get("Icon21"))};
             sSpellSheets = new Texture[] {new Texture(sheets0.get("Icon30"))};
@@ -146,6 +154,79 @@ final class GameArt {
         if (empty(b)) b = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);  // an empty cell (bare hands)
         sIcons.put(number, b);
         return b;
+    }
+
+    /**
+     * The leather scaled to the outline's size, lifted a little (1.45: its ripped edge shows on black), with the
+     * outline's alpha torn further: each side cut by layered noise up to 13% of the shorter side deep (rolling
+     * unevenness, jagged teeth, a few deep bites), frayed just inside the tear. Fixed (the same every time).
+     */
+    static Bitmap tornLeather(Bitmap leather, Bitmap outline) {
+        final int w = outline.getWidth(), h = outline.getHeight();
+        Bitmap scaled = Bitmap.createScaledBitmap(leather, w, h, true);
+        int[] px = new int[w * h], al = new int[w * h];
+        scaled.getPixels(px, 0, w, 0, 0, w, h);
+        outline.getPixels(al, 0, w, 0, 0, w, h);
+        final double depth = 0.13 * Math.min(w, h);
+        double[] top = new double[w], bot = new double[w], lef = new double[h], rig = new double[h];
+        for (int x = 0; x < w; x++) {
+            top[x] = tear(x, 3, w, depth);
+            bot[x] = tear(x, 10, w, depth);
+        }
+        for (int y = 0; y < h; y++) {
+            lef[y] = tear(y, 16, h, depth);
+            rig[y] = tear(y, 24, h, depth);
+        }
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                double m = soft(y, top[x]) * soft(h - 1 - y, bot[x]) * soft(x, lef[y]) * soft(w - 1 - x, rig[y]);
+                double inner = Math.max(0, Math.min(Math.min(y - top[x], h - 1 - y - bot[x]),
+                        Math.min(x - lef[y], w - 1 - x - rig[y])));
+                double fray = fbm(x / 7.0 + y * 0.37, 80, 3);
+                m *= clamp(1 - clamp(0.55 - fray) * Math.exp(-inner / 6.0) * 1.3);
+                int i = y * w + x, p = px[i];
+                int a = (int) Math.round((al[i] >>> 24) * m);
+                int r = Math.min(255, (int) ((p >> 16 & 255) * 1.45)), g = Math.min(255, (int) ((p >> 8 & 255) * 1.45)),
+                        b = Math.min(255, (int) ((p & 255) * 1.45));
+                px[i] = a << 24 | r << 16 | g << 8 | b;
+            }
+        return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888);
+    }
+
+    private static double tear(double t, int seed, int n, double depth) {
+        double base = fbm(t / (0.09 * n), seed, 4);
+        double rip = clamp(fbm(t / (0.025 * n), seed + 50, 4) - 0.47) * 1.9;
+        double notch = clamp(fbm(t / (0.18 * n), seed + 90, 4) - 0.62) * 3.0;
+        return depth * (0.25 + 0.55 * base + 0.45 * rip + 0.9 * notch);
+    }
+
+    private static double soft(double dist, double lim) {
+        return clamp((dist - lim) / 3.0);
+    }
+
+    private static double clamp(double v) {
+        return v < 0 ? 0 : v > 1 ? 1 : v;
+    }
+
+    private static double fbm(double x, int seed, int octaves) {
+        double v = 0, a = 0.5, f = 1;
+        for (int o = 0; o < octaves; o++) {
+            v += a * vnoise(x * f, seed + o);
+            f *= 2.1;
+            a *= 0.5;
+        }
+        return v;
+    }
+
+    private static double vnoise(double x, int seed) {
+        double i = Math.floor(x), f = x - i;
+        f = f * f * (3 - 2 * f);
+        return hash(i, seed) * (1 - f) + hash(i + 1, seed) * f;
+    }
+
+    private static double hash(double n, int seed) {
+        double v = Math.sin((n + seed * 131.7) * 12.9898) * 43758.5453;
+        return v - Math.floor(v);
     }
 
     /** The bitmap cut to its visible pixels (alpha above a faint glow), or itself if nothing shows. */

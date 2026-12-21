@@ -872,10 +872,8 @@ final class Companion {
         private void drawSoulsPlaque(Canvas c, long now) {
             final RectF r = SOULS_PLAQUE;
             if (GameArt.sLeather != null) {
-                // As the game's menus: dark leather between bronze rails.
-                art(c, GameArt.sLeather, r.left, r.top + 4, r.right, r.bottom - 4, null, 255);
-                art(c, GameArt.sRailTop, r.left - 4, r.top - 6, r.right + 4, r.top + 8, null, 255);
-                art(c, GameArt.sRailBottom, r.left - 4, r.bottom - 8, r.right + 4, r.bottom + 6, null, 255);
+                // As the game's menus: a piece of dark leather, its edges ripped (no outline).
+                art(c, GameArt.sLeather, r.left - 10, r.top - 10, r.right + 10, r.bottom + 10, null, 255);
             } else {
                 plaqueBox(c, r);
             }
