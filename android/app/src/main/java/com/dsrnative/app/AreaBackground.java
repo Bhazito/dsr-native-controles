@@ -75,7 +75,7 @@ final class AreaBackground {
             dest.set(-dx, -dy, w + dx, h + dy);
             float radius = (float) Math.hypot(w, h) / 2;
             shade.setShader(new RadialGradient(w / 2f, h / 2f, radius,
-                    new int[]{0, 0, 0x8c000000}, new float[]{0, .22f, 1}, Shader.TileMode.CLAMP));
+                    new int[]{0, 0, 0x60000000, 0xd4000000}, new float[]{0, .18f, .55f, 1}, Shader.TileMode.CLAMP));
         }
         long elapsed = Math.max(0, now - started);
         if (elapsed >= FADE_MS) previous = null;
