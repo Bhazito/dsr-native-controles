@@ -1009,15 +1009,19 @@ public final class SettingsMenu {
         toggle("detailed_logs", Strings.t("logs_t"), Strings.t("logs_n") + " " + Strings.t("changes_next"), "1", "0",
                 "0");
 
-        // Dual-screen devices (Companion.java): what the screen without the game shows.
+        // Dual-screen devices (Companion.java): the companion page on the screen without the game. With no second
+        // screen the rows are greyed out (and nothing is shown, Companion.target); they work once one is connected.
         section(Strings.t("sec_second"));
-        if (Companion.target(mA) == null) note(Strings.t("second_none"));
-        choice("second_screen", Strings.t("second_t"), Strings.t("second_n"),
-                new String[] {Companion.MODE_COMPANION, Companion.MODE_BLACK, Companion.MODE_OFF},
-                new String[] {Strings.t("second_companion"), Strings.t("second_black"), Strings.t("second_off")},
+        final boolean hasSecond = Companion.target(mA) != null;
+        if (!hasSecond) note(Strings.t("second_none"));
+        final int secondFirst = mBody.getChildCount();
+        toggle("second_screen", Strings.t("second_t"), Strings.t("second_n"), Companion.MODE_COMPANION, Companion.MODE_OFF,
                 Companion.MODE_COMPANION);
         toggle("second_screen_fps", Strings.t("second_fps_t"), null, "1", "0", "1");
-        toggle("hide_hud", Strings.t("hidehud_t"), Strings.t("hidehud_n"), "all", "off", "off");
+        toggle("hide_hud", Strings.t("hidehud_t"), Strings.t("hidehud_n"), "all", "off", "all");
+        toggle("second_screen_bg", Strings.t("secbg_t"), Strings.t("secbg_n"), "1", "0", "1");
+        if (!hasSecond)
+            for (int i = secondFirst; i < mBody.getChildCount(); i++) greyOut(mBody.getChildAt(i));
 
         section(Strings.t("sec_folder"));
         String custom = mValues.containsKey("game_dir") ? mValues.get("game_dir") : "";
@@ -2864,6 +2868,23 @@ public final class SettingsMenu {
         showTab(TAB_GRAPHICS);  // the slider shows the new scale
     }
 
+    /** A row shown but not usable: dimmed, and no part of it takes touches or focus. */
+    private static void greyOut(View v) {
+        v.setAlpha(0.38f);
+        v.setEnabled(false);
+        v.setClickable(false);
+        v.setFocusable(false);
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                View c = g.getChildAt(i);
+                c.setEnabled(false);
+                c.setClickable(false);
+                c.setFocusable(false);
+            }
+        }
+    }
+
     private void applyChoice(String key, String title, String value) {
         if (key.equals("performance_mode")) performanceScale("1".equals(value));
         if (key.startsWith("cheat_") && "1".equals(value)) backupSaveOnce();
@@ -2876,7 +2897,8 @@ public final class SettingsMenu {
         if (key.equals("fps_counter")) {
             FpsCounter.apply(mA, FpsCounter.mode(value));
             now = true;
-        } else if (key.equals("second_screen") || key.equals("second_screen_fps") || key.equals("hide_hud")) {
+        } else if (key.equals("second_screen") || key.equals("second_screen_fps") || key.equals("hide_hud")
+                || key.equals("second_screen_bg")) {
             Companion.apply(mA, key, value);
             now = true;
         } else if (key.equals("keep_alive")) {

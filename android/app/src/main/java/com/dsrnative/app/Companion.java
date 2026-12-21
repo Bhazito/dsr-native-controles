@@ -41,7 +41,7 @@ import java.util.Map;
  * only redrawn when something on it changes, a few times a second at most outside short animations.
  *
  * settings.txt: second_screen = companion (default) | black (kept black) | off (left to Android);
- * second_screen_fps = 1 (default) | 0; hide_hud = off (default) | all (on). The game runs on the screen the
+ * second_screen_fps = 1 (default) | 0; hide_hud = all (on, default) | off; second_screen_bg = 1 (default) | 0. The game runs on the screen the
  * player opened the app on; the page goes on the other one.
  *
  * Controller: a tap on this screen can make Android move the input focus here, and the game's window would stop
@@ -59,12 +59,15 @@ final class Companion {
     private static Screen sScreen;
     private static String sMode = MODE_COMPANION;
     private static boolean sFps = true, sStarted = true, sListening;
-    // settings.txt hide_hud: off (default) | all: the game's whole HUD hidden while the companion page is on screen
-    // (the page shows all of it). "companion" (an earlier, partial choice) counts as on.
-    private static int sHideLevel = 0, sHudSent = -1;
+    // settings.txt hide_hud: all (default) | off: the game's whole HUD hidden while the companion page is on screen
+    // (the page shows all of it; only then, so a single-screen device keeps it). "companion" (an earlier, partial
+    // choice) counts as on.
+    private static int sHideLevel = 2, sHudSent = -1;
+    // settings.txt second_screen_bg: 1 (default) | 0: the area backgrounds behind the in-game page.
+    static boolean sBackgrounds = true;
 
     static int hideLevel(String v) {
-        return "all".equals(v) || "companion".equals(v) ? 2 : 0;
+        return "off".equals(v) ? 0 : 2;
     }
 
     static String mode(String v) {
@@ -76,6 +79,7 @@ final class Companion {
         sMode = mode(v.get("second_screen"));
         sFps = !"0".equals(v.get("second_screen_fps"));
         sHideLevel = hideLevel(v.get("hide_hud"));
+        sBackgrounds = !"0".equals(v.get("second_screen_bg"));
         sHudSent = -1;  // a new game start: send it again
         // The game's own HUD pieces and Estus icon, from the player's game files (GameArt); redrawn once they are in.
         GameArt.load(SettingsMenu.gameDir(), () -> sHandler.post(() -> {
@@ -102,6 +106,10 @@ final class Companion {
         if (key.equals("second_screen")) sMode = mode(value);
         else if (key.equals("second_screen_fps")) sFps = !"0".equals(value);
         else if (key.equals("hide_hud")) sHideLevel = hideLevel(value);
+        else if (key.equals("second_screen_bg")) {
+            sBackgrounds = !"0".equals(value);
+            if (sScreen != null && sScreen.mPage != null) sScreen.mPage.invalidate();
+        }
         sActivity = a;
         update();
     }
@@ -439,8 +447,10 @@ final class Companion {
             }
             int view = phase == 1 ? VIEW_LIT : phase == 2 && inGame ? VIEW_PLAY
                     : phase == 2 && mView == VIEW_PLAY ? VIEW_PLAY : VIEW_UNLIT;
-            if (view == VIEW_PLAY && inGame) mArea.select(this, mSt[15]);
+            if (view == VIEW_PLAY && inGame && sBackgrounds) mArea.select(this, mSt[15]);
             if (view != mView) {
+                // Leaving a death (the page faded to black) for the loading or title screen: fade back in quickly.
+                if (view != VIEW_PLAY && mView == VIEW_PLAY && mDiedAt != 0) mFromBlackAt = now;
                 if (view != VIEW_PLAY) mFire.transition(now, view == VIEW_LIT, mView == VIEW_PLAY);
                 mView = view;
                 mViewAt = now;
@@ -577,8 +587,11 @@ final class Companion {
         /** Something moves: the damage trail, the souls counter fading, low HP pulsing, the idle flame. */
         private static final long DIE_FADE_MS = 3000;  // the page's slow fade to black on death
         private long mDiedAt;  // when the player died (0: alive)
+        private static final long BACK_IN_MS = 600;  // the quick fade back in on the loading screen after a death
+        private long mFromBlackAt = -BACK_IN_MS;
 
         private boolean animating(long now) {
+            if (mView != VIEW_PLAY && now - mFromBlackAt < BACK_IN_MS) return true;
             if (mView == VIEW_PLAY && mInGame && mDiedAt != 0 && now - mDiedAt < DIE_FADE_MS) return true;
             if (mView == VIEW_LIT) return true;  // the fire
             if (mView == VIEW_UNLIT) return mFire.active(now);
@@ -599,7 +612,7 @@ final class Companion {
             final long now = SystemClock.uptimeMillis();
             if (mBackground == null && getWidth() > 0 && getHeight() > 0) mBackground = background(getWidth(), getHeight());
             c.drawColor(0xFF000000);
-            if (mView == VIEW_PLAY && mInGame) mArea.draw(c, this, now);
+            if (mView == VIEW_PLAY && mInGame && sBackgrounds) mArea.draw(c, this, now);
             if (mBackground != null) c.drawBitmap(mBackground, 0, 0, null);
 
             // The damage trail shrinks to the HP after a short hold.
@@ -616,6 +629,10 @@ final class Companion {
                 drawBonfire(c, now, mView == VIEW_LIT);
                 drawTopBar(c, false);
                 c.restore();
+                if (now - mFromBlackAt < BACK_IN_MS) {  // back from a death: out of the black
+                    float x = (now - mFromBlackAt) / (float) BACK_IN_MS;
+                    c.drawColor(Math.round((1f - x * x * (3 - 2 * x)) * 255) << 24);
+                }
                 return;
             }
             final float fade = Math.min(1f, (now - mViewAt) / 450f);
