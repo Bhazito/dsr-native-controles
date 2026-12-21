@@ -132,6 +132,25 @@ final class AppFolder {
         GameActivity.showImmersive(sDialog);
     }
 
+    /**
+     * Settings > Choose another app folder: the same three choices as on the first start (Select folder / Use
+     * system folder / Continue using Downloads). A folder other than the one in use is confirmed, then the files are
+     * moved at the next start (fromMenu).
+     */
+    static void askFromMenu(final Activity a) {
+        final int lang = lang(a);
+        String cur = sDir != null ? sDir : currentDir(a);
+        AlertDialog d = new AlertDialog.Builder(a, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(Strings.tl(lang, "af_title"))
+                .setMessage(Strings.tl(lang, "af_menu_msg", cur == null ? systemDir(a) : cur, systemDir(a)))
+                .setCancelable(true)
+                .setPositiveButton(Strings.tl(lang, "af_pick"), (dd, w) -> pick(a, true))
+                .setNegativeButton(Strings.tl(lang, "af_system"), (dd, w) -> fromMenu(a, systemDir(a)))
+                .setNeutralButton(Strings.tl(lang, "af_downloads"), (dd, w) -> fromMenu(a, downloadsDir()))
+                .create();
+        GameActivity.showImmersive(d);
+    }
+
     /** The system folder picker; the result comes to onPicked. */
     static void pick(Activity a, boolean fromMenu) {
         sPickFromMenu = fromMenu;
