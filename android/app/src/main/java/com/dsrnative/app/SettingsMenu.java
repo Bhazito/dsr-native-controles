@@ -1017,8 +1017,7 @@ public final class SettingsMenu {
                 new String[] {Strings.t("second_companion"), Strings.t("second_black"), Strings.t("second_off")},
                 Companion.MODE_COMPANION);
         toggle("second_screen_fps", Strings.t("second_fps_t"), null, "1", "0", "1");
-        choice("hide_hud", Strings.t("hidehud_t"), Strings.t("hidehud_n"), new String[] {"off", "companion", "all"},
-                new String[] {Strings.t("hidehud_off"), Strings.t("hidehud_companion"), Strings.t("hidehud_all")}, "off");
+        toggle("hide_hud", Strings.t("hidehud_t"), Strings.t("hidehud_n"), "all", "off", "off");
 
         section(Strings.t("sec_folder"));
         String custom = mValues.containsKey("game_dir") ? mValues.get("game_dir") : "";

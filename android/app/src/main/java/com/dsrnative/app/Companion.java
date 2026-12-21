@@ -41,7 +41,7 @@ import java.util.Map;
  * only redrawn when something on it changes, a few times a second at most outside short animations.
  *
  * settings.txt: second_screen = companion (default) | black (kept black) | off (left to Android);
- * second_screen_fps = 1 (default) | 0; hide_hud = off (default) | companion | all. The game runs on the screen the
+ * second_screen_fps = 1 (default) | 0; hide_hud = off (default) | all (on). The game runs on the screen the
  * player opened the app on; the page goes on the other one.
  *
  * Controller: a tap on this screen can make Android move the input focus here, and the game's window would stop
@@ -59,12 +59,12 @@ final class Companion {
     private static Screen sScreen;
     private static String sMode = MODE_COMPANION;
     private static boolean sFps = true, sStarted = true, sListening;
-    // settings.txt hide_hud: off (default) | companion (the gauges and souls the page shows) | all (also the item
-    // slots and status bars). Only while the companion page is on screen.
+    // settings.txt hide_hud: off (default) | all: the game's whole HUD hidden while the companion page is on screen
+    // (the page shows all of it). "companion" (an earlier, partial choice) counts as on.
     private static int sHideLevel = 0, sHudSent = -1;
 
     static int hideLevel(String v) {
-        return "all".equals(v) ? 2 : "companion".equals(v) ? 1 : 0;
+        return "all".equals(v) || "companion".equals(v) ? 2 : 0;
     }
 
     static String mode(String v) {
@@ -460,6 +460,14 @@ final class Companion {
                     mTrail = hp;
                     mSouls = souls;
                 }
+                if (hp <= 0 && mDiedAt == 0) {
+                    // Died: the page fades to black (already black if it first shows on a dead player).
+                    mDiedAt = fresh || mHp <= 0 ? now - DIE_FADE_MS : now;
+                    dirty = true;
+                } else if (hp > 0 && mDiedAt != 0) {
+                    mDiedAt = 0;
+                    dirty = true;
+                }
                 if (hp < mHp && mHp > 0) {
                     if (mTrail < mHp) mTrail = mHp;  // the trail starts where the bar was
                     mHitAt = now;
@@ -567,7 +575,11 @@ final class Companion {
         private boolean mAnimating;
 
         /** Something moves: the damage trail, the souls counter fading, low HP pulsing, the idle flame. */
+        private static final long DIE_FADE_MS = 3000;  // the page's slow fade to black on death
+        private long mDiedAt;  // when the player died (0: alive)
+
         private boolean animating(long now) {
+            if (mView == VIEW_PLAY && mInGame && mDiedAt != 0 && now - mDiedAt < DIE_FADE_MS) return true;
             if (mView == VIEW_LIT) return true;  // the fire
             if (mView == VIEW_UNLIT) return mFire.active(now);
             if (now - mViewAt < 450) return true;  // fading in
@@ -616,7 +628,6 @@ final class Companion {
                 drawGauges(c, now);
                 drawEquipment(c);
                 drawSoulsPlaque(c, now);  // (the Estus count is on the quick item slot)
-                if (mHp <= 0) drawDied(c);
             } else {
                 drawBonfire(c, now, false);
             }
@@ -627,6 +638,11 @@ final class Companion {
             drawButton(c, mSleepBtn, Strings.t("cmp_sleep"), mPressed == 1, bs);
             c.restore();
             if (mInGame && mHp > 0 && mHp < mMaxHp * 0.3f) lowHpEdges(c, now);
+            if (mInGame && mDiedAt != 0) {
+                // Death: everything slowly fades to black, and stays black until the player is back.
+                float x = Math.min(1f, (now - mDiedAt) / (float) DIE_FADE_MS);
+                c.drawColor(Math.round(x * x * (3 - 2 * x) * 255) << 24);
+            }
             if (fade < 1f) c.restore();
         }
 
@@ -1138,14 +1154,6 @@ final class Companion {
                 String s = (mSoulDelta > 0 ? "+" : "−") + mNumbers.format(Math.abs(mSoulDelta));
                 text(c, s, r - 34, t + 112 - Math.min(1f, since / 2000f) * 14, 40, col, Paint.Align.RIGHT, false, 0.02f);
             }
-        }
-
-        private void drawDied(Canvas c) {
-            mFill.setShader(new LinearGradient(0, 380, 0, 640, new int[] {0x00000000, 0xE0000000, 0xE0000000, 0x00000000},
-                    new float[] {0f, 0.3f, 0.7f, 1f}, Shader.TileMode.CLAMP));
-            c.drawRect(0, 380, W, 640, mFill);
-            mFill.setShader(null);
-            text(c, upper(Strings.t("cmp_died")), W / 2, 548, 120, BLOOD, Paint.Align.CENTER, false, 0.12f);
         }
 
         // ---- the bonfire (title and loading screens) ------------------------------------------------------------
