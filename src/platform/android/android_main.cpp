@@ -51,6 +51,7 @@
 #include "hle/nvn/backend.h"
 #include "hle/nvn/hud_layout.h"
 #include "hle/video.h"
+#include "runtime/area.h"
 #include "runtime/builtin_cheats.h"
 #include "runtime/hud_hide.h"
 #include "runtime/runtime.h"
@@ -1573,10 +1574,11 @@ jint JNICALL MenuFrameGraph(JNIEnv* env, jclass, jint series, jfloatArray out) {
 jint JNICALL MenuStatus(JNIEnv* env, jclass, jintArray out) {
     dsr::cheats::builtin::PlayerStatus st{};
     if (!out || env->GetArrayLength(out) < 9 || !g_game_started || !dsr::cheats::builtin::GetStatus(&st)) return 0;
-    const jint v[15] = {st.hp,          st.max_hp,       st.sp,   st.max_sp,         st.souls,
+    const jint v[16] = {st.hp,          st.max_hp,       st.sp,   st.max_sp,         st.souls,
                         st.humanity,    st.estus,        st.estus_level, st.chr_type, st.left_weapon,
-                        st.right_weapon, st.item,        st.item_count,  st.spell,    st.spell_uses};
-    env->SetIntArrayRegion(out, 0, std::min<jint>(15, env->GetArrayLength(out)), v);
+                        st.right_weapon, st.item,        st.item_count,  st.spell,    st.spell_uses,
+                        dsr::area::current.load(std::memory_order_relaxed)};  // optional background ID
+    env->SetIntArrayRegion(out, 0, std::min<jint>(16, env->GetArrayLength(out)), v);
     return 1;
 }
 

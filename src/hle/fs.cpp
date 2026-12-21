@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "runtime/area.h"
 #include "runtime/trophy_guard.h"
 #include "common/log.h"
 #include "common/profiler.h"
@@ -400,6 +401,18 @@ static void LogReadFailure(const HostFile* f, int64_t off, size_t size, size_t d
     LOGW(kTag, "ReadFile('%s', offset %lld, %zu bytes): %s%s, %zu bytes read", f->path.c_str(), (long long)off, size,
          err ? "failed: " : "short read", err ? strerror(err) : "", done);
 }
+// Observe complete character transfers only. Do not change the game's save buffers or its IO.
+static void AreaFromSave(const HostFile* f, int64_t off, const void* data, size_t size) {
+    using namespace dsr::area;
+    if (size != kSize || off < kFirst || off >= kFirst + 10 * kSize || (off - kFirst) % kSize != 0) return;
+    const auto& dir = dsr::GetRuntime().config.save_dir;
+    if (dir.empty() || f->path.compare(0, dir.size(), dir) != 0 || std::strcmp(BaseName(f->path), "DRAKS0005.sl2") != 0)
+        return;
+    int scene = FromSlot(data, size);
+    if (current.exchange(scene, std::memory_order_relaxed) != scene)
+        LOGI(kTag, "Companion background: %d", scene);
+}
+
 static uint32_t ReadImpl(size_t* out, HostFile* f, int64_t off, void* buf, size_t size, bool must_fill) {
     size_t done = 0;
     // The kernel writing a page the write tracking made read-only fails (EFAULT) instead of faulting.
@@ -420,6 +433,7 @@ static uint32_t ReadImpl(size_t* out, HostFile* f, int64_t off, void* buf, size_
         if (r == 0) break;
         done += size_t(r);
     }
+    if (done == size) AreaFromSave(f, off, buf, size);
     if (done != size && must_fill) LogReadFailure(f, off, size, done, 0);
     if (out) *out = done;
     return kOk;
@@ -443,6 +457,7 @@ HLE_FUNC(_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm, uint32_t, fs_ReadFileOut,
 HLE_FUNC(_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE, uint32_t, fs_WriteFile,
          (HostFile * f, int64_t off, const void* buf, size_t size, const int* option)) {
     FS_TIMED(kFsWrite, FS_CALLER, BaseName(f->path), size);
+    AreaFromSave(f, off, buf, size);
     dsr::trophies::NoteSaveAccess(f->path, off, size, true);
     if (SaveWriteUnchanged(f->path, off, buf, size)) return fs_timer_.Ret(kOk);  // already on disk
     f->dirty = true;

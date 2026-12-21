@@ -26,6 +26,7 @@
 #include "loader/dynamic_thunks.h"
 #include "loader/nso.h"
 #include "loader/sha256.h"
+#include "runtime/area.h"
 #include "runtime/mods.h"
 
 static int g_failures = 0;
@@ -1517,8 +1518,47 @@ static void TestMods() {
     CHECK(system(cmd.c_str()) == 0);
 }
 
+static void TestAreaBackground() {
+    using namespace dsr::area;
+    // One representative point per asset in numerical order, including both states of shared maps.
+    struct Landmark { int map; float x, y, z; };
+    const Landmark landmarks[] = {
+        {181, 5, 196, 6}, {102, -52, -61, 56}, {101, 3, -10, -61}, {101, -73, -44, -17},
+        {101, 10, 32, 126}, {100, -120, -74, 12}, {140, -198, -215, 100}, {140, 54, -243, 123},
+        {160, 155, -174, -85}, {120, 258, -3, -12}, {120, 153, -74, -191}, {150, 72, 60, 301},
+        {151, 370, 117, 255}, {151, 370, 117, 255}, {110, -23, 52, 944}, {170, 378, 270, 552},
+        {170, 139, 137, 825}, {151, 392, 70, 255}, {160, -50, -136, 51}, {160, -50, -136, 51},
+        {160, 85, -311, 3}, {130, 44, -119, 203}, {131, 76, -214, 44}, {132, -319, -236, 122},
+        {132, -388, -408, 155}, {141, 195, -267, 130}, {141, 456, -380, 169}, {180, 53, -63, 107},
+        {180, 387, -118, 190}, {121, 898, -329, 452}, {121, 972, -314, 583}, {121, 844, -373, 728},
+        {121, 1041, -332, 876}, {121, 863, -448, 911}, {121, 854, -577, 848}, {121, 1250, -445, 677},
+    };
+    std::vector<uint8_t> slot(kSize);
+    auto put = [&](size_t off, uint32_t value) { std::memcpy(slot.data() + off, &value, 4); };
+    CHECK(FromSlot(slot.data(), slot.size()) == 0);
+    put(0x10, 0x41);
+    put(0x44, 0x1f249);
+    put(0x54, 0x36051);
+    int id = 0;
+    for (const auto& p : landmarks) {
+        ++id;
+        slot[0x17] = uint8_t(p.map / 10);
+        slot[0x16] = uint8_t(p.map % 10);
+        float pos[] = {p.x, p.y, p.z, 1.f};
+        std::memcpy(slot.data() + 0x36061, pos, sizeof(pos));
+        put(0x1f259 + 14 * 0x500 + 48, id == 14 ? 0x8000 : 0);
+        put(0x1f259 + 15 * 0x500 + 12, id == 20 ? 0x08000000 : 0);
+        CHECK(FromSlot(slot.data(), slot.size()) == id);
+    }
+    CHECK(FromSlot(slot.data(), 16) == 0);
+    put(0x54, 0xffffffff);
+    CHECK(FromSlot(slot.data(), slot.size()) == 0);
+    CHECK(Scene(999, 0, 0, 0, false, false) == 0);
+}
+
 int main() {
     struct T { const char* name; void (*fn)(); } tests[] = {
+        {"area_background", TestAreaBackground},
         {"lz4", TestLz4},
         {"shader_disk_cache", TestShaderDiskCache},
         {"sha256", TestSha256},

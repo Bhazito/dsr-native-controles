@@ -329,12 +329,13 @@ final class Companion {
         private final Path mPath = new Path();
         private final NumberFormat mNumbers = NumberFormat.getIntegerInstance(Locale.getDefault());
         private Bitmap mBackground;
+        private final AreaBackground mArea = new AreaBackground();
         private float mScale = 1f, mOffX, mOffY;
 
         private String mMode = MODE_COMPANION;
         private boolean mFps = true;
         boolean mSleeping;  // "Screen off": the game's HUD comes back meanwhile
-        private final int[] mSt = new int[15];
+        private final int[] mSt = new int[16];
         private boolean mHollow = true;  // ChrType 8: the counter's digits are grey, as in the HUD
         // What the page shows: the title screen and other screens before play get an unlit bonfire on black, a
         // loading screen a lit one, and play (the HUD running and the character loaded) the numbers.
@@ -400,6 +401,7 @@ final class Companion {
         @Override
         protected void onDetachedFromWindow() {
             sHandler.removeCallbacks(mTick);
+            mArea.clear();
             super.onDetachedFromWindow();
         }
 
@@ -437,6 +439,7 @@ final class Companion {
             }
             int view = phase == 1 ? VIEW_LIT : phase == 2 && inGame ? VIEW_PLAY
                     : phase == 2 && mView == VIEW_PLAY ? VIEW_PLAY : VIEW_UNLIT;
+            if (view == VIEW_PLAY && inGame) mArea.select(this, mSt[15]);
             if (view != mView) {
                 if (view != VIEW_PLAY) mFire.transition(now, view == VIEW_LIT, mView == VIEW_PLAY);
                 mView = view;
@@ -583,8 +586,9 @@ final class Companion {
             }
             final long now = SystemClock.uptimeMillis();
             if (mBackground == null && getWidth() > 0 && getHeight() > 0) mBackground = background(getWidth(), getHeight());
+            c.drawColor(0xFF000000);
+            if (mView == VIEW_PLAY && mInGame) mArea.draw(c, this, now);
             if (mBackground != null) c.drawBitmap(mBackground, 0, 0, null);
-            else c.drawColor(0xFF000000);
 
             // The damage trail shrinks to the HP after a short hold.
             if (mTrail > mHp) {
@@ -626,12 +630,10 @@ final class Companion {
             if (fade < 1f) c.restore();
         }
 
-        /** The still background: warm dark centre, darker edges, faint ornament lines. Drawn once per size. */
+        /** The transparent frame over the area scenery. Drawn once per size. */
         private Bitmap background(int w, int h) {
             Bitmap b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
             Canvas c = new Canvas(b);
-            // Pure black, like the game's title screen and menus.
-            c.drawColor(0xFF000000);
             // A thin inset frame, like the game's menus.
             c.translate(mOffX, mOffY);
             c.scale(mScale, mScale);
