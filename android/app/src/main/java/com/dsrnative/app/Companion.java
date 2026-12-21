@@ -82,6 +82,10 @@ final class Companion {
             if (sScreen != null && sScreen.mPage != null) sScreen.mPage.invalidate();
         }));
         // The game's own bonfire model, for the title and loading screens (Bonfire3D).
+        // Item names and icon numbers, for the equipment cross.
+        GameItems.load(SettingsMenu.gameDir(), () -> sHandler.post(() -> {
+            if (sScreen != null && sScreen.mPage != null) sScreen.mPage.invalidate();
+        }));
         Bonfire3D.load(SettingsMenu.gameDir(), () -> sHandler.post(() -> {
             if (sScreen != null && sScreen.mPage != null) sScreen.mPage.invalidate();
         }));
@@ -330,7 +334,7 @@ final class Companion {
         private String mMode = MODE_COMPANION;
         private boolean mFps = true;
         boolean mSleeping;  // "Screen off": the game's HUD comes back meanwhile
-        private final int[] mSt = new int[9];
+        private final int[] mSt = new int[15];
         private boolean mHollow = true;  // ChrType 8: the counter's digits are grey, as in the HUD
         // What the page shows: the title screen and other screens before play get an unlit bonfire on black, a
         // loading screen a lit one, and play (the HUD running and the character loaded) the numbers.
@@ -340,6 +344,8 @@ final class Companion {
         private final BonfireCycle mFire = new BonfireCycle();
         private boolean mInGame;
         private int mHp, mMaxHp = 1, mSp, mMaxSp = 1, mSouls, mHumanity, mEstus = -1, mEstusLevel = -1;
+        // Equipment (param ids, -1 none): weapon in each hand, the quick item and spell selected, their counts.
+        private int mLeft = -1, mRight = -1, mItem = -1, mItemCount = -1, mSpell = -1, mSpellUses = -1;
         private float mTrail;           // HP a moment ago: the pale part of the bar that follows damage
         private long mHitAt;            // when HP last dropped
         private int mSoulDelta;         // souls gained (+) or lost / spent (-) lately, shown above the counter
@@ -353,7 +359,7 @@ final class Companion {
         private int mPressed = -1;      // button held down: 0 menu, 1 screen off
 
         // Buttons in design space.
-        private final RectF mMenuBtn = new RectF(330, 880, 610, 990), mSleepBtn = new RectF(630, 880, 910, 990);
+        private final RectF mMenuBtn = new RectF(877, 942, 1005, 1022), mSleepBtn = new RectF(1017, 942, 1175, 1022);
 
         Page(Context c) {
             super(c);
@@ -475,6 +481,15 @@ final class Companion {
                 mHumanity = mSt[5];
                 mEstus = mSt[6];
                 mEstusLevel = mSt[7];
+                if (mSt[9] != mLeft || mSt[10] != mRight || mSt[11] != mItem || mSt[12] != mItemCount
+                        || mSt[13] != mSpell || mSt[14] != mSpellUses)
+                    dirty = true;
+                mLeft = mSt[9];
+                mRight = mSt[10];
+                mItem = mSt[11];
+                mItemCount = mSt[12];
+                mSpell = mSt[13];
+                mSpellUses = mSt[14];
                 boolean hollow = mSt[8] == 8;
                 if (hollow != mHollow) {
                     mHollow = hollow;
@@ -594,10 +609,10 @@ final class Companion {
             c.scale(mScale, mScale);
             drawTopBar(c, true);
             if (mInGame) {
-                drawStatus(c, now);
-                divider(c, 492);
-                drawEstus(c);
-                drawSouls(c, now);
+                drawGauges(c, now);
+                drawEquipment(c);
+                drawEstusPlaque(c);
+                drawSoulsPlaque(c, now);
                 if (mHp <= 0) drawDied(c);
             } else {
                 drawBonfire(c, now, false);
@@ -623,7 +638,7 @@ final class Companion {
             f.setStrokeWidth(2f);
             f.setColor(0x55383838);
             c.drawRoundRect(new RectF(22, 22, W - 22, H - 22), 26, 26, f);
-            f.setColor(0x22C9A55C);
+            f.setColor(0x99C9A55C);  // the gold frame, as in the user's mockup
             c.drawRoundRect(new RectF(30, 30, W - 30, H - 30), 22, 22, f);
             return b;
         }
@@ -699,6 +714,166 @@ final class Companion {
                 text(c, mBattery, left - 14, 84, 36, PARCHMENT, Paint.Align.RIGHT, false, 0.02f);
             }
             if (full) divider(c, 118);
+        }
+
+        // ---- the in-game page (the layout of the user's mockup) --------------------------------------------------
+
+        /** Humanity counter at the top left; HP and stamina gauges to its right. */
+        private void drawGauges(Canvas c, long now) {
+            final float cx = 200, cy = 300;
+            final boolean low = mHp > 0 && mHp < mMaxHp * 0.3f;
+            final float pulse = low ? 0.5f + 0.5f * (float) Math.sin(now / 160.0) : 0f;
+            final float l = 366, r = W - 62;
+            if (GameArt.ready()) {
+                humanityArt(c, cx, cy, 124);
+                gauge(c, l, 206, r, 296, mHp / (float) mMaxHp, mTrail / mMaxHp, GameArt.sRed, mHpGain, pulse);
+                gauge(c, l, 352, r, 424, mSp / (float) mMaxSp, 0f, GameArt.sGreen, mSpGain, 0f);
+                return;
+            }
+            // Before the game's art is read (or without it): our own orb and bars.
+            mFill.setShader(new RadialGradient(cx - 40, cy - 44, 168, new int[] {0xFF4A4238, 0xFF1A1612, 0xFF060505},
+                    new float[] {0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
+            c.drawCircle(cx, cy, 112, mFill);
+            mFill.setShader(null);
+            mStroke.setStrokeWidth(3f);
+            mStroke.setColor(GOLD_DIM);
+            c.drawCircle(cx, cy, 112, mStroke);
+            text(c, String.valueOf(mHumanity), cx, cy + 36, 104, mHollow ? DIM : PARCHMENT, Paint.Align.CENTER, false, 0f);
+            bar(c, l + 8, 228, r - 8, 274, mHp / (float) mMaxHp, mTrail / mMaxHp, HP_LO, HP_HI, pulse);
+            bar(c, l + 8, 370, r - 8, 406, mSp / (float) mMaxSp, 0f, SP_LO, SP_HI, 0f);
+        }
+
+        // The equipment cross (as the game's HUD lays it out): left hand, spell (top), right hand, quick item
+        // (bottom). Each slot's rectangle in design space.
+        private static final RectF SLOT_LEFT = new RectF(75, 688, 235, 878), SLOT_TOP = new RectF(238, 595, 393, 780),
+                SLOT_RIGHT = new RectF(400, 690, 550, 878), SLOT_BOTTOM = new RectF(238, 790, 393, 975);
+
+        private void drawEquipment(Canvas c) {
+            slot(c, SLOT_LEFT, GameArt.sSlotLeft, GameItems.weaponIcon(mLeft), -1);
+            slot(c, SLOT_RIGHT, GameArt.sSlotRight, GameItems.weaponIcon(mRight), -1);
+            slot(c, SLOT_TOP, GameArt.sSlotTop, mSpell >= 0 ? GameItems.spellIcon(mSpell) : -1, mSpell >= 0 ? mSpellUses : -1);
+            slot(c, SLOT_BOTTOM, GameArt.sSlotBottom, mItem >= 0 ? GameItems.goodsIcon(mItem) : -1,
+                    mItem >= 0 ? mItemCount : -1);
+            if (!GameItems.ready()) return;
+            // Titles, placed in the free space around the cross like the game's HUD names its spell and item.
+            final int col = PARCHMENT;
+            if (mSpell >= 0) title(c, GameItems.spellName(mSpell), 408, 642, 452, 30, col, Paint.Align.LEFT);
+            if (mRight >= 0) title(c, GameItems.weaponName(mRight), 566, 796, 296, 30, col, Paint.Align.LEFT);
+            if (mItem >= 0) title(c, GameItems.goodsName(mItem), 408, 938, 452, 30, col, Paint.Align.LEFT);
+            if (mLeft >= 0) {
+                // Above the left slot, centred on it: two lines if the name is long.
+                String n = GameItems.weaponName(mLeft);
+                if (n != null) {
+                    String[] lines = wrap(n, 158, 26);
+                    float y = SLOT_LEFT.top - 16 - (lines.length - 1) * 30;
+                    for (String line : lines) {
+                        title(c, line, SLOT_LEFT.centerX(), y, 158, 26, col, Paint.Align.CENTER);
+                        y += 30;
+                    }
+                }
+            }
+        }
+
+        /** One slot: the game's frame, the item's icon in it, and a count at its lower right (if count >= 0). */
+        private void slot(Canvas c, RectF r, android.graphics.Bitmap frame, int iconNumber, int count) {
+            if (frame != null) {
+                art(c, frame, r.left, r.top, r.right, r.bottom, null, 255);
+            } else {
+                mR.set(r.left + 8, r.top + 8, r.right - 8, r.bottom - 8);
+                mFill.setColor(0xFF111317);
+                c.drawRoundRect(mR, 10, 10, mFill);
+            }
+            android.graphics.Bitmap icon = iconNumber >= 0 && GameArt.ready() ? GameArt.icon(iconNumber) : null;
+            if (icon != null && icon.getWidth() > 1) {
+                float ih = r.height() * 0.80f, iw = ih * icon.getWidth() / icon.getHeight();
+                float x = r.centerX() - iw / 2f, y = r.centerY() - ih / 2f;
+                art(c, icon, x, y, x + iw, y + ih, null, 255);
+            }
+            if (count >= 0) text(c, String.valueOf(count), r.right - 18, r.bottom - 22, 34, PARCHMENT, Paint.Align.RIGHT, false, 0f);
+        }
+
+        /** A one-line title, shortened with "…" to fit maxWidth. */
+        private void title(Canvas c, String s, float x, float y, float maxWidth, float size, int color, Paint.Align align) {
+            if (s == null || s.isEmpty()) return;
+            mText.setTypeface(mSerif);
+            mText.setTextSize(size);
+            mText.setLetterSpacing(0.02f);
+            if (mText.measureText(s) > maxWidth) {
+                while (s.length() > 1 && mText.measureText(s + "…") > maxWidth) s = s.substring(0, s.length() - 1).trim();
+                s = s + "…";
+            }
+            text(c, s, x, y, size, color, align, false, 0.02f);
+        }
+
+        /** Words into at most two lines of maxWidth (the second shortened by title()). */
+        private String[] wrap(String s, float maxWidth, float size) {
+            mText.setTypeface(mSerif);
+            mText.setTextSize(size);
+            mText.setLetterSpacing(0.02f);
+            if (mText.measureText(s) <= maxWidth) return new String[] {s};
+            String[] words = s.split(" ");
+            StringBuilder first = new StringBuilder();
+            int i = 0;
+            for (; i < words.length; i++) {
+                String next = first.length() == 0 ? words[i] : first + " " + words[i];
+                if (first.length() > 0 && mText.measureText(next) > maxWidth) break;
+                first.setLength(0);
+                first.append(next);
+            }
+            if (i >= words.length) return new String[] {first.toString()};
+            StringBuilder rest = new StringBuilder();
+            for (; i < words.length; i++) rest.append(rest.length() == 0 ? "" : " ").append(words[i]);
+            return new String[] {first.toString(), rest.toString()};
+        }
+
+        private static final RectF ESTUS_PLAQUE = new RectF(877, 640, 1175, 750), SOULS_PLAQUE = new RectF(877, 787, 1175, 897);
+
+        /** A dark rounded plaque with a thin grey edge. */
+        private void plaqueBox(Canvas c, RectF r) {
+            mFill.setShader(new LinearGradient(0, r.top, 0, r.bottom, 0xFF1B1B1B, 0xFF0F0F0F, Shader.TileMode.CLAMP));
+            c.drawRoundRect(r, 22, 22, mFill);
+            mFill.setShader(null);
+            mStroke.setStrokeWidth(2f);
+            mStroke.setColor(0xFF3A3A3A);
+            c.drawRoundRect(r, 22, 22, mStroke);
+        }
+
+        private void drawEstusPlaque(Canvas c) {
+            final RectF r = ESTUS_PLAQUE;
+            plaqueBox(c, r);
+            final boolean has = mEstus > 0;
+            if (GameArt.ready()) {
+                android.graphics.Bitmap icon = has ? GameArt.sEstusFull : GameArt.sEstusEmpty;
+                float ih = 98, iw = ih * icon.getWidth() / icon.getHeight();
+                float x = r.left + 62 - iw / 2f, y = r.centerY() - ih / 2f;
+                art(c, icon, x, y, x + iw, y + ih, null, 255);
+            }
+            if (mEstusLevel > 0) text(c, "+" + mEstusLevel, r.left + 112, r.bottom - 22, 28, GOLD, Paint.Align.LEFT, false, 0f);
+            String count = mEstus < 0 ? "–" : String.valueOf(mEstus);
+            text(c, count, r.right - 34, r.centerY() + 26, 74, mEstus == 0 ? DIM : PARCHMENT, Paint.Align.RIGHT, false, 0f);
+        }
+
+        private void drawSoulsPlaque(Canvas c, long now) {
+            final RectF r = SOULS_PLAQUE;
+            plaqueBox(c, r);
+            android.graphics.Bitmap soul = GameArt.ready() ? GameArt.icon(GameArt.SOUL_ICON) : null;
+            if (soul != null && soul.getWidth() > 1) {
+                // A little larger than the Estus flask beside it: the soul is a faint wisp in its cell.
+                float ih = 134, iw = ih * soul.getWidth() / soul.getHeight();
+                float x = r.left + 64 - iw / 2f, y = r.centerY() - ih / 2f;
+                art(c, soul, x, y, x + iw, y + ih, null, 255);
+            }
+            String n = mNumbers.format(mSouls);
+            float size = n.length() > 9 ? 50 : n.length() > 7 ? 60 : 74;
+            text(c, n, r.right - 34, r.centerY() + size * 0.35f, size, PARCHMENT, Paint.Align.RIGHT, false, 0.01f);
+            final long since = now - mSoulDeltaAt;
+            if (mSoulDelta != 0 && since < 3000) {  // souls gained or spent: a small figure rising off the plaque
+                float a = since < 2000 ? 1f : 1f - (since - 2000) / 1000f;
+                int base = mSoulDelta > 0 ? GOLD : 0xFFB0574A;
+                int col = (Math.round(a * 255) << 24) | (base & 0xFFFFFF);
+                String s = (mSoulDelta > 0 ? "+" : "−") + mNumbers.format(Math.abs(mSoulDelta));
+                text(c, s, r.right - 34, r.top + 30 - Math.min(1f, since / 2000f) * 10, 28, col, Paint.Align.RIGHT, false, 0.02f);
+            }
         }
 
         private void drawStatus(Canvas c, long now) {
@@ -1113,7 +1288,14 @@ final class Companion {
             mStroke.setStrokeWidth(2.5f);
             mStroke.setColor(pressed ? GOLD : GOLD_DIM);
             c.drawRoundRect(r, 24, 24, mStroke);
-            text(c, label, r.centerX(), r.centerY() + 13, 36, pressed ? GOLD : PARCHMENT, Paint.Align.CENTER, false, 0.04f);
+            float size = 34;  // smaller if the label (any language) would not fit
+            mText.setTypeface(mSerif);
+            mText.setLetterSpacing(0.04f);
+            mText.setTextSize(size);
+            float w = mText.measureText(label);
+            if (w > r.width() - 26) size *= (r.width() - 26) / w;
+            text(c, label, r.centerX(), r.centerY() + size * 0.36f, size, pressed ? GOLD : PARCHMENT, Paint.Align.CENTER,
+                    false, 0.04f);
         }
 
         /** Low HP: a slow red pulse around the screen edges. */

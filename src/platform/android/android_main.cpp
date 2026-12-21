@@ -1568,12 +1568,15 @@ jint JNICALL MenuFrameGraph(JNIEnv* env, jclass, jint series, jfloatArray out) {
     return n;
 }
 // Second screen (Companion.java): the player's numbers into `out` (hp, max hp, stamina, max stamina, souls, humanity,
-// Estus drinks, Estus level, form: 8 hollow / 0 human); returns 0 when there is no player (title screen, loading).
+// Estus drinks, Estus level, form: 8 hollow / 0 human; then, if `out` has room, left weapon, right weapon, quick
+// item, its count, spell, its uses: param ids, -1 none); returns 0 when there is no player (title screen, loading).
 jint JNICALL MenuStatus(JNIEnv* env, jclass, jintArray out) {
     dsr::cheats::builtin::PlayerStatus st{};
     if (!out || env->GetArrayLength(out) < 9 || !g_game_started || !dsr::cheats::builtin::GetStatus(&st)) return 0;
-    const jint v[9] = {st.hp, st.max_hp, st.sp, st.max_sp, st.souls, st.humanity, st.estus, st.estus_level, st.chr_type};
-    env->SetIntArrayRegion(out, 0, 9, v);
+    const jint v[15] = {st.hp,          st.max_hp,       st.sp,   st.max_sp,         st.souls,
+                        st.humanity,    st.estus,        st.estus_level, st.chr_type, st.left_weapon,
+                        st.right_weapon, st.item,        st.item_count,  st.spell,    st.spell_uses};
+    env->SetIntArrayRegion(out, 0, std::min<jint>(15, env->GetArrayLength(out)), v);
     return 1;
 }
 

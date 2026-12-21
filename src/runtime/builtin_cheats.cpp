@@ -8,12 +8,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <unordered_map>
 
 #include "common/log.h"
 #include "hle/os/heap.h"
 #include "runtime/runtime.h"
+#include "hle/input.h"
 
 namespace dsr::cheats::builtin {
 namespace {
@@ -91,13 +93,196 @@ bool g_was_dead = false;
 
 // The second screen's snapshot (GetStatus): written on the game's main thread, read by the UI thread. A torn
 // read across fields only lasts one poll; each field is whole.
-enum { kHp, kMaxHp, kSp, kMaxSp, kSouls, kHumanity, kEstus, kEstusLevel, kChrType, kStatusFields };
+enum { kHp, kMaxHp, kSp, kMaxSp, kSouls, kHumanity, kEstus, kEstusLevel, kChrType, kLeft, kRight, kItem, kItemCount,
+       kSpell, kSpellUses, kStatusFields };
 int32_t g_chr_type_logged = -1000;
 std::atomic<int32_t> g_status[kStatusFields];
 std::atomic<bool> g_status_valid{false};
 uint32_t g_status_frame = 0;
 int32_t g_estus_logged = -2;
 uint8_t* g_status_player = nullptr;  // the Estus entry last logged (id * 100 + drinks), to log each change once
+
+// ---- equipment (second screen) ------------------------------------------------------------------------------
+//
+// EquipGameData (pgd + g_b->egd), as read by the game's HUD (1.0.0: the gear check at 0x4daea8; its helpers
+// 0x2527f8 and 0x251a58): +0x24 the inventory index of each of 20 slots (0 left 1, 1 right 1, 2 left 2, 3 right 2,
+// 4-7 arrows and bolts, 8-11 armour, 12 -, 13-14 rings, 15-19 quick items); +0x8c / +0x90 which left / right weapon
+// is in use (0 or 1: slot 2x / 2x + 1); +0xa4 the same 20 slots as item (param) ids, -1 empty.
+//
+// Which quick item and which spell are selected is not known from the code yet: it is learnt from the player's
+// D-pad. After a press of down (quick item) or up (spell), a small value in the player's data that had been
+// steady and changes within half a second votes for its offset; a change with no press votes against. Two clean
+// votes and a clear lead decide it, logged as "second screen: learnt ... at PlayerGameData + 0x..." (to be made
+// fixed offsets once confirmed on a device).
+constexpr size_t kScan = 0x1000;      // bytes of PlayerGameData watched
+constexpr int kWords = kScan / 4;
+constexpr uint32_t kWindow = 24;      // ticks after a press in which its change is looked for
+constexpr uint32_t kSteady = 30;      // ticks a value must have been unchanged before the press
+struct Learner {
+    const char* what;
+    int32_t lo, hi;                   // the value's range (an index, or a spell id)
+    bool spell_id;                    // values must be spell ids (Magic: 3000-5999, multiples of 10)
+    int16_t votes[kWords] = {};
+    int learnt = -1;                  // word index
+    uint32_t pressed_at = 0;          // tick of the last press (0: none pending)
+    int32_t before[kWords];
+    uint32_t steady_before[kWords];
+    bool Fits(int32_t v) const { return v >= lo && v <= hi && (!spell_id || v % 10 == 0); }
+};
+Learner g_learn[3] = {{"quick item selection", 0, 4, false}, {"spell selection", 0, 11, false},
+                      {"selected spell id", 3000, 5999, true}};
+int32_t g_words[kWords];
+uint32_t g_changed[kWords];           // tick of each word's last change
+uint32_t g_tick = 0;
+uint8_t* g_words_of = nullptr;        // the PlayerGameData the words are from
+uint64_t g_last_buttons = 0;
+
+void Learn(uint8_t* pgd) {
+    g_tick++;
+    if (!Valid(pgd, kScan)) return;
+    const int32_t* now = At<int32_t>(pgd, 0);
+    if (pgd != g_words_of) {  // another character: start over
+        g_words_of = pgd;
+        memcpy(g_words, now, kScan);
+        for (int i = 0; i < kWords; i++) g_changed[i] = g_tick;
+        for (Learner& l : g_learn) l.pressed_at = 0;
+        return;
+    }
+    const uint64_t buttons = dsr::input::GetPad(nullptr).buttons;
+    const uint64_t down = buttons & ~g_last_buttons;
+    g_last_buttons = buttons;
+    const auto press = [&](Learner& l) {
+        if (l.learnt >= 0) return;
+        l.pressed_at = g_tick;
+        memcpy(l.before, g_words, kScan);
+        memcpy(l.steady_before, g_changed, sizeof g_changed);
+    };
+    if (down & dsr::input::kDown) press(g_learn[0]);
+    if (down & dsr::input::kUp) {
+        press(g_learn[1]);
+        press(g_learn[2]);
+    }
+    for (int i = 0; i < kWords; i++) {
+        if (now[i] == g_words[i]) continue;
+        // A change: against every learner with no press pending (it moves on its own).
+        for (Learner& l : g_learn)
+            if (l.learnt < 0 && l.votes[i] > 0 && (l.pressed_at == 0 || g_tick - l.pressed_at > kWindow))
+                l.votes[i]--;
+        g_words[i] = now[i];
+        g_changed[i] = g_tick;
+    }
+    for (Learner& l : g_learn) {
+        if (l.learnt >= 0 || l.pressed_at == 0 || g_tick - l.pressed_at < kWindow) continue;
+        for (int i = 0; i < kWords; i++) {
+            const int32_t a = l.before[i], b = g_words[i];
+            if (a != b && l.Fits(a) && l.Fits(b) && l.pressed_at - l.steady_before[i] >= kSteady)
+                l.votes[i] = int16_t(std::min(l.votes[i] + 2, 1000));
+        }
+        l.pressed_at = 0;
+        int best = -1, second = 0;
+        for (int i = 0; i < kWords; i++) {
+            if (best < 0 || l.votes[i] > l.votes[best]) {
+                if (best >= 0) second = std::max(second, int(l.votes[best]));
+                best = i;
+            } else {
+                second = std::max(second, int(l.votes[i]));
+            }
+        }
+        if (best >= 0 && l.votes[best] >= 4 && l.votes[best] >= 2 * second) {
+            l.learnt = best;
+            LOGI(kTag, "second screen: learnt the %s at PlayerGameData + 0x%x (votes %d, next %d)", l.what, best * 4,
+                 l.votes[best], second);
+        }
+    }
+}
+
+// The 12 attunement entries (spell id, uses left): looked for in the watched part of PlayerGameData, as 12 pairs
+// with at least one spell and only spells or -1 / 0 elsewhere.
+int g_attune = -2;  // word index; -1 none found, -2 not looked for yet
+uint32_t g_attune_at = 0;
+bool SpellId(int32_t v) { return v >= 3000 && v <= 5999 && v % 10 == 0; }
+int FindAttunement(const int32_t* w) {
+    for (int i = 0; i + 24 <= kWords; i++) {
+        int spells = 0;
+        bool ok = true;
+        for (int k = 0; k < 12 && ok; k++) {
+            const int32_t id = w[i + 2 * k], uses = w[i + 2 * k + 1];
+            if (SpellId(id) && uses >= 0 && uses <= 99) spells++;
+            else if (!((id == -1 || id == 0) && (uses == 0 || uses == -1))) ok = false;
+        }
+        if (ok && spells > 0) return i;
+    }
+    return -1;
+}
+
+void UpdateEquipment(uint8_t* pgd, const std::function<void(int, int32_t)>& put) {
+    uint8_t* egd = pgd + g_b->egd;
+    put(kLeft, -1);
+    put(kRight, -1);
+    put(kItem, -1);
+    put(kItemCount, -1);
+    put(kSpell, -1);
+    put(kSpellUses, -1);
+    if (!Valid(egd, 0x100)) return;
+    const auto slot_id = [&](int slot) { return *At<int32_t>(egd, 0xa4 + 4 * slot); };
+    const int32_t l = *At<int32_t>(egd, 0x8c), r = *At<int32_t>(egd, 0x90);
+    if (l == 0 || l == 1) put(kLeft, slot_id(2 * l));
+    if (r == 0 || r == 1) put(kRight, slot_id(2 * r + 1));
+
+    Learn(pgd);
+    const int32_t* w = At<int32_t>(pgd, 0);
+    const bool whole = Valid(pgd, kScan);
+
+    // Quick item: the learnt selection, or else the first one equipped (as after loading).
+    int sel = -1;
+    if (whole && g_learn[0].learnt >= 0) {
+        int32_t v = w[g_learn[0].learnt];
+        if (v >= 0 && v <= 4) sel = v;
+    }
+    if (sel < 0 || slot_id(15 + sel) < 0)
+        for (int k = 0; k < 5 && sel < 0; k++)
+            if (slot_id(15 + k) >= 0) sel = k;
+    if (sel >= 0 && slot_id(15 + sel) >= 0) {
+        put(kItem, slot_id(15 + sel));
+        // Its count: the inventory entry the slot points at.
+        const int32_t index = *At<int32_t>(egd, 0x24 + 4 * (15 + sel));
+        int32_t count = -1;
+        ForEachItem(pgd, [&](uint8_t* e, int32_t i, bool) {
+            if (i == index) count = *At<int32_t>(e, 8);
+        });
+        put(kItemCount, count);
+    }
+
+    // Spell: the attunement list, then the learnt id or index (else the first attuned spell).
+    if (!whole) return;
+    if (g_attune == -2 || (g_attune < 0 && g_tick - g_attune_at > 120)) {
+        g_attune_at = g_tick;
+        const int found = FindAttunement(w);
+        if (found != g_attune && found >= 0)
+            LOGI(kTag, "second screen: attunement list at PlayerGameData + 0x%x", found * 4);
+        g_attune = found;
+    }
+    int32_t spell = -1, uses = -1;
+    if (g_learn[2].learnt >= 0 && SpellId(w[g_learn[2].learnt])) spell = w[g_learn[2].learnt];
+    if (g_attune >= 0) {
+        int idx = -1;
+        if (g_learn[1].learnt >= 0) {
+            int32_t v = w[g_learn[1].learnt];
+            if (v >= 0 && v < 12) idx = v;
+        }
+        for (int k = 0; k < 12; k++) {
+            const int32_t id = w[g_attune + 2 * k];
+            if (!SpellId(id)) continue;
+            if ((spell >= 0 && id == spell) || (spell < 0 && (idx == k || idx < 0))) {
+                spell = id;
+                uses = w[g_attune + 2 * k + 1];
+                break;
+            }
+        }
+    }
+    put(kSpell, spell);
+    put(kSpellUses, uses);
+}
 
 void UpdateStatus(uint8_t* player, uint8_t* pgd) {
     if (!player || !pgd) {
@@ -119,6 +304,7 @@ void UpdateStatus(uint8_t* player, uint8_t* pgd) {
     put(kHumanity, std::clamp(*At<int32_t>(pgd, 0x84), 0, 99));
     const int32_t chr_type = *At<int32_t>(pgd, 0xa4);
     put(kChrType, chr_type);
+    UpdateEquipment(pgd, put);
     if (chr_type != g_chr_type_logged) {
         g_chr_type_logged = chr_type;
         LOGI(kTag, "second screen: character form (ChrType) %d%s", chr_type,
@@ -171,6 +357,12 @@ bool GetStatus(PlayerStatus* out) {
     out->estus = get(kEstus);
     out->estus_level = get(kEstusLevel);
     out->chr_type = get(kChrType);
+    out->left_weapon = get(kLeft);
+    out->right_weapon = get(kRight);
+    out->item = get(kItem);
+    out->item_count = get(kItemCount);
+    out->spell = get(kSpell);
+    out->spell_uses = get(kSpellUses);
     return true;
 }
 

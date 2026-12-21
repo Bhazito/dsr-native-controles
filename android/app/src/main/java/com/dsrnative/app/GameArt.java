@@ -33,6 +33,18 @@ final class GameArt {
 
     static volatile boolean sReady;
     static Bitmap sRed, sGreen, sYellow, sGrey, sFrame, sRingWhite, sRingBlack, sDisc, sEstusFull, sEstusEmpty;
+    // The HUD's four equipment slot frames (Menu08, the cross at its top left): left, top, right, bottom.
+    static Bitmap sSlotLeft, sSlotTop, sSlotRight, sSlotBottom;
+    // The item icon sheets (menu_0 / menu_3), kept to cut icons from as they are needed (icon()): 164 x 184 cells,
+    // 12 to a row. Weapons 0+ (Icon00, Icon01), goods 2000+ (Icon20, Icon21), spells 3000+ (Icon30).
+    private static Texture[] sWeaponSheets, sGoodsSheets, sSpellSheets;
+    private static final java.util.LinkedHashMap<Integer, Bitmap> sIcons = new java.util.LinkedHashMap<Integer, Bitmap>(32, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Integer, Bitmap> e) {
+            return size() > 24;
+        }
+    };
+    static final int SOUL_ICON = 2045;  // Soul of a Lost Undead: the white soul
     static final Bitmap[] sDigits = new Bitmap[10];
     private static boolean sStarted;
 
@@ -65,7 +77,7 @@ final class GameArt {
         Map<Integer, long[]> index = readIndex(new File(dir, "dvdbnd1.bhd5"));
         File bdt = new File(dir, "dvdbnd1.bdt");
         Map<String, byte[]> menu1 = readTextures(bdt, index, "/menu/menu_1.tpf.dcx", "Menu08", "Menu12");
-        Map<String, byte[]> menu0 = readTextures(bdt, index, "/menu/menu_0.tpf.dcx", "Icon20");
+        Map<String, byte[]> menu0 = readTextures(bdt, index, "/menu/menu_0.tpf.dcx", "Icon20", "Icon00", "Icon01", "Icon30");
         Texture m8 = new Texture(menu1.get("Menu08")), m12 = new Texture(menu1.get("Menu12"));
         Texture icons = new Texture(menu0.get("Icon20"));
         sRed = m8.crop(7, 489, 137, 511);
@@ -82,6 +94,57 @@ final class GameArt {
         }
         sEstusEmpty = icons.crop(656, 0, 820, 184);
         sEstusFull = icons.crop(820, 0, 984, 184);
+        sSlotLeft = m8.crop(10, 123, 197, 350);
+        sSlotTop = m8.crop(199, 12, 385, 239);
+        sSlotRight = m8.crop(387, 124, 571, 348);
+        sSlotBottom = m8.crop(199, 241, 386, 468);
+        try {
+            Map<String, byte[]> sheets0 = menu0;
+            Map<String, byte[]> sheets3 = readTextures(bdt, index, "/menu/menu_3.tpf.dcx", "Icon21");
+            sWeaponSheets = new Texture[] {new Texture(sheets0.get("Icon00")), new Texture(sheets0.get("Icon01"))};
+            sGoodsSheets = new Texture[] {icons, new Texture(sheets3.get("Icon21"))};
+            sSpellSheets = new Texture[] {new Texture(sheets0.get("Icon30"))};
+        } catch (IOException e) {
+            android.util.Log.w("DSRNative", "second screen: item icon sheets not loaded: " + e);
+        }
+    }
+
+    /** An item icon by its number (EquipParam* iconId): a 164 x 184 cell of the sheets, or null. Cached. */
+    static synchronized Bitmap icon(int number) {
+        if (number < 0) return null;
+        Bitmap b = sIcons.get(number);
+        if (b != null) return b;
+        Texture[] sheets;
+        int i;
+        if (number >= 3000 && number < 4000) {
+            sheets = sSpellSheets;
+            i = number - 3000;
+        } else if (number >= 2000 && number < 3000) {
+            sheets = sGoodsSheets;
+            i = number - 2000;
+        } else if (number < 1000) {
+            sheets = sWeaponSheets;
+            i = number;
+        } else {
+            return null;
+        }
+        if (sheets == null || i / 132 >= sheets.length) return null;
+        Texture t = sheets[i / 132];
+        int cell = i % 132, x = (cell % 12) * 164, y = (cell / 12) * 184;
+        if (x + 164 > t.w || y + 184 > t.h) return null;
+        b = t.crop(x, y, x + 164, y + 184);
+        if (empty(b)) b = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);  // an empty cell (bare hands)
+        sIcons.put(number, b);
+        return b;
+    }
+
+    private static boolean empty(Bitmap b) {
+        int w = b.getWidth(), h = b.getHeight();
+        int[] px = new int[w * h];
+        b.getPixels(px, 0, w, 0, 0, w, h);
+        for (int p : px)
+            if ((p >>> 24) > 24) return false;
+        return true;
     }
 
     // ---- archive ------------------------------------------------------------------------------------------------

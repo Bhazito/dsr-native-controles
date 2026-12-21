@@ -44,6 +44,10 @@ struct PlayerStatus {
     int32_t estus;        // drinks left; -1: no flask found
     int32_t estus_level;  // +0..+7; -1: no flask found
     int32_t chr_type;     // PlayerGameData +0xa4 (the game's debug menu calls it ChrType): 8 hollow, 0 human
+    // Equipment, as param ids (EquipParamWeapon / EquipParamGoods / Magic); -1: none or not known yet.
+    int32_t left_weapon, right_weapon;  // the weapon in use in each hand
+    int32_t item, item_count;           // the quick item selected (as on the HUD) and how many
+    int32_t spell, spell_uses;          // the spell selected and its uses left
 };
 // False when there is no player (title screen, loading); `out` is then left as it was.
 bool GetStatus(PlayerStatus* out);
