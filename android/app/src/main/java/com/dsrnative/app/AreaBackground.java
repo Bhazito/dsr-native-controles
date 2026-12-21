@@ -93,7 +93,7 @@ final class AreaBackground {
     private int width, height;
 
     private static Bitmap load(AssetManager assets, int id) {
-        try (InputStream stream = assets.open("areas/" + id + ".png")) {
+        try (InputStream stream = assets.open("areas/" + id + ".webp")) {
             BitmapFactory.Options options = new BitmapFactory.Options();
             options.inSampleSize = 2;
             options.inMutable = true;
