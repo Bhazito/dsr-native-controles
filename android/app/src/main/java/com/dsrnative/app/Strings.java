@@ -2487,6 +2487,18 @@ final class Strings {
                 "이전에 선택한 앱 폴더(%s)를 찾을 수 없습니다(SD 카드가 빠져 있나요?).",
                 "找不到之前选择的应用文件夹（%s）（SD 卡未插入？）。",
                 "找不到之前選擇的應用程式資料夾（%s）（SD 卡未插入？）。");
+        put("af_menu_msg",
+                "Your saves, settings and other app files are in:\n%1$s\n\nChoose where to keep them: they are moved there the next time the app starts, nothing is lost. The system folder (%2$s) is deleted by Android when the app is uninstalled.",
+                "Vos sauvegardes, réglages et autres fichiers de l'app sont dans :\n%1$s\n\nChoisissez où les garder : ils y seront déplacés au prochain lancement de l'app, rien n'est perdu. Le dossier système (%2$s) est supprimé par Android quand l'app est désinstallée.",
+                "Deine Spielstände, Einstellungen und weiteren App-Dateien liegen in:\n%1$s\n\nWähle, wo sie liegen sollen: Sie werden beim nächsten Start der App dorthin verschoben, nichts geht verloren. Den Systemordner (%2$s) löscht Android, wenn die App deinstalliert wird.",
+                "Salvataggi, impostazioni e altri file dell'app sono in:\n%1$s\n\nScegli dove tenerli: verranno spostati lì al prossimo avvio dell'app, non si perde nulla. La cartella di sistema (%2$s) viene eliminata da Android quando l'app viene disinstallata.",
+                "Tus partidas, ajustes y demás archivos de la app están en:\n%1$s\n\nElige dónde guardarlos: se moverán allí la próxima vez que se inicie la app, no se pierde nada. Android borra la carpeta del sistema (%2$s) al desinstalar la app.",
+                "Seus saves, configurações e outros arquivos do app estão em:\n%1$s\n\nEscolha onde guardá-los: eles serão movidos para lá na próxima vez que o app iniciar, nada se perde. A pasta do sistema (%2$s) é apagada pelo Android quando o app é desinstalado.",
+                "Ваши сохранения, настройки и другие файлы приложения находятся в:\n%1$s\n\nВыберите, где их хранить: они будут перемещены туда при следующем запуске приложения, ничего не потеряется. Системную папку (%2$s) Android удаляет при удалении приложения.",
+                "セーブデータや設定などのアプリのファイルは次の場所にあります：\n%1$s\n\n保存先を選んでください。次にアプリを起動したときにそこへ移動され、何も失われません。システムフォルダー（%2$s）はアプリのアンインストール時に Android が削除します。",
+                "세이브, 설정 등 앱 파일은 다음 위치에 있습니다:\n%1$s\n\n보관할 곳을 선택하세요. 다음에 앱을 시작할 때 그곳으로 이동되며 아무것도 잃지 않습니다. 시스템 폴더(%2$s)는 앱을 삭제하면 Android가 지웁니다.",
+                "你的存档、设置和其他应用文件位于：\n%1$s\n\n请选择保存位置：下次启动应用时会将它们移动过去，不会丢失任何内容。卸载应用时 Android 会删除系统文件夹（%2$s）。",
+                "你的存檔、設定和其他應用程式檔案位於：\n%1$s\n\n請選擇保存位置：下次啟動應用程式時會將它們移動過去，不會遺失任何內容。解除安裝應用程式時 Android 會刪除系統資料夾（%2$s）。");
         put("af_pick", "Select folder", "Choisir un dossier", "Ordner wählen", "Scegli cartella", "Elegir carpeta",
                 "Escolher pasta", "Выбрать папку", "フォルダーを選択", "폴더 선택", "选择文件夹", "選擇資料夾");
         put("af_system", "Use system folder", "Dossier système", "Systemordner verwenden", "Cartella di sistema",

@@ -837,8 +837,6 @@ public final class SettingsMenu {
 
     private void buildDriverTab() {
         section(Strings.t("gpu_driver"));
-        note(Strings.t("driver_note", sDriversDir));
-        note(Strings.t("in_use_now", driverLabel(sRunningDriver)));
 
         String chosen = mValues.containsKey("gpu_driver") ? mValues.get("gpu_driver") : "system";
         if (chosen == null || chosen.isEmpty()) chosen = "system";
@@ -885,6 +883,7 @@ public final class SettingsMenu {
             mBody.addView(row, lp);
         }
 
+        note(Strings.t("in_use_now", driverLabel(sRunningDriver)));  // under the list, above Add a driver file
         TextView add = chip(Strings.t("add_driver"), false);
         add.setGravity(Gravity.CENTER);
         add.setOnClickListener(v -> {
@@ -1079,7 +1078,7 @@ public final class SettingsMenu {
             // Where saves, settings, logs and mods are kept (issue #164): moved there at the next start.
             TextView appFolder = chip(Strings.t("af_menu"), false);
             appFolder.setGravity(Gravity.CENTER);
-            appFolder.setOnClickListener(v -> AppFolder.pick(mA, true));
+            appFolder.setOnClickListener(v -> AppFolder.askFromMenu(mA));
             LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             alp.topMargin = dp(8);
