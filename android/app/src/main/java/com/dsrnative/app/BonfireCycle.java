@@ -1,7 +1,10 @@
 package com.dsrnative.app;
 
 /** Per-display clock. Reversals start at the current brightness, including a quick reload. */
+// Lighting takes 1.68 s; going out takes OUT_MS, with its smoke (Bonfire3D) scaled to match.
 final class BonfireCycle {
+    static final float OUT_MS = 2000f;
+    static final long ACTIVE_AFTER_OUT_MS = 3540;  // the last smoke has faded
     private boolean burning;
     private long changed;
     private float initial;
@@ -19,11 +22,11 @@ final class BonfireCycle {
 
     float heat(long now) {
         if (burning) return initial + (1 - initial)*smooth((now - changed)/1680f);
-        return initial*(1 - smooth((now - changed)/2750f));
+        return initial*(1 - smooth((now - changed)/OUT_MS));
     }
 
     boolean active(long now) {
-        return burning || (initial > 0 && now - changed < 4860);
+        return burning || (initial > 0 && now - changed < ACTIVE_AFTER_OUT_MS);
     }
 
     float sinceOut(long now) {

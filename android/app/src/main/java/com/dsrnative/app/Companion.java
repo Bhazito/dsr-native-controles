@@ -972,7 +972,7 @@ final class Companion {
             drawBonfire2d(c, now, lit);
         }
 
-        private static final RectF BONFIRE_BOX = new RectF(W / 2f - 380, 160, W / 2f + 380, 920);
+        private static final RectF BONFIRE_BOX = new RectF(W / 2f - 280, 250, W / 2f + 280, 810);  // smaller than the page
 
         /** Our own drawing, when the model is not available. */
         private void drawBonfire2d(Canvas c, long now, boolean lit) {

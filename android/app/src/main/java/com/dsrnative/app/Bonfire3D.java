@@ -199,7 +199,7 @@ final class Bonfire3D {
         float out = cycle.sinceOut(now);
         if (out > 0) {
             for (int i = 0; i < 16; i++) {
-                float age = (out - .9f - i*.102f)/2.36f;
+                float age = (out - .65f - i*.074f)/1.72f;  // 0.727 x the first timings, as BonfireCycle.OUT_MS
                 if (age <= 0 || age >= 1) continue;
                 float x = 33*age + (float)Math.sin(9*age + i*.6)*24;
                 puff(c, x, -424*age, 20+68*age, 49+90*age,
