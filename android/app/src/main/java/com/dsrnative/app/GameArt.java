@@ -138,6 +138,25 @@ final class GameArt {
         return b;
     }
 
+    /** The bitmap cut to its visible pixels (alpha above a faint glow), or itself if nothing shows. */
+    static Bitmap trimmed(Bitmap b) {
+        if (b == null) return null;
+        int w = b.getWidth(), h = b.getHeight();
+        int[] px = new int[w * h];
+        b.getPixels(px, 0, w, 0, 0, w, h);
+        int l = w, t = h, r = -1, bt = -1;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+                if ((px[y * w + x] >>> 24) > 20) {
+                    l = Math.min(l, x);
+                    r = Math.max(r, x);
+                    t = Math.min(t, y);
+                    bt = Math.max(bt, y);
+                }
+        if (r < l) return b;
+        return Bitmap.createBitmap(b, l, t, r - l + 1, bt - t + 1);
+    }
+
     private static boolean empty(Bitmap b) {
         int w = b.getWidth(), h = b.getHeight();
         int[] px = new int[w * h];

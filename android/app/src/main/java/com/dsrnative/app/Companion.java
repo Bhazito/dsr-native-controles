@@ -728,6 +728,7 @@ final class Companion {
                 humanityArt(c, cx, cy, 124);
                 gauge(c, l, 206, r, 296, mHp / (float) mMaxHp, mTrail / mMaxHp, GameArt.sRed, mHpGain, pulse);
                 gauge(c, l, 352, r, 424, mSp / (float) mMaxSp, 0f, GameArt.sGreen, mSpGain, 0f);
+                gaugeNumbers(l, r, c);
                 return;
             }
             // Before the game's art is read (or without it): our own orb and bars.
@@ -741,6 +742,17 @@ final class Companion {
             text(c, String.valueOf(mHumanity), cx, cy + 36, 104, mHollow ? DIM : PARCHMENT, Paint.Align.CENTER, false, 0f);
             bar(c, l + 8, 228, r - 8, 274, mHp / (float) mMaxHp, mTrail / mMaxHp, HP_LO, HP_HI, pulse);
             bar(c, l + 8, 370, r - 8, 406, mSp / (float) mMaxSp, 0f, SP_LO, SP_HI, 0f);
+            gaugeNumbers(l, r, c);
+        }
+
+        /** HP and stamina under their gauges: the name at the left, current / maximum at the right. */
+        private void gaugeNumbers(float l, float r, Canvas c) {
+            text(c, Strings.t("cmp_hp"), l + 14, 326, 28, GOLD, Paint.Align.LEFT, true, 0.06f);
+            text(c, mNumbers.format(mHp) + " / " + mNumbers.format(mMaxHp), r - 10, 326, 30, PARCHMENT,
+                    Paint.Align.RIGHT, false, 0.02f);
+            text(c, Strings.t("cmp_stamina"), l + 14, 456, 28, GOLD, Paint.Align.LEFT, true, 0.06f);
+            text(c, mNumbers.format(mSp) + " / " + mNumbers.format(mMaxSp), r - 10, 456, 30, PARCHMENT,
+                    Paint.Align.RIGHT, false, 0.02f);
         }
 
         // The equipment cross (as the game's HUD lays it out): left hand, spell (top), right hand, quick item
@@ -853,15 +865,25 @@ final class Companion {
             text(c, count, r.right - 34, r.centerY() + 26, 74, mEstus == 0 ? DIM : PARCHMENT, Paint.Align.RIGHT, false, 0f);
         }
 
+        private android.graphics.Bitmap mSoulIcon;
+
         private void drawSoulsPlaque(Canvas c, long now) {
             final RectF r = SOULS_PLAQUE;
             plaqueBox(c, r);
-            android.graphics.Bitmap soul = GameArt.ready() ? GameArt.icon(GameArt.SOUL_ICON) : null;
-            if (soul != null && soul.getWidth() > 1) {
-                // A little larger than the Estus flask beside it: the soul is a faint wisp in its cell.
-                float ih = 134, iw = ih * soul.getWidth() / soul.getHeight();
-                float x = r.left + 64 - iw / 2f, y = r.centerY() - ih / 2f;
-                art(c, soul, x, y, x + iw, y + ih, null, 255);
+            if (mSoulIcon == null && GameArt.ready()) {
+                android.graphics.Bitmap cell = GameArt.icon(GameArt.SOUL_ICON);
+                if (cell != null && cell.getWidth() > 1) mSoulIcon = GameArt.trimmed(cell);  // the wisp alone
+            }
+            if (mSoulIcon != null) {
+                // The wisp fitted into the plaque's height (it fills little of its icon cell), centred where the
+                // Estus flask sits above it, a little larger than the flask.
+                float ih = r.height() - 14, iw = ih * mSoulIcon.getWidth() / mSoulIcon.getHeight();
+                if (iw > 92) {
+                    ih *= 92 / iw;
+                    iw = 92;
+                }
+                float x = r.left + 62 - iw / 2f, y = r.centerY() - ih / 2f;
+                art(c, mSoulIcon, x, y, x + iw, y + ih, null, 255);
             }
             String n = mNumbers.format(mSouls);
             float size = n.length() > 9 ? 50 : n.length() > 7 ? 60 : 74;
