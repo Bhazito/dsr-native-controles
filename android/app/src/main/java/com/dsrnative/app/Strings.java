@@ -2522,6 +2522,9 @@ final class Strings {
         put("af_system", "Use system folder", "Dossier système", "Systemordner verwenden", "Cartella di sistema",
                 "Carpeta del sistema", "Pasta do sistema", "Системная папка", "システムフォルダー", "시스템 폴더 사용",
                 "使用系统文件夹", "使用系統資料夾");
+        // Shown instead when the files are somewhere else now.
+        put("af_downloads_move", "Downloads", "Download", "Download", "Download", "Download", "Download", "Download",
+                "Download", "Download", "Download", "Download");
         put("af_downloads", "Continue using Downloads", "Garder Download", "Weiter Download nutzen",
                 "Continua con Download", "Seguir con Download", "Continuar em Download", "Оставить Download",
                 "Download を使い続ける", "Download 계속 사용", "继续使用 Download", "繼續使用 Download");
@@ -2579,17 +2582,6 @@ final class Strings {
                 "ein Ordner liegt im anderen", "una cartella è dentro l'altra", "una carpeta está dentro de la otra",
                 "uma pasta está dentro da outra", "одна папка находится внутри другой", "一方のフォルダーがもう一方の中にあります",
                 "한 폴더가 다른 폴더 안에 있습니다", "一个文件夹位于另一个文件夹内", "一個資料夾位於另一個資料夾內");
-        put("af_same", "DSR Native already keeps its files in that folder.",
-                "DSR Native garde déjà ses fichiers dans ce dossier.",
-                "DSR Native speichert seine Dateien bereits in diesem Ordner.",
-                "DSR Native tiene già i suoi file in quella cartella.",
-                "DSR Native ya guarda sus archivos en esa carpeta.",
-                "O DSR Native já guarda os arquivos nessa pasta.",
-                "DSR Native уже хранит файлы в этой папке.",
-                "DSR Native はすでにそのフォルダーにファイルを保存しています。",
-                "DSR Native는 이미 그 폴더에 파일을 보관하고 있습니다.",
-                "DSR Native 已将文件保存在该文件夹中。",
-                "DSR Native 已將檔案儲存在該資料夾中。");
         put("af_restart_t", "Move app files", "Déplacer les fichiers de l'app", "App-Dateien verschieben",
                 "Sposta i file dell'app", "Mover los archivos de la app", "Mover os arquivos do app",
                 "Переместить файлы приложения", "アプリのファイルを移動", "앱 파일 이동", "移动应用文件", "移動應用程式檔案");

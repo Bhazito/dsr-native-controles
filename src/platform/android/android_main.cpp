@@ -2553,6 +2553,13 @@ void OnCmd(android_app* app, int32_t cmd) {
         case APP_CMD_PAUSE:
             // Home, app switcher, screen off: the game is held (no frames, sound or busy threads) until RESUME.
             if (g_game_started) dsr::platform::SetPaused(true);
+            {
+                // Their releases go elsewhere: buttons and sticks held now are let go, not stuck after a wake.
+                std::lock_guard<std::mutex> lk(g_input_mutex);
+                g_pad = {};
+                g_pad_buttons = 0;
+                dsr::input::SetPad(g_pad);
+            }
             break;
         case APP_CMD_TERM_WINDOW:
             LOGI(kTag, "window lost");

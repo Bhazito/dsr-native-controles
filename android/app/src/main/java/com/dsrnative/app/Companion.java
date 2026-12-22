@@ -121,6 +121,39 @@ final class Companion {
         update();
     }
 
+    /**
+     * Back from sleep or another app on a two-screen device: the controller goes to the screen Android focused last,
+     * and the second screen often comes on after the game has its focus back (its page or the home screen under it
+     * then gets the controller until the game is tapped). The game's screen is focused again, as that tap does: once
+     * soon, once more for a second screen that is slow to wake.
+     */
+    static void focusGame(final Activity a) {
+        for (int delay : new int[] {400, 1300})
+            sHandler.postDelayed(() -> {
+                if (a.isFinishing() || a.isDestroyed() || a != sActivity || !sStarted || target(a) == null
+                        || SettingsMenu.openOnSecondScreen()) return;
+                try {
+                    android.app.ActivityManager am =
+                            (android.app.ActivityManager) a.getSystemService(Context.ACTIVITY_SERVICE);
+                    am.moveTaskToFront(a.getTaskId(), 0);
+                    android.util.Log.i("DSRNative", "second screen: controller focus given back to the game's screen");
+                } catch (Exception e) {
+                    android.util.Log.w("DSRNative", "second screen: could not focus the game's screen", e);
+                }
+            }, delay);
+    }
+
+    private static long sForwardedAt;
+
+    /** Logged when controller input starts arriving on the second screen (it is passed on to the game). */
+    private static void noteForwarded(boolean taken) {
+        final long now = android.os.SystemClock.uptimeMillis();
+        if (now - sForwardedAt > 5000)
+            android.util.Log.i("DSRNative", "second screen: controller input arrives here, "
+                    + (taken ? "passed on to the game" : "not taken by the game"));
+        sForwardedAt = now;
+    }
+
     static void activityDestroyed(Activity a) {
         if (a != sActivity) return;
         dismiss();
@@ -289,7 +322,9 @@ final class Companion {
                 return super.dispatchKeyEvent(e);
             if (e.getAction() == android.view.KeyEvent.ACTION_MULTIPLE) return true;
             try {
-                if (SettingsMenu.nativeInjectKey(e.getDeviceId(), e.getSource(), code, e.getAction()) != 0) return true;
+                final boolean taken = SettingsMenu.nativeInjectKey(e.getDeviceId(), e.getSource(), code, e.getAction()) != 0;
+                noteForwarded(taken);
+                if (taken) return true;
             } catch (Throwable ignored) {
                 // before the game starts
             }
