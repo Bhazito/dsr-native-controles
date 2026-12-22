@@ -195,6 +195,7 @@ final class Companion {
         Screen s = sScreen;
         sScreen = null;
         if (s == null) return;
+        SettingsMenu.closeOnSecondScreen();  // a menu opened from the page would be left behind, holding the game
         try {
             s.dismiss();
         } catch (Exception ignored) {

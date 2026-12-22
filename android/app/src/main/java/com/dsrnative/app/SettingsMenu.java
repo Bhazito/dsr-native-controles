@@ -225,10 +225,49 @@ public final class SettingsMenu {
         nativeMenuOpen(false);
     }
 
+    /**
+     * The open menu, unless it is gone (its window no longer showing: forgotten) or on another screen than
+     * {@code displayId} (-1: the game's screen), in which case it is closed without letting go of the game,
+     * since a new menu is about to open. A menu left on the second screen while the device slept used to block
+     * every later menu and keep the game held behind the companion page.
+     */
+    private static SettingsMenu keepOrReplace(int displayId) {
+        final SettingsMenu m = sOpen;
+        if (m == null) return null;
+        boolean showing = m.mDialog != null && m.mDialog.isShowing();
+        int on = m.mPresentation != null ? m.mPresentation.getDisplay().getDisplayId() : -1;
+        if (showing && on == displayId) return m;
+        android.util.Log.i("DSRNative", "settings menu: " + (showing ? "moved to the other screen" : "a lost menu replaced"));
+        sOpen = null;
+        m.mReplaced = true;
+        try {
+            if (m.mDialog != null) m.mDialog.dismiss();
+        } catch (Exception ignored) {
+            // the window or its display is already gone
+        }
+        return null;
+    }
+
+    /**
+     * The companion page on the second screen is going away (sleep, home screen, the screen removed): a menu
+     * opened on that screen goes with it, and the game is let go as if the menu had been closed.
+     */
+    static void closeOnSecondScreen() {
+        final SettingsMenu m = sOpen;
+        if (m == null || m.mPresentation == null) return;
+        android.util.Log.i("DSRNative", "settings menu: closed with the second screen's page");
+        sOpen = null;
+        try {
+            m.mDialog.dismiss();  // its dismiss listener lets go of the game
+        } catch (Exception e) {
+            nativeMenuOpen(false);  // the window is already gone: no listener will run
+        }
+    }
+
     /** Called by native code when - and + have been held for a second. */
     public static void show(final Activity activity) {
         activity.runOnUiThread(() -> {
-            if (sOpen != null || TouchControls.sEditing) return;
+            if (TouchControls.sEditing || keepOrReplace(-1) != null) return;
             try {
                 new SettingsMenu(activity).open(TAB_SETTINGS);
             } catch (Exception e) {
@@ -242,7 +281,7 @@ public final class SettingsMenu {
     /** The second screen's Menu button: the menu on that screen (touch; the game stays visible on the other). */
     static void showOnDisplay(final Activity activity, final android.view.Display display) {
         activity.runOnUiThread(() -> {
-            if (sOpen != null || TouchControls.sEditing) return;
+            if (TouchControls.sEditing || keepOrReplace(display.getDisplayId()) != null) return;
             try {
                 new SettingsMenu(activity, display).open(TAB_SETTINGS);
             } catch (Exception e) {
@@ -411,6 +450,7 @@ public final class SettingsMenu {
     private TextView mHint, mClose, mQuit, mScaleLabel;
     private int mTab = 0;
     private boolean mEditingLayout;
+    private boolean mReplaced;  // closed to make way for a menu on the other screen: the game stays held
     private Map<String, String> mValues = new HashMap<>();
 
     private SettingsMenu(Activity a) {
@@ -504,8 +544,10 @@ public final class SettingsMenu {
         if (w != null) w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         mDialog.setCanceledOnTouchOutside(true);
         mDialog.setOnDismissListener(d -> {
-            sOpen = null;
-            if (!mEditingLayout) nativeMenuOpen(false);  // the layout editor keeps the game held
+            // The listener runs after dismiss() returns, so a menu opened meanwhile may already be sOpen.
+            if (sOpen == this) sOpen = null;
+            // The layout editor, or a newer menu, keeps the game held.
+            if (!mEditingLayout && !mReplaced && sOpen == null) nativeMenuOpen(false);
         });
         mDialog.setOnKeyListener((d, keyCode, e) -> {
             boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
