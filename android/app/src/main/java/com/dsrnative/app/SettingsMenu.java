@@ -79,6 +79,7 @@ public final class SettingsMenu {
     static native int nativePhase();  // second screen: 0 other, 1 loading screen, 2 playing, 3 active title
     // Second screen: controller events that reached its window (Android moved the focus there), for the game.
     static native int nativeInjectKey(int device, int source, int keyCode, int action);
+    static native int nativePadEvents();  // controller events the game has been given so far, from either screen
     static native int nativeInjectMotion(int device, int source, float[] axes);  // second screen: 0 HUD shown, 1 gauges + souls hidden, 2 all  // second screen: the player's numbers (Companion), 0 without a player
     static native float nativeFrameAspect();  // the game frame's width / height while it runs (0 before)  // the commit this build was made from (7 characters)
 
@@ -102,6 +103,10 @@ public final class SettingsMenu {
     private static String sSettingsPath = "", sDriversDir = "", sRunningDriver = "system", sGameDir = "",
             sDefaultGameDir = "";
     private static SettingsMenu sOpen;
+
+    static boolean isOpen() {
+        return sOpen != null;
+    }
 
     /** The game folder in use (the one with dvdbnd0.bdt ...), for reading the game's own art. */
     static String gameDir() {
@@ -506,7 +511,7 @@ public final class SettingsMenu {
 
     private static int styleOf(String v) {
         if ("sidebar".equals(v)) return STYLE_SIDEBAR;
-        if ("console".equals(v)) return STYLE_CONSOLE;
+        // "console" is not offered for now (it does not fit every screen yet): shown as classic.
         return STYLE_CLASSIC;
     }
 
@@ -641,9 +646,9 @@ public final class SettingsMenu {
     private void buildMenuTab() {
         section(Strings.t("menu_style"));
         note(Strings.t("menu_style_n"));
-        final String[] values = {"classic", "sidebar", "console"};
-        final String[] labels = {Strings.t("menu_classic"), Strings.t("menu_sidebar"), Strings.t("menu_console")};
-        String cur = mValues.containsKey("menu_style") ? mValues.get("menu_style") : "classic";
+        final String[] values = {"classic", "sidebar"};
+        final String[] labels = {Strings.t("menu_classic"), Strings.t("menu_sidebar")};
+        String cur = values[mStyle == STYLE_SIDEBAR ? 1 : 0];
         for (int i = 0; i < values.length; i++) {
             final String v = values[i];
             final TextView c = chip(labels[i], false);
@@ -4500,7 +4505,8 @@ public final class SettingsMenu {
         } else if (key.equals("second_screen") || key.equals("second_screen_fps") || key.equals("hide_hud")
                 || key.equals("second_screen_bg")) {
             Companion.apply(mA, key, value);
-            now = true;
+            toast(Strings.t("off".equals(value) || "0".equals(value) ? "is_disabled" : "is_enabled", title));
+            return;
         } else if (key.equals("keep_alive")) {
             boolean on = "1".equals(value);
             KeepAliveService.apply(mA, on);

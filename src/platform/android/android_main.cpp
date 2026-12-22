@@ -1686,10 +1686,12 @@ jint JNICALL MenuStatus(JNIEnv* env, jclass, jintArray out) {
 void JNICALL MenuSetHudLevel(JNIEnv*, jclass, jint level) { dsr::hud::SetLevel(level); }
 
 int32_t HandlePadKey(android_app* app, int32_t device, int32_t src, int32_t code, int32_t action);
+std::atomic<uint32_t> g_pad_events{0};  // controller events handled, from either screen (Companion.java)
 int32_t HandlePadStick(android_app* app, int32_t device, const std::function<float(int32_t)>& axis_of);
 
 // Second screen: a controller key / stick event that reached the page because Android moved the focus to its screen
 // (a tap there); handled as if the game's window had it. Returns 1 if used.
+jint JNICALL MenuPadEvents(JNIEnv*, jclass) { return jint(g_pad_events.load(std::memory_order_relaxed) & 0x7fffffff); }
 jint JNICALL MenuInjectKey(JNIEnv*, jclass, jint device, jint source, jint code, jint action) {
     if (!g_game_started) return 0;
     return HandlePadKey(nullptr, device, source, code, action);
@@ -1832,6 +1834,7 @@ void StartSettingsMenu(android_app* app, const std::string& base, const dsr::Run
         {const_cast<char*>("nativeStatus"), const_cast<char*>("([I)I"), reinterpret_cast<void*>(&MenuStatus)},
         {const_cast<char*>("nativeSetHudLevel"), const_cast<char*>("(I)V"), reinterpret_cast<void*>(&MenuSetHudLevel)},
         {const_cast<char*>("nativePhase"), const_cast<char*>("()I"), reinterpret_cast<void*>(&MenuPhase)},
+        {const_cast<char*>("nativePadEvents"), const_cast<char*>("()I"), reinterpret_cast<void*>(&MenuPadEvents)},
         {const_cast<char*>("nativeInjectKey"), const_cast<char*>("(IIII)I"), reinterpret_cast<void*>(&MenuInjectKey)},
         {const_cast<char*>("nativeInjectMotion"), const_cast<char*>("(II[F)I"), reinterpret_cast<void*>(&MenuInjectMotion)},
         {const_cast<char*>("nativeCheats"), const_cast<char*>("()[B"), reinterpret_cast<void*>(&CheatList)},
@@ -2469,6 +2472,7 @@ void StartControllerTrace() {
 
 int32_t HandlePadKey(android_app* app, int32_t device, int32_t src, int32_t code, int32_t action) {
     using namespace dsr::input;
+    if (KeyToButton(code)) g_pad_events++;
     std::lock_guard<std::mutex> lk(g_input_mutex);
     if (Tracing()) {
         g_trace[app ? 0 : 1].keys++;
@@ -2515,6 +2519,7 @@ int32_t HandlePadKey(android_app* app, int32_t device, int32_t src, int32_t code
 
 int32_t HandlePadStick(android_app* app, int32_t device, const std::function<float(int32_t)>& axis_of) {
     using namespace dsr::input;
+    g_pad_events++;
     std::lock_guard<std::mutex> lk(g_input_mutex);
     if (Tracing()) {
         g_trace[app ? 0 : 1].moves++;

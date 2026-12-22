@@ -90,6 +90,10 @@ final class Strings {
                 "同時按住 − 和 + 一秒即可開啟此選單。手把：方向鍵移動，A 選擇，B 關閉，L / R 切換分頁。");
         put("applied", "%s: applied", "%s : appliqué", "%s: übernommen", "%s: applicato", "%s: aplicado",
                 "%s: aplicado", "%s: применено", "%s：適用しました", "%s: 적용됨", "%s：已应用", "%s：已套用");
+        put("is_enabled", "%s: enabled", "%s : activé", "%s: aktiviert", "%s: attivato", "%s: activado",
+                "%s: ativado", "%s: включено", "%s：有効", "%s: 사용", "%s：已启用", "%s：已啟用");
+        put("is_disabled", "%s: disabled", "%s : désactivé", "%s: deaktiviert", "%s: disattivato", "%s: desactivado",
+                "%s: desativado", "%s: выключено", "%s：無効", "%s: 사용 안 함", "%s：已停用", "%s：已停用");
         put("next_start", "%s will change the next time you start the game.",
                 "%s changera au prochain lancement du jeu.", "%s ändert sich beim nächsten Start des Spiels.",
                 "%s cambierà al prossimo avvio del gioco.", "%s cambiará la próxima vez que inicies el juego.",

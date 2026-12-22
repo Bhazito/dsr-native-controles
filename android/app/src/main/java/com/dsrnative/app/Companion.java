@@ -204,6 +204,50 @@ final class Companion {
         updateHud();  // no page: the game's HUD back
     }
 
+    // After a sleep on the Thor the controller's events sometimes reach neither this page nor the game for a while, until
+    // a screen is tapped. The page is shown again just after the game's window took the focus, so Android may still be
+    // sorting out which screen the controller belongs to. Giving up the page's focus for a moment and taking it back
+    // makes it decide again; done a few times, only until the first controller event or a touch on the page.
+    private static final int[] NUDGE_AT = {700, 1700, 3500, 6000, 10000};
+    private static final int NUDGE_MS = 60;
+    private static boolean sShownBefore;
+    private static int sNudgeRun;  // a newer run, or a touch, ends the older one
+
+    private static int padEvents() {
+        try {
+            return SettingsMenu.nativePadEvents();
+        } catch (Throwable e) {
+            return -1;  // before the game starts
+        }
+    }
+
+    private static void startNudges(final Screen s) {
+        final int run = ++sNudgeRun, before = padEvents();
+        final long shown = SystemClock.uptimeMillis();
+        if (before < 0) return;
+        for (int at : NUDGE_AT) sHandler.postDelayed(() -> nudge(s, run, before, shown), at);
+    }
+
+    private static void nudge(final Screen s, int run, int before, long shown) {
+        if (run != sNudgeRun || s != sScreen || SettingsMenu.isOpen()) return;
+        final Window w = s.getWindow();
+        if (w == null) return;
+        if (padEvents() != before) {
+            sNudgeRun++;
+            return;
+        }
+        android.util.Log.i("DSRNative", "controller trace: no controller input " + (SystemClock.uptimeMillis() - shown)
+                + " ms after the page came back, its focus given up and taken again");
+        w.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+        sHandler.postDelayed(() -> {
+            try {
+                w.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+            } catch (Exception ignored) {
+                // the page is gone
+            }
+        }, NUDGE_MS);
+    }
+
     private static void update() {
         final Activity a = sActivity;
         Display d = a == null || a.isFinishing() || !sStarted || MODE_OFF.equals(sMode) ? null : target(a);
@@ -221,6 +265,8 @@ final class Companion {
                 sScreen = s;
                 android.util.Log.i("DSRNative", "second screen: companion on display " + d.getDisplayId() + " ("
                         + d.getName() + "), the game on display " + gameDisplay(a));
+                if (sShownBefore) startNudges(s);
+                sShownBefore = true;
             } catch (Exception e) {  // WindowManager.InvalidDisplayException and the like
                 android.util.Log.w("DSRNative", "second screen: could not show the companion", e);
                 return;
@@ -347,6 +393,7 @@ final class Companion {
         private final AreaBackground mArea = new AreaBackground();
         private float mScale = 1f, mOffX, mOffY;
 
+        private final long mShownAt = SystemClock.uptimeMillis();
         private String mMode = MODE_COMPANION;
         private boolean mFps = true;
         boolean mSleeping;  // "Screen off": the game's HUD comes back meanwhile
@@ -1421,6 +1468,11 @@ final class Companion {
 
         @Override
         public boolean onTouchEvent(MotionEvent e) {
+            if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                sNudgeRun++;
+                if (SystemClock.uptimeMillis() - mShownAt < 30000)
+                    android.util.Log.i("DSRNative", "controller trace: the second screen touched");
+            }
             if (MODE_BLACK.equals(mMode)) return true;  // kept black: touches do nothing
             if (mView != VIEW_PLAY && !mSleeping) {
                 int action = e.getActionMasked();
