@@ -54,8 +54,8 @@ struct Probe {
     volatile uint64_t self;
     volatile uint64_t count;
 };
-enum { kProbeGauge, kProbeLoading, kProbeTitle, kProbes };
-const char* const kProbeClass[kProbes] = {"FrpgMenuDlgPCGauge", "FrpgMenuDlgNowLoading", "FrpgMenuDlgTitle"};
+enum { kProbeGauge, kProbeLoading, kProbeTitle, kDialogs, kProbePressStart = kDialogs, kProbes };
+const char* const kProbeClass[kDialogs] = {"FrpgMenuDlgPCGauge", "FrpgMenuDlgNowLoading", "FrpgMenuDlgTitle"};
 Probe g_probe[kProbes];
 
 uint64_t g_draw = 0;  // the dialogs' shared draw method
@@ -167,6 +167,32 @@ uint64_t FindVtable(const Image& im, uint64_t create, bool own_draw) {
         if (found) return found;
     }
     return 0;
+}
+
+// TitleStep and TitleStep_forNS wait for the first button before opening the menu.
+// Match the three consecutive step handlers by their calls to set_dialog_request.
+// Only observe the middle one (TitlePressStartWait), never the preceding movie.
+std::vector<uint64_t> PressStartSlots(const Image& im) {
+    auto request = [&](uint64_t pc, unsigned id, unsigned state) -> uint64_t {
+        if (!im.InText(pc) || !im.InText(pc + 8) ||
+            im.Insn(pc) != (0x52800000u | (id << 5)) ||  // mov w0, #id
+            im.Insn(pc + 4) != (state ? 0x320003e1u : 0x2a1f03e1u)) return 0;
+        const uint32_t bl = im.Insn(pc + 8);
+        if ((bl >> 26) != 0x25) return 0;
+        const int64_t offset = int64_t((bl & 0x03ffffff) ^ 0x02000000) - 0x02000000;
+        return pc + 8 + offset * 4;
+    };
+    std::vector<uint64_t> slots;
+    for (uint64_t slot = im.data_lo + 8; im.InData(slot + 8); slot += 8) {
+        const uint64_t wait = im.Ptr(slot);
+        if (!im.InText(wait)) continue;
+        const uint64_t set = request(wait + 0x40, 41, 0);
+        if (!im.InText(set) || request(wait + 0x4c, 217, 0) != set) continue;
+        const uint64_t movie = im.Ptr(slot - 8), next = im.Ptr(slot + 8);
+        if (im.InText(movie) && im.InText(next) && request(movie + 0x44, 38, 1) == set &&
+            request(next + 0x10, 139, 1) == set) slots.push_back(slot);
+    }
+    return slots;
 }
 
 // Executable page for the update stubs and our `ret`.
@@ -307,7 +333,7 @@ void Init(uintptr_t base, const loader::NsoImage& nso) {
     g_image_hi = base + nso.image_size();
     // 1. The class names in .rodata.
     std::map<uint64_t, int> by_string;
-    for (int k = 0; k < kProbes; k++) {
+    for (int k = 0; k < kDialogs; k++) {
         std::string needle(1, '\0');
         needle += kProbeClass[k];
         needle.push_back('\0');
@@ -334,8 +360,8 @@ void Init(uintptr_t base, const loader::NsoImage& nso) {
         }
     }
     // 3. Type object -> create -> vtable (PCGauge first: its draw slot is the reference); then the update stubs.
-    std::vector<uint64_t> vts(kProbes, 0);
-    for (int k = 0; k < kProbes; k++) {
+    std::vector<uint64_t> vts(kDialogs, 0);
+    for (int k = 0; k < kDialogs; k++) {
         auto it = reg.find(k);
         if (it != reg.end())
             for (uint64_t type_vt : GotLoads(im, it->second - 4 * 16, it->second)) {
@@ -356,25 +382,34 @@ void Init(uintptr_t base, const loader::NsoImage& nso) {
         return;
     }
     g_ret = reinterpret_cast<uint64_t>(g_code);
-    uint64_t stubs[kProbes] = {};
-    for (int k = 0; k < kProbes; k++) {
+    uint64_t stubs[kDialogs] = {};
+    for (int k = 0; k < kDialogs; k++) {
         if (!vts[k]) continue;
         const uint64_t update = im.Ptr(Slot(vts[k], kUpdateSlot));
         if (im.InText(update)) stubs[k] = MakeProbeStub(&g_probe[k], update);
+    }
+    const auto prompts = PressStartSlots(im);
+    std::vector<uint64_t> prompt_stubs;
+    if (prompts.size() <= 2) {
+        for (auto slot : prompts)
+            prompt_stubs.push_back(MakeProbeStub(&g_probe[kProbePressStart], im.Ptr(slot)));
     }
     if (!SealCodePage()) {  // the vtables are not touched yet: nothing to undo
         LOGW(kTag, "could not make the HUD probes executable");
         return;
     }
     int found = 0;
-    for (int k = 0; k < kProbes; k++) {
+    for (int k = 0; k < kDialogs; k++) {
         if (!stubs[k]) continue;
         __atomic_store_n(reinterpret_cast<uint64_t*>(Slot(vts[k], kUpdateSlot)), stubs[k], __ATOMIC_RELEASE);
         found++;
         LOGI(kTag, "%s: vtable main+0x%llx, update probed", kProbeClass[k], (unsigned long long)(vts[k] - base));
     }
+    for (size_t i = 0; i < prompt_stubs.size(); ++i)
+        __atomic_store_n(reinterpret_cast<uint64_t*>(prompts[i]), prompt_stubs[i], __ATOMIC_RELEASE);
+    LOGI(kTag, "Title prompt handlers probed: %zu", prompt_stubs.size());
     g_ready = stubs[kProbeGauge] != 0;
-    LOGI(kTag, "HUD and screen probes ready (%d of %d)", found, int(kProbes));
+    LOGI(kTag, "HUD and screen probes ready (%d of %d)", found, int(kDialogs));
 }
 
 void SetLevel(int level) { g_level.store(level, std::memory_order_relaxed); }
@@ -411,16 +446,17 @@ int CurrentPhase() {
         }
         active[k] = c != 0 && now - g_last_change[k] < std::chrono::milliseconds(400);
     }
+    const bool title = active[kProbeTitle] || active[kProbePressStart];
     const int before = g_phase;
     if (active[kProbeLoading]) g_phase = kLoading;
-    else if (active[kProbeTitle]) g_phase = kOther;
+    else if (title) g_phase = kOther;
     else if (active[kProbeGauge]) g_phase = kPlaying;
     // Otherwise unchanged: menus or a pause can stop an update for a while.
     if (g_phase != before)
         LOGI(kTag, "screen: %s", g_phase == kLoading ? "loading" : g_phase == kPlaying ? "playing" : "title / other");
     // Keep the latched display phase unchanged. Only allow title interactions while the
-    // title probe is live and neither a loading screen nor gameplay has been observed recently.
-    if (g_phase == kOther && active[kProbeTitle] && !active[kProbeGauge]) return kTitle;
+    // title menu or first-button prompt is live and neither a loading screen nor gameplay has been observed recently.
+    if (g_phase == kOther && title && !active[kProbeGauge]) return kTitle;
     return g_phase;
 }
 
