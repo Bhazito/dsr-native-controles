@@ -13,6 +13,26 @@ endif()
 string(SUBSTRING "${DSR_BUILD_ID}" 0 7 DSR_BUILD_ID)
 add_compile_definitions(DSR_BUILD_ID="${DSR_BUILD_ID}")
 
+# Version of the shader translator, from its sources: the shader disk cache (translated SPIR-V) is kept by every build
+# made from the same translator and started over only when it changes (it used to start over at every build).
+set(DSR_TRANSLATOR_FILES
+    ${CMAKE_SOURCE_DIR}/src/hle/nvn/shader/translator.cpp
+    ${CMAKE_SOURCE_DIR}/src/hle/nvn/shader/translator.h
+    ${CMAKE_SOURCE_DIR}/src/hle/nvn/shader/spirv_builder.h
+    ${CMAKE_SOURCE_DIR}/src/hle/nvn/shader/shader_disk_cache.h
+    ${CMAKE_SOURCE_DIR}/third_party/spirv/spirv.h)
+set(DSR_TRANSLATOR_SUMS "")
+foreach(f ${DSR_TRANSLATOR_FILES})
+  file(SHA1 ${f} sum)
+  string(APPEND DSR_TRANSLATOR_SUMS "${sum}")
+endforeach()
+string(SHA1 DSR_TRANSLATOR_ID "${DSR_TRANSLATOR_SUMS}")
+string(SUBSTRING "${DSR_TRANSLATOR_ID}" 0 12 DSR_TRANSLATOR_ID)
+set(DSR_TRANSLATOR_ID "tr-${DSR_TRANSLATOR_ID}")
+add_compile_definitions(DSR_TRANSLATOR_ID="${DSR_TRANSLATOR_ID}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${DSR_TRANSLATOR_FILES})
+message(STATUS "shader translator version ${DSR_TRANSLATOR_ID}")
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
