@@ -20,8 +20,6 @@ struct PadState {
 
 // Platform side: update with the latest state (thread-safe).
 void SetPad(const PadState& s);
-// How many times the game has read the controller so far (diagnostics).
-uint64_t PollCount();
 // Touch controls (merged with the controller): buttons held and the on-screen sticks (-1..1, +y = up).
 void SetTouch(uint64_t buttons, float lx, float ly, float rx, float ry);
 // touch_camera_mode = swipe; true while it is (the touch right stick is non-zero in that mode).

@@ -79,7 +79,6 @@ public final class SettingsMenu {
     static native int nativePhase();  // second screen: 0 other, 1 loading screen, 2 playing, 3 active title
     // Second screen: controller events that reached its window (Android moved the focus there), for the game.
     static native int nativeInjectKey(int device, int source, int keyCode, int action);
-    static native int nativePadEvents();  // controller events the game has been given so far, from either screen
     static native int nativeInjectMotion(int device, int source, float[] axes);  // second screen: 0 HUD shown, 1 gauges + souls hidden, 2 all  // second screen: the player's numbers (Companion), 0 without a player
     static native float nativeFrameAspect();  // the game frame's width / height while it runs (0 before)  // the commit this build was made from (7 characters)
 
@@ -103,10 +102,6 @@ public final class SettingsMenu {
     private static String sSettingsPath = "", sDriversDir = "", sRunningDriver = "system", sGameDir = "",
             sDefaultGameDir = "";
     private static SettingsMenu sOpen;
-
-    static boolean isOpen() {
-        return sOpen != null;
-    }
 
     /** The game folder in use (the one with dvdbnd0.bdt ...), for reading the game's own art. */
     static String gameDir() {
@@ -504,15 +499,14 @@ public final class SettingsMenu {
         return Math.round(v * mDp);
     }
 
-    // ---- menu styles (settings.txt menu_style: classic, sidebar, console; the Menu tab switches) -----------------
+    // ---- menu styles (settings.txt menu_style: sidebar (default), classic; the Menu tab switches) -----------------
     private static final int STYLE_CLASSIC = 0, STYLE_SIDEBAR = 1, STYLE_CONSOLE = 2;
-    private int mStyle = STYLE_CLASSIC;
+    private int mStyle = STYLE_SIDEBAR;
     private boolean mReopening;  // switching style: the game stays held between the two menus
 
     private static int styleOf(String v) {
-        if ("sidebar".equals(v)) return STYLE_SIDEBAR;
-        // "console" is not offered for now (it does not fit every screen yet): shown as classic.
-        return STYLE_CLASSIC;
+        // "console" is not offered for now (it does not fit every screen yet): shown as the default.
+        return "classic".equals(v) ? STYLE_CLASSIC : STYLE_SIDEBAR;
     }
 
     // ---- colour schemes (settings.txt menu_colors) ------------------------------------------------------------
@@ -646,9 +640,9 @@ public final class SettingsMenu {
     private void buildMenuTab() {
         section(Strings.t("menu_style"));
         note(Strings.t("menu_style_n"));
-        final String[] values = {"classic", "sidebar"};
-        final String[] labels = {Strings.t("menu_classic"), Strings.t("menu_sidebar")};
-        String cur = values[mStyle == STYLE_SIDEBAR ? 1 : 0];
+        final String[] values = {"sidebar", "classic"};
+        final String[] labels = {Strings.t("menu_sidebar"), Strings.t("menu_classic")};
+        String cur = values[mStyle == STYLE_SIDEBAR ? 0 : 1];
         for (int i = 0; i < values.length; i++) {
             final String v = values[i];
             final TextView c = chip(labels[i], false);
