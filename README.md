@@ -127,12 +127,6 @@ Any of these work while the game is running:
 If the app crashes before you can open the menu, the logs are in the `logs` folder inside your app folder.
 
 
-## Roadmap
-
-- [ ] Further performance optimizations
-- [ ] Better support for more GPUs and chipsets, specifically Mali
-- [ ] Better touch controls
-
 
 
 <details>
