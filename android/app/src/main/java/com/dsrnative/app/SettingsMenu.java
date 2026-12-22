@@ -102,6 +102,21 @@ public final class SettingsMenu {
         return sGameDir;
     }
 
+    /** UpdateCheck finished: the Settings tab shows the result if it is open. */
+    static void updateStateChanged() {
+        SettingsMenu m = sOpen;
+        if (m != null && m.mTab == TAB_SETTINGS && m.mDialog != null && m.mDialog.isShowing()) {
+            final int y = m.mScroll.getScrollY();
+            m.showTab(TAB_SETTINGS);
+            m.mScroll.post(() -> m.mScroll.scrollTo(0, y));
+        }
+    }
+
+    /** configure() was called (the game started): the menu's language and folders are known. */
+    static boolean configured() {
+        return !sSettingsPath.isEmpty();
+    }
+
     /** Called by native code at game start. */
     public static void configure(Activity activity, String settingsPath, String driversDir, String runningDriver,
             String gameDir, String defaultGameDir) {
@@ -119,6 +134,8 @@ public final class SettingsMenu {
                 && v.get("geo_cache_mb_before_perf") != null && !v.get("geo_cache_mb_before_perf").isEmpty())
             writeSetting("geo_cache_mb", "96");
         Strings.setLanguage(v.containsKey("language") ? v.get("language") : "en-US");
+        // Updates: the latest release on GitHub, looked at once per run (update_check), a notice if newer (update_popup).
+        UpdateCheck.startOnce(activity, !"0".equals(v.get("update_check")), !"0".equals(v.get("update_popup")));
         TouchControls.sRecenter = !"0".equals(v.get("touch_camera_recenter"));
         TouchControls.sSwipe = !"stick".equals(v.get("touch_camera_mode"));  // swipe by default
         TouchControls.sGpuDraw = "gpu".equals(v.get("touch_draw"));
@@ -899,8 +916,6 @@ public final class SettingsMenu {
 
     private void buildDriverTab() {
         section(Strings.t("gpu_driver"));
-        note(Strings.t("driver_note", sDriversDir));
-        note(Strings.t("in_use_now", driverLabel(sRunningDriver)));
 
         String chosen = mValues.containsKey("gpu_driver") ? mValues.get("gpu_driver") : "system";
         if (chosen == null || chosen.isEmpty()) chosen = "system";
@@ -947,6 +962,7 @@ public final class SettingsMenu {
             mBody.addView(row, lp);
         }
 
+        note(Strings.t("in_use_now", driverLabel(sRunningDriver)));  // under the list, above Add a driver file
         TextView add = chip(Strings.t("add_driver"), false);
         add.setGravity(Gravity.CENTER);
         add.setOnClickListener(v -> {
@@ -999,7 +1015,75 @@ public final class SettingsMenu {
 
     // ---- Settings tab -------------------------------------------------------------------------------------------
 
+    /** Updates: what the check found; Open GitHub and Download when a newer release is out; the two switches. */
+    private void buildUpdatesSection() {
+        section(Strings.t("sec_updates"));
+        final boolean checkOn = !"0".equals(mValues.get("update_check"));
+        String status;
+        switch (UpdateCheck.state()) {
+            case UpdateCheck.CHECKING: status = Strings.t("upd_checking"); break;
+            case UpdateCheck.AVAILABLE: status = Strings.t("upd_available", UpdateCheck.tag()); break;
+            case UpdateCheck.FAILED: status = Strings.t("upd_failed", UpdateCheck.error()); break;
+            case UpdateCheck.LATEST:
+                status = "behind".equals(UpdateCheck.relation()) ? Strings.t("upd_newer", UpdateCheck.tag())
+                        : "diverged".equals(UpdateCheck.relation()) || "unknown".equals(UpdateCheck.relation())
+                                ? Strings.t("upd_test", UpdateCheck.tag()) : Strings.t("upd_latest", UpdateCheck.tag());
+                break;
+            default: status = checkOn ? Strings.t("upd_checking") : Strings.t("upd_off"); break;
+        }
+        if (!checkOn && UpdateCheck.state() != UpdateCheck.AVAILABLE) status = Strings.t("upd_off");
+        note(status);
+        if (UpdateCheck.state() == UpdateCheck.AVAILABLE) {
+            final TextView github = chip(Strings.t("upd_github"), false);
+            final TextView download = chip(UpdateCheck.downloading() ? Strings.t("upd_downloading", 0)
+                                                                     : Strings.t("upd_download"), false);
+            github.setGravity(Gravity.CENTER);
+            download.setGravity(Gravity.CENTER);
+            github.setOnClickListener(v -> UpdateCheck.openGithub(mA));
+            download.setEnabled(UpdateCheck.canDownload() && !UpdateCheck.downloading());
+            download.setOnClickListener(v -> confirmDownload(download));
+            LinearLayout row = new LinearLayout(mC);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams h1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            h1.rightMargin = dp(4);
+            row.addView(github, h1);
+            LinearLayout.LayoutParams h2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            h2.leftMargin = dp(4);
+            row.addView(download, h2);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.topMargin = dp(8);
+            mBody.addView(row, rlp);
+        }
+        toggle("update_check", Strings.t("upd_check_t"), Strings.t("upd_check_n"), "1", "0", "1");
+        toggle("update_popup", Strings.t("upd_popup_set_t"), Strings.t("upd_popup_set_n"), "1", "0", "1");
+    }
+
+    /** Download: the game closes while Android installs the update, so it asks first. */
+    private void confirmDownload(final TextView button) {
+        try {
+            AlertDialog d = new AlertDialog.Builder(mA, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle(Strings.t("upd_download"))
+                    .setMessage(Strings.t("upd_download_q", UpdateCheck.tag()))
+                    .setPositiveButton(Strings.t("upd_download"), (dlg, w) -> {
+                        button.setEnabled(false);
+                        button.setText(Strings.t("upd_downloading", 0));
+                        UpdateCheck.download(mA, pct -> button.setText(Strings.t("upd_downloading", pct)), err -> {
+                            button.setEnabled(true);
+                            button.setText(Strings.t("upd_download"));
+                            if (err != null) popup(Strings.t("upd_download"), Strings.t("upd_download_failed", err));
+                        });
+                    })
+                    .setNegativeButton(Strings.t("cancel"), null)
+                    .create();
+            GameActivity.showImmersive(d);
+        } catch (Exception e) {
+            android.util.Log.w("DSRNative", "updates: could not ask", e);
+        }
+    }
+
     private void buildSettingsTab() {
+        buildUpdatesSection();
         // Issues: one button that zips this session's logs and the three runs before it, then Android's share sheet.
         section(Strings.t("sec_issues"));
         note(Strings.t("share_logs_n"));
@@ -1083,6 +1167,16 @@ public final class SettingsMenu {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = dp(8);
         mBody.addView(pick, lp);
+        if (mA instanceof GameActivity) {
+            // Where saves, settings, logs and mods are kept (issue #164): moved there at the next start.
+            TextView appFolder = chip(Strings.t("af_menu"), false);
+            appFolder.setGravity(Gravity.CENTER);
+            appFolder.setOnClickListener(v -> AppFolder.askFromMenu(mA));
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            alp.topMargin = dp(8);
+            mBody.addView(appFolder, alp);
+        }
         if (mA instanceof GameActivity) {
             note(Strings.t("install_n"));
             TextView inst = chip(Strings.t("install_pkg"), false);
@@ -2936,6 +3030,12 @@ public final class SettingsMenu {
         } catch (Throwable e) {
             android.util.Log.w("DSRNative", "settings menu: nativeApply failed", e);
         }
+        if (key.equals("update_check")) {
+            if ("1".equals(value)) UpdateCheck.checkNow(mA);
+            showTab(TAB_SETTINGS);
+            return;
+        }
+        if (key.equals("update_popup")) return;
         if (key.equals("fps_counter")) {
             FpsCounter.apply(mA, FpsCounter.mode(value));
             now = true;

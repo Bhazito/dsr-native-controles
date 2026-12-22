@@ -758,6 +758,7 @@ public:
         const Cmd* const base = cmds.data();
         const size_t count = cmds.size();
         for (size_t ci = 0; ci < count; ci++) {
+            if (!image_graveyard_.empty()) image_graveyard_.clear();  // no command holds an image pointer here
             if (ci + kAhead < count) {
                 const char* ahead = reinterpret_cast<const char*>(base + ci + kAhead);
                 for (size_t b = 0; b < sizeof(Cmd); b += 64) __builtin_prefetch(ahead + b);
@@ -844,6 +845,11 @@ public:
                              src ? src->nvn_format : 0, (unsigned long long)c.copy->src.addr,
                              src ? (src->written ? "drawn/uploaded" : "empty") : "no image", (unsigned long long)list_counter_);
                     if (!src || !dst || src == dst) break;
+                    // One address described as both (another shape): looking up the second replaced the first.
+                    if (!src->image || !dst->image) {
+                        LogOnce("copy-same-mem", "texture copy between two descriptions of the same memory: skipped");
+                        break;
+                    }
                     Begin();
                     EndRendering();
                     CopyImage(*src, c.copy->src_region, *dst, c.copy->dst_region, c.flags);
@@ -1744,7 +1750,10 @@ public:
         if (window_ && swapchain_ && window_fps_ && window_fps_ != dsr::FixedFps(dsr::GetRuntime().config))
             SetWindowFrameRate();
         Image* src = tex.valid ? FindImage(tex) : nullptr;
-        if (src && !(src->written && !IsDepthFormat(src->nvn_format))) src = nullptr;
+        // A frame shown through its sharp image counts as drawn: after a renderer restart in the middle of play,
+        // every draw went into the sharp image from the first frame on and the game's own image was never written
+        // (issue #136: a black screen with the game still running, until a menu drew into the frame directly).
+        if (src && !((src->written || SharpActive(*src)) && !IsDepthFormat(src->nvn_format))) src = nullptr;
         // sharp_hud: the frame shown is the sharp image (the HUD drawn into it, or at least the frame enlarged into
         // it), every frame, so the swapchain keeps one size.
         Image* sharp = nullptr;
@@ -2107,6 +2116,7 @@ private:
         instance_ = VK_NULL_HANDLE;
         // CPU-side caches: their memory back (this object is kept, with its stopped threads, but holds little).
         images_ = {};
+        image_graveyard_.clear();
         ImageCacheClear();
         parked_ = {};
         sharp_imgs_ = {};
@@ -3599,13 +3609,15 @@ private:
         static bool logged = false;
         if (dir.empty()) return;
         shader::ShaderDiskCache& c = shader::DiskCache();
-        const bool ok = c.Open(dir + "/shaders_spirv.bin", DSR_BUILD_ID, dsr::spv::g_safe_spirv ? 1u : 0u);
+        // Stamped with the translator's version (CMake: a hash of its sources), not the build: test builds and
+        // updates that leave the translator alone keep their translated shaders (and so their pipeline preloads).
+        const bool ok = c.Open(dir + "/shaders_spirv.bin", DSR_TRANSLATOR_ID, dsr::spv::g_safe_spirv ? 1u : 0u);
         if (!logged) {
             logged = true;
             if (!ok) LOGW(kTag, "shader disk cache: %s/shaders_spirv.bin cannot be opened: shaders translated each session",
                           dir.c_str());
             else LOGI(kTag, "shader disk cache: %zu translated shaders on disk%s", c.Entries(),
-                      c.StartedOver() ? " (started over: written by another build or setting)" : "");
+                      c.StartedOver() ? " (started over: written by another shader translator version or setting)" : "");
         }
     }
     // New translations written on a background thread (with the 10 s report).
@@ -3964,6 +3976,16 @@ private:
     ImageCacheEntry image_cache_[256];
     void ImageCacheClear() {
         for (ImageCacheEntry& e : image_cache_) e = {};
+    }
+    // An image leaving the map (destroyed or parked: emptied first, its handle VK_NULL_HANDLE) keeps its memory
+    // until the next command. A command that looks up two images at one address (a copy, or a draw that samples
+    // memory bound as its render target described as another texture) still holds a pointer to the first when
+    // the second lookup replaces it: freed at once, that pointer read reused memory, and a stale VkImage could be
+    // retired a second time (issue #163: a crash in vkDestroyImage after dying, when character textures reload).
+    std::vector<std::unordered_map<uint64_t, Image>::node_type> image_graveyard_;
+    void BuryImage(std::unordered_map<uint64_t, Image>::iterator it) {
+        image_graveyard_.push_back(images_.extract(it));
+        ImageCacheClear();
     }
     Image* FindImage(const TexRef& t) {
         ImageCacheEntry& ce = image_cache_[(t.addr >> 8 ^ t.addr >> 20) & 255];
@@ -4419,7 +4441,7 @@ private:
             } else {
                 DestroyImage(cur->second);
             }
-            images_.erase(cur); ImageCacheClear();
+            BuryImage(cur);
             if (it == parked_.end()) return nullptr;  // made room for the one just parked
         }
         Image img = std::move(it->second.img);
@@ -4442,7 +4464,7 @@ private:
         if (old != images_.end()) {
             if (park_drawn && old->second.written && old->second.image) Park(old->second);
             else DestroyImage(old->second);  // retired: destroyed once the GPU is done with it
-            images_.erase(old); ImageCacheClear();
+            BuryImage(old);
         }
         const TextureLayout layout = ComputeLayout(t.tex);
         Image img;
@@ -8345,6 +8367,11 @@ private:
         }
         // The geometry cache was emptied during this draw (a new command buffer, other offsets now stale): redo it.
         if (geo_resets_ != geo_resets_before) return Draw(p);
+        // A texture of another shape at a render target's memory replaced the target's image during this draw
+        // (the old one is emptied and kept until the next command): skipped rather than drawn into nothing.
+        for (Image* c : colors)
+            if (c && !c->image) return Skip("render target replaced by a texture at its memory");
+        if (depth && !depth->image) return Skip("depth target replaced by a texture at its memory");
         Phase(4);
         // ---- pipeline ----------------------------------------------------------------------------------------
         VkExtent2D extent;

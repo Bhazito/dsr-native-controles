@@ -51,6 +51,20 @@ public class GameActivity extends NativeActivity {
         return sStorage;
     }
 
+    /** The app folder (AppFolder), or null while the player chooses it or its files are moved. Read by native code. */
+    public static String appDir() {
+        return AppFolder.appDir();
+    }
+
+    // The storage question answered (1 granted, 2 refused): next, the app folder (asked once, on the UI thread).
+    private void setStorage(int v) {
+        sStorage = v;
+        if (v == 0) return;
+        runOnUiThread(() -> getWindow().getDecorView().post(() -> {
+            if (!isFinishing()) AppFolder.afterStorage(this, v);
+        }));
+    }
+
     // The screen's highest refresh rate at its current resolution (fps = unlocked paces up to it). Read by native.
     private static volatile int sDisplayHz = 60;
 
@@ -214,10 +228,10 @@ public class GameActivity extends NativeActivity {
         showImmersive(d);
     }
 
-    /** Download/DSRNative (or the app's own folder without storage access), as native code chooses it. */
-    private File appDir() {
-        if (hasStorageAccess())
-            return new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DSRNative");
+    /** The app folder (AppFolder), or the system folder while there is none. */
+    private File appFolderFile() {
+        String dir = AppFolder.appDir();
+        if (dir != null) return new File(dir);
         File f = getExternalFilesDir(null);
         return f != null ? f : getFilesDir();
     }
@@ -236,7 +250,7 @@ public class GameActivity extends NativeActivity {
     }
 
     private File keysFile() {
-        File d = appDir();
+        File d = appFolderFile();
         for (File f : new File[] {new File(d, "prod.keys"), new File(d, "keys/prod.keys"), new File(d, "keys.txt")})
             if (f.isFile()) return f;
         return null;
@@ -247,7 +261,7 @@ public class GameActivity extends NativeActivity {
                 .setTitle("prod.keys needed")
                 .setMessage(why + "\n\nThe game's files are encrypted. To install them, the app needs the keys of "
                         + "your own Switch: a prod.keys file dumped from it (e.g. with Lockpick_RCM). It is copied to "
-                        + appDir() + "/prod.keys and only used to unpack the game on this device.")
+                        + appFolderFile() + "/prod.keys and only used to unpack the game on this device.")
                 .setCancelable(false)
                 .setPositiveButton("Select prod.keys", (dlg, which) -> {
                     Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -256,7 +270,7 @@ public class GameActivity extends NativeActivity {
                     try {
                         startActivityForResult(i, REQ_KEYS);
                     } catch (Exception e) {
-                        fail("No file picker", "Copy prod.keys to " + appDir() + " instead, then try again.");
+                        fail("No file picker", "Copy prod.keys to " + appFolderFile() + " instead, then try again.");
                     }
                 })
                 .setNegativeButton("Back", (dlg, which) -> {
@@ -281,7 +295,7 @@ public class GameActivity extends NativeActivity {
     }
 
     private void importKeys(Uri uri) {
-        File out = new File(appDir(), "prod.keys");
+        File out = new File(appFolderFile(), "prod.keys");
         out.getParentFile().mkdirs();
         try (InputStream in = getContentResolver().openInputStream(uri); OutputStream o = new FileOutputStream(out)) {
             if (in == null) throw new IOException("cannot open the file");
@@ -314,10 +328,10 @@ public class GameActivity extends NativeActivity {
     private void startInstall() {
         final File keyFile = keysFile();
         if (keyFile == null) {
-            askKeys("No prod.keys was found in " + appDir() + ".");
+            askKeys("No prod.keys was found in " + appFolderFile() + ".");
             return;
         }
-        final File dest = mMenuDest != null ? mMenuDest : new File(appDir(), "game");
+        final File dest = mMenuDest != null ? mMenuDest : new File(appFolderFile(), "game");
         final List<Uri> uris = new ArrayList<>(mPackages);
         final float dp = getResources().getDisplayMetrics().density;
         LinearLayout box = new LinearLayout(this);
@@ -461,13 +475,17 @@ public class GameActivity extends NativeActivity {
             startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_GAME_FOLDER);
         } catch (Exception e) {
             showFolderDialog("Game files not found", "No file manager is available to choose a folder. Copy the "
-                    + "complete game folder to Download/DSRNative/game instead, then start the app again.");
+                    + "complete game folder to " + AppFolder.appDir() + "/game instead, then start the app again.");
         }
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == AppFolder.REQ_APP_FOLDER) {
+            AppFolder.onPicked(this, resultCode == RESULT_OK && data != null ? data.getData() : null);
+            return;
+        }
         if (SettingsMenu.onActivityResult(this, requestCode, resultCode, data)) return;
         if (requestCode == REQ_GAME_PACKAGE) {
             mPackages.clear();
@@ -548,7 +566,7 @@ public class GameActivity extends NativeActivity {
     // (game folder setting, saves) and would run from its private folder instead.
     private void requestStorageAccess() {
         if (hasStorageAccess()) {
-            sStorage = 1;
+            setStorage(1);
             return;
         }
         sStorage = 0;
@@ -565,7 +583,7 @@ public class GameActivity extends NativeActivity {
                 .setMessage(Strings.tl(lang, "perm_n"))
                 .setCancelable(false)
                 .setPositiveButton(Strings.tl(lang, "perm_open"), (dlg, which) -> openStorageSettings())
-                .setNegativeButton(Strings.tl(lang, "perm_later"), (dlg, which) -> sStorage = 2)
+                .setNegativeButton(Strings.tl(lang, "perm_later"), (dlg, which) -> setStorage(2))
                 .create();
         showImmersive(mStorageDialog);
     }
@@ -581,7 +599,7 @@ public class GameActivity extends NativeActivity {
                 try {
                     startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
                 } catch (Exception e2) {
-                    sStorage = 2;
+                    setStorage(2);
                 }
             }
         } else {
@@ -600,7 +618,7 @@ public class GameActivity extends NativeActivity {
             return;
         }
         mAsked = false;
-        if (hasStorageAccess()) sStorage = 1;
+        if (hasStorageAccess()) setStorage(1);
         else showStorageDialog();
     }
 
@@ -612,6 +630,7 @@ public class GameActivity extends NativeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        AppFolder.init(this);  // before the native thread starts (it waits for the app folder)
         super.onCreate(savedInstanceState);
         readLastExits();
         readDisplayHz();
@@ -640,8 +659,9 @@ public class GameActivity extends NativeActivity {
     /** A settings.txt value read before native code starts (the last line for the key wins); null if none. */
     private static String startSetting(String key) {
         String found = null;
-        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(new File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DSRNative/settings.txt")))) {
+        String dir = AppFolder.appDir();
+        if (dir == null) return null;  // the app folder is still being chosen
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(new File(dir, "settings.txt")))) {
             for (String line; (line = r.readLine()) != null;) {
                 String t = line.trim();
                 int eq = t.indexOf('=');
@@ -690,7 +710,7 @@ public class GameActivity extends NativeActivity {
         // Back from the "All files access" settings screen: on, the game starts; still off, asked again.
         if (mAsked && mPausedSinceAsk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             mAsked = false;
-            if (hasStorageAccess()) sStorage = 1;
+            if (hasStorageAccess()) setStorage(1);
             else if (sStorage == 0) showStorageDialog();
         }
         hideSystemBars();
