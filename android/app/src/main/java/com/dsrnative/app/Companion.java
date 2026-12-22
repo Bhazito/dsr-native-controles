@@ -386,7 +386,7 @@ final class Companion {
         private final android.graphics.Rect mSrc = new android.graphics.Rect();
         // The HUD fills are drawn brighter by the game than their texture: a little gain brings them close.
         private final ColorMatrixColorFilter mHpGain = gain(1.45f), mSpGain = gain(1.3f), mDimGain = gain(0.55f),
-                mHollowGain = gain(0.62f);
+                mAilGain = gain(1.35f), mHollowGain = gain(0.62f);
         private final Path mPath = new Path();
         private final NumberFormat mNumbers = NumberFormat.getIntegerInstance(Locale.getDefault());
         private Bitmap mBackground;
@@ -397,7 +397,16 @@ final class Companion {
         private String mMode = MODE_COMPANION;
         private boolean mFps = true;
         boolean mSleeping;  // "Screen off": the game's HUD comes back meanwhile
-        private final int[] mSt = new int[16];
+        // nativeStatus: 16 numbers, then the effect icons (count + 19) and the ailment bars (count + 4 x 3).
+        private final int[] mSt = new int[16 + 20 + 13];
+        private static final int ST_EFFECTS = 16, ST_GAUGES = 36, MAX_EFFECTS = 19, MAX_GAUGES = 4;
+        // The buff and status icons (the HUD's row under the stamina gauge) and the poison / toxin / bleeding / curse
+        // bars (the HUD's ailment bars): icon ids, and for each bar its mode (0 build-up, 1 time left) and fill.
+        private final int[] mEffects = new int[MAX_EFFECTS];
+        private int mEffectCount;
+        private final int[] mGaugeIcon = new int[MAX_GAUGES], mGaugeMode = new int[MAX_GAUGES];
+        private final float[] mGaugeFill = new float[MAX_GAUGES];
+        private int mGaugeCount;
         private boolean mHollow = true;  // ChrType 8: the counter's digits are grey, as in the HUD
         // What the page shows: the title screen and other screens before play get an unlit bonfire on black, a
         // loading screen a lit one, and play (the HUD running and the character loaded) the numbers.
@@ -575,6 +584,7 @@ final class Companion {
                 mItemCount = mSt[12];
                 mSpell = mSt[13];
                 mSpellUses = mSt[14];
+                if (readEffects()) dirty = true;
                 boolean hollow = mSt[8] == 8;
                 if (hollow != mHollow) {
                     mHollow = hollow;
@@ -662,7 +672,34 @@ final class Companion {
             if (now - mViewAt < 450) return true;  // fading in
             if (mTrail > mHp) return true;
             if (mSoulDelta != 0 && now - mSoulDeltaAt < 3000) return true;
+            if (mGaugeCount > 0) return true;  // an ailment bar moves
             return mHp > 0 && mHp < mMaxHp * 0.3f;
+        }
+
+        /** The effect icons and ailment bars out of mSt; true if anything shown changed. */
+        private boolean readEffects() {
+            boolean changed = false;
+            int n = Math.max(0, Math.min(MAX_EFFECTS, mSt[ST_EFFECTS]));
+            if (n != mEffectCount) changed = true;
+            mEffectCount = n;
+            for (int i = 0; i < n; i++) {
+                int id = mSt[ST_EFFECTS + 1 + i];
+                if (id != mEffects[i]) changed = true;
+                mEffects[i] = id;
+            }
+            int g = Math.max(0, Math.min(MAX_GAUGES, mSt[ST_GAUGES]));
+            if (g != mGaugeCount) changed = true;
+            mGaugeCount = g;
+            for (int i = 0; i < g; i++) {
+                int o = ST_GAUGES + 1 + 3 * i;
+                float fill = Math.max(0, Math.min(1000, mSt[o + 2])) / 1000f;
+                if (mSt[o] != mGaugeIcon[i] || mSt[o + 1] != mGaugeMode[i] || Math.abs(fill - mGaugeFill[i]) > 0.002f)
+                    changed = true;
+                mGaugeIcon[i] = mSt[o];
+                mGaugeMode[i] = mSt[o + 1];
+                mGaugeFill[i] = fill;
+            }
+            return changed;
         }
 
         // ---- drawing ------------------------------------------------------------------------------------------
@@ -714,6 +751,8 @@ final class Companion {
             drawTopBar(c, true);
             if (mInGame) {
                 drawGauges(c, now);
+                drawEffects(c);
+                drawAilments(c);
                 drawEquipment(c);
                 drawSoulsPlaque(c, now);  // (the Estus count is on the quick item slot)
             } else {
@@ -734,20 +773,14 @@ final class Companion {
             if (fade < 1f) c.restore();
         }
 
-        /** The transparent frame over the area scenery. Drawn once per size. */
+        /** What is drawn over the area scenery once per size: nothing for now (the frame was removed). */
         private Bitmap background(int w, int h) {
             Bitmap b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
             Canvas c = new Canvas(b);
             // A thin inset frame, like the game's menus.
             c.translate(mOffX, mOffY);
             c.scale(mScale, mScale);
-            Paint f = new Paint(Paint.ANTI_ALIAS_FLAG);
-            f.setStyle(Paint.Style.STROKE);
-            f.setStrokeWidth(2f);
-            f.setColor(0x55383838);
-            c.drawRoundRect(new RectF(22, 22, W - 22, H - 22), 26, 26, f);
-            f.setColor(0x99C9A55C);  // the gold frame, as in the user's mockup
-            c.drawRoundRect(new RectF(30, 30, W - 30, H - 30), 22, 22, f);
+            // (No frame: the gold border was taken off at the user's request.)
             return b;
         }
 
@@ -861,6 +894,57 @@ final class Companion {
             text(c, Strings.t("cmp_stamina"), l + 14, 456, 28, GOLD, Paint.Align.LEFT, true, 0.06f);
             text(c, mNumbers.format(mSp) + " / " + mNumbers.format(mMaxSp), r - 10, 456, 30, PARCHMENT,
                     Paint.Align.RIGHT, false, 0.02f);
+        }
+
+        // The buff and status icons: one row under the stamina gauge's numbers, as the HUD puts them under its gauge.
+        private static final float EFFECT_X = 374, EFFECT_Y = 474, EFFECT_SIZE = 52, EFFECT_PITCH = 58,
+                EFFECT_RIGHT = 1178;
+
+        private void drawEffects(Canvas c) {
+            if (!GameArt.ready()) return;
+            float x = EFFECT_X;
+            for (int i = 0; i < mEffectCount && x + EFFECT_SIZE <= EFFECT_RIGHT; i++) {
+                android.graphics.Bitmap b = GameArt.effectIcon(mEffects[i]);
+                if (b == null || b.getWidth() <= 1) continue;
+                art(c, b, x, EFFECT_Y, x + EFFECT_SIZE, EFFECT_Y + EFFECT_SIZE, null, 255);
+                x += EFFECT_PITCH;
+            }
+        }
+
+        // The ailment bars (poison, toxin, bleeding, curse), right above the souls box, stacked upwards from it in
+        // that order (rarely more than one), each as the HUD draws one: the ailment's icon, then a short gauge of the game's
+        // pieces (its grey well, the yellow fill, the ticked frame and its two end pieces).
+        private static final float AIL_LEFT = 812, AIL_RIGHT = 1175, AIL_BOTTOM = 744, AIL_ICON = 60, AIL_PITCH = 68;
+
+        private void drawAilments(Canvas c) {
+            if (!GameArt.ready() || GameArt.sAbFrame == null) return;
+            for (int i = 0; i < mGaugeCount; i++) {
+                final float t = AIL_BOTTOM - AIL_ICON - (mGaugeCount - 1 - i) * AIL_PITCH;
+                android.graphics.Bitmap icon = GameArt.effectIcon(mGaugeIcon[i]);
+                if (icon != null) art(c, icon, AIL_LEFT, t, AIL_LEFT + AIL_ICON, t + AIL_ICON, null, 255);
+                ailmentGauge(c, AIL_LEFT + AIL_ICON, t, AIL_RIGHT, t + AIL_ICON, mGaugeFill[i]);
+            }
+        }
+
+        /**
+         * One ailment gauge in (l, t, r, b), laid out as the HUD's "F20_state_abnormal_bar" (its units: icon 0-29,
+         * end pieces 31-38 and 248-255 high 6-25, frame 37-249 high 5-25, fill 39-247 high 8-21, of a 28-high row).
+         */
+        private void ailmentGauge(Canvas c, float l, float t, float r, float b, float frac) {
+            final float u = (b - t) / 28f;  // one HUD unit
+            final float x0 = l + 2 * u, x1 = r;  // the row from the left end piece (31) to the right one's end (255)
+            final float span = (x1 - x0) / 224f;  // horizontal units, stretched to the width
+            final float fx0 = x0 + 8 * span, fx1 = x0 + 216 * span;
+            art(c, GameArt.sAbWell, fx0, t + 8 * u, fx1, t + 21 * u, mDimGain, 200);
+            if (frac > 0f) art(c, GameArt.sYellow, fx0, t + 8 * u, fx0 + (fx1 - fx0) * frac, t + 21 * u, mAilGain, 255);
+            art(c, GameArt.sAbFrame, x0 + 6 * span, t + 5 * u, x0 + 218 * span, t + 25 * u, null, 255);
+            // The end pieces: the right one as cut, the left one mirrored.
+            final float cw = 7 * span;
+            c.save();
+            c.scale(-1f, 1f, x0 + cw / 2f, 0);
+            art(c, GameArt.sAbCap, x0, t + 6 * u, x0 + cw, t + 25 * u, null, 255);
+            c.restore();
+            art(c, GameArt.sAbCap, x1 - cw, t + 6 * u, x1, t + 25 * u, null, 255);
         }
 
         // The equipment cross (as the game's HUD lays it out): left hand, spell (top), right hand, quick item
@@ -1439,10 +1523,7 @@ final class Companion {
 
         private void drawButton(Canvas c, RectF r, String label, boolean pressed, float size) {
             mFill.setColor(pressed ? 0xFF2E2E2E : 0xFF151515);
-            c.drawRoundRect(r, 24, 24, mFill);
-            mStroke.setStrokeWidth(2.5f);
-            mStroke.setColor(pressed ? GOLD : GOLD_DIM);
-            c.drawRoundRect(r, 24, 24, mStroke);
+            c.drawRoundRect(r, 24, 24, mFill);  // no border
             text(c, label, r.centerX(), r.centerY() + size * 0.36f, size, pressed ? GOLD : PARCHMENT, Paint.Align.CENTER,
                     false, 0.04f);
         }

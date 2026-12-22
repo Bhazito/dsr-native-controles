@@ -1670,7 +1670,8 @@ jint JNICALL MenuFrameGraph(JNIEnv* env, jclass, jint series, jfloatArray out) {
 }
 // Second screen (Companion.java): the player's numbers into `out` (hp, max hp, stamina, max stamina, souls, humanity,
 // Estus drinks, Estus level, form: 8 hollow / 0 human; then, if `out` has room, left weapon, right weapon, quick
-// item, its count, spell, its uses: param ids, -1 none); returns 0 when there is no player (title screen, loading).
+// item, its count, spell, its uses: param ids, -1 none; the area; then the status effects: see below); returns 0 when
+// there is no player (title screen, loading).
 jint JNICALL MenuStatus(JNIEnv* env, jclass, jintArray out) {
     dsr::cheats::builtin::PlayerStatus st{};
     if (!out || env->GetArrayLength(out) < 9 || !g_game_started || !dsr::cheats::builtin::GetStatus(&st)) return 0;
@@ -1678,7 +1679,21 @@ jint JNICALL MenuStatus(JNIEnv* env, jclass, jintArray out) {
                         st.humanity,    st.estus,        st.estus_level, st.chr_type, st.left_weapon,
                         st.right_weapon, st.item,        st.item_count,  st.spell,    st.spell_uses,
                         dsr::area::current.load(std::memory_order_relaxed)};  // optional background ID
-    env->SetIntArrayRegion(out, 0, std::min<jint>(16, env->GetArrayLength(out)), v);
+    const jint len = env->GetArrayLength(out);
+    env->SetIntArrayRegion(out, 0, std::min<jint>(16, len), v);
+    // Then (if there is room): the effect icons (count, 19 ids) and the ailment bars (count, 4 x icon, mode, 1/1000).
+    jint more[1 + dsr::cheats::builtin::kMaxEffects + 1 + 3 * dsr::cheats::builtin::kMaxGauges] = {};
+    int k = 0;
+    more[k++] = st.effect_count;
+    for (int i = 0; i < dsr::cheats::builtin::kMaxEffects; i++) more[k++] = i < st.effect_count ? st.effects[i] : -1;
+    more[k++] = st.gauge_count;
+    for (int i = 0; i < dsr::cheats::builtin::kMaxGauges; i++) {
+        const bool on = i < st.gauge_count;
+        more[k++] = on ? st.gauges[i].icon : -1;
+        more[k++] = on ? st.gauges[i].mode : 0;
+        more[k++] = on ? st.gauges[i].permille : 0;
+    }
+    if (len > 16) env->SetIntArrayRegion(out, 16, std::min<jint>(k, len - 16), more);
     return 1;
 }
 

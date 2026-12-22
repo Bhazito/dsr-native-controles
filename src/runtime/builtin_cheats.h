@@ -39,6 +39,7 @@ void Tick();
 // The player's numbers for the second screen (dual-screen devices), as of the last game frame. Read from any
 // thread. Estus: the inventory's Estus Flask entry (goods ids 200-215: an even id is the empty flask, an odd id
 // the filled one; (id - 200) / 2 is its reinforcement level), looked at every 15 frames.
+constexpr int kMaxEffects = 19, kMaxGauges = 4;
 struct PlayerStatus {
     int32_t hp, max_hp, sp, max_sp, souls, humanity;
     int32_t estus;        // drinks left; -1: no flask found
@@ -48,6 +49,16 @@ struct PlayerStatus {
     int32_t left_weapon, right_weapon;  // the weapon in use in each hand
     int32_t item, item_count;           // the quick item selected (as on the HUD) and how many
     int32_t spell, spell_uses;          // the spell selected and its uses left
+    // Buff and status icons, as the HUD's row under the stamina gauge (icon ids: 5000+ the HUD's state icons, others
+    // as items), in the HUD's order.
+    int32_t effect_count;
+    int32_t effects[kMaxEffects];
+    // Poison, toxin, bleeding and curse bars, as the HUD's: icon (6000 bleeding, 6001 toxin, 6002 poison, 6003 curse),
+    // mode (0: building up, 1: the ailment's time left) and how full, in thousandths.
+    int32_t gauge_count;
+    struct Gauge {
+        int32_t icon, mode, permille;
+    } gauges[kMaxGauges];
 };
 // False when there is no player (title screen, loading); `out` is then left as it was.
 bool GetStatus(PlayerStatus* out);

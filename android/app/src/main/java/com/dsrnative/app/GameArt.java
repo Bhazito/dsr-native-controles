@@ -24,7 +24,9 @@ import java.util.zip.InflaterInputStream;
  * levels in Tegra block-linear order (BC3 here).
  *   /menu/menu_0.tpf.dcx  Icon20: goods icons, 164 x 184 cells; Estus Flask empty (column 4) and filled (column 5)
  *   /menu/menu_1.tpf.dcx  Menu08: HUD gauge fills (red, green, yellow, grey), the gauge frame with its ticks, the
- *                         humanity counter's stone disc and rings; Menu12: the counter's glowing digits 0-9
+ *                         humanity counter's stone disc and rings, the ailment bar's pieces; Menu12: the counter's
+ *                         glowing digits 0-9; Menu04_2: the status page's icons (the four ailments)
+ *   /menu/menu_3.tpf.dcx  Icon50: the HUD's buff and status icons (5000+)
  * Only the rectangles used are decoded. If anything is missing or not as expected, ready() stays false and the page
  * draws its own versions.
  */
@@ -46,6 +48,13 @@ final class GameArt {
             return size() > 24;
         }
     };
+    // The HUD's ailment bar pieces (Menu08, as "F20_state_abnormal_bar" cuts them): its ticked frame ("bar_memori"),
+    // the end piece ("ab_endbar"; the start piece is it mirrored) and the grey well ("bar_1_ab"); its fill is sYellow.
+    static Bitmap sAbFrame, sAbCap, sAbWell;
+    // The status icons (menu_3 Icon50: the HUD's buff icons 5000+, 6 x 6 cells of 512 / 6) and the four ailment
+    // icons (menu_1 Menu04_2: 6000 bleeding, 6001 toxin, 6002 poison, 6003 curse, the status page's column).
+    private static Texture sStateSheet;
+    private static final Bitmap[] sAilments = new Bitmap[4];
     static final int SOUL_ICON = 2045;  // Soul of a Lost Undead: the white soul
     static final Bitmap[] sDigits = new Bitmap[10];
     private static boolean sStarted;
@@ -100,6 +109,15 @@ final class GameArt {
         sSlotTop = m8.crop(199, 12, 385, 239);
         sSlotRight = m8.crop(387, 124, 571, 348);
         sSlotBottom = m8.crop(199, 241, 386, 468);
+        sAbFrame = m8.crop(194, 976, 618, 1016);
+        sAbCap = m8.crop(1658, 976, 1676, 1016);
+        sAbWell = m8.crop(146, 488, 278, 512);
+        try {
+            Texture m42 = new Texture(readTextures(bdt, index, "/menu/menu_1.tpf.dcx", "Menu04_2").get("Menu04_2"));
+            for (int k = 0; k < 4; k++) sAilments[k] = m42.crop(166, 86 * k, 250, 86 * k + 84);
+        } catch (IOException e) {
+            android.util.Log.w("DSRNative", "second screen: ailment icons not loaded: " + e);
+        }
         Map<String, byte[]> menu3 = new HashMap<>();
         try {
             menu3 = readTextures(bdt, index, "/menu/menu_3.tpf.dcx", "Menu03", "Icon21");
@@ -125,6 +143,30 @@ final class GameArt {
         } catch (IOException e) {
             android.util.Log.w("DSRNative", "second screen: item icon sheets not loaded: " + e);
         }
+        try {
+            sStateSheet = new Texture(readTextures(bdt, index, "/menu/menu_3.tpf.dcx", "Icon50").get("Icon50"));
+        } catch (IOException e) {
+            android.util.Log.w("DSRNative", "second screen: status icons not loaded: " + e);
+        }
+    }
+
+    /**
+     * A buff, status or ailment icon by the HUD's number: 5000+ the state icons, 6000-6003 the ailments, anything
+     * else an item icon (icon()). Null if it is not there. Cached with the item icons.
+     */
+    static synchronized Bitmap effectIcon(int number) {
+        if (number >= 6000 && number < 6004) return sAilments[number - 6000];
+        if (number < 5000 || number >= 6000) return icon(number);
+        int i = number - 5000;
+        if (sStateSheet == null || i >= 36) return null;
+        Bitmap b = sIcons.get(number);
+        if (b != null) return b;
+        int x0 = Math.round((i % 6) * sStateSheet.w / 6f), x1 = Math.round((i % 6 + 1) * sStateSheet.w / 6f);
+        int y0 = Math.round((i / 6) * sStateSheet.h / 6f), y1 = Math.round((i / 6 + 1) * sStateSheet.h / 6f);
+        b = sStateSheet.crop(x0, y0, x1, y1);
+        if (empty(b)) b = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
+        sIcons.put(number, b);
+        return b;
     }
 
     /** An item icon by its number (EquipParam* iconId): a 164 x 184 cell of the sheets, or null. Cached. */

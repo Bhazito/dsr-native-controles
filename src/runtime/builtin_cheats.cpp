@@ -93,7 +93,8 @@ bool g_was_dead = false;
 // The second screen's snapshot (GetStatus): written on the game's main thread, read by the UI thread. A torn
 // read across fields only lasts one poll; each field is whole.
 enum { kHp, kMaxHp, kSp, kMaxSp, kSouls, kHumanity, kEstus, kEstusLevel, kChrType, kLeft, kRight, kItem, kItemCount,
-       kSpell, kSpellUses, kStatusFields };
+       kSpell, kSpellUses, kEffectCount, kEffect0, kGaugeCount = kEffect0 + kMaxEffects,
+       kGauge0, kStatusFields = kGauge0 + 3 * kMaxGauges };
 int32_t g_chr_type_logged = -1000;
 std::atomic<int32_t> g_status[kStatusFields];
 std::atomic<bool> g_status_valid{false};
@@ -158,6 +159,74 @@ void UpdateEquipment(uint8_t* pgd, const std::function<void(int, int32_t)>& put)
     put(kSpellUses, uses);
 }
 
+// ---- status effects (second screen) ------------------------------------------------------------------------
+//
+// Buff and status icons, as the HUD's row under the stamina gauge shows them (1.0.0: FrpgMenuDlgPCGauge's
+// "icon_state00-18", filled each frame through main+0x50fec0 from the player's effects by main+0x3444c4):
+//   player + kSpEffect (0x248) -> SpecialEffect; its + 8: the first active effect, each one + 0x38 the next.
+//   An effect: + 0x00 time left (counts down, -1 for no end), + 0x14 flags, + 0x28 its SpEffectParam id, + 0x30 ->
+//   its SpEffectParam row, whose first field is iconId. An effect shows its icon when (flags & 0x800c0003) == 0, or
+//   when it is effect 1502 whatever its flags; effect 28 with no icon of its own shows icon 2129. Icons repeat once.
+//   (The HUD also adds a few of its own: online and equipment warnings. Those are not here.)
+// Poison, toxin, bleeding and curse, as the HUD's bars ("F20_state_abnormal_bar_0-3", FrpgMenuDlgResistGauge, kept up
+// to date by main+0x515404 from PlayerGameData), four of each from PlayerGameData + kResist (0x590):
+//   + 0x00 int: resistance left (the bar fills as it drops: 1 - left / max), + 0x10 float: time left of the ailment,
+//   + 0x20 float: its whole time, + 0x30 byte: bits 0-3 "show the bar anyway", bit 4 "no build-up bars", + 0x34 int:
+//   the resistance's maximum. A bar shows while the ailment lasts (time left / whole time), otherwise while the
+//   resistance is below its maximum. The HUD's icons for the four: 6002, 6001, 6000, 6003.
+// Both offsets are found in the code at start-up (Init), so they follow each build.
+size_t g_sp_effect = 0, g_resist = 0;
+constexpr uint32_t kEffectHidden = 0x800c0003;
+constexpr int32_t kResistIcon[kMaxGauges] = {6002, 6001, 6000, 6003};
+
+void UpdateEffects(uint8_t* player, uint8_t* pgd, const std::function<void(int, int32_t)>& put) {
+    int n = 0;
+    int32_t icons[kMaxEffects];
+    const auto add = [&](int32_t icon) {
+        if (icon < 0 || n >= kMaxEffects) return;
+        for (int i = 0; i < n; i++)
+            if (icons[i] == icon) return;
+        icons[n++] = icon;
+    };
+    uint8_t* se = g_sp_effect ? Ptr(player, g_sp_effect) : nullptr;
+    uint8_t* e = se ? Ptr(se, 8) : nullptr;
+    for (int guard = 0; e && guard < 128 && Valid(e, 0x40); guard++) {
+        const uint32_t flags = *At<uint32_t>(e, 0x14);
+        const int32_t id = *At<int32_t>(e, 0x28);
+        uint8_t* param = *At<uint8_t*>(e, 0x30);
+        const int32_t icon = Valid(param, 4) ? *At<int32_t>(param, 0) : -1;
+        const bool shown = (flags & kEffectHidden) == 0;
+        if (shown || id == 1502) add(icon);
+        if (shown && id == 28 && icon == -1) add(2129);
+        e = *At<uint8_t*>(e, 0x38);
+    }
+    put(kEffectCount, n);
+    for (int i = 0; i < n; i++) put(kEffect0 + i, icons[i]);
+
+    int g = 0;
+    if (g_resist && Valid(pgd, g_resist + 0x44)) {
+        uint8_t* r = pgd + g_resist;
+        const uint8_t bits = *At<uint8_t>(r, 0x30);
+        for (int i = 0; i < kMaxGauges; i++) {
+            const int32_t left = *At<int32_t>(r, 4 * i), max = *At<int32_t>(r, 0x34 + 4 * i);
+            const float time = *At<float>(r, 0x10 + 4 * i), whole = *At<float>(r, 0x20 + 4 * i);
+            int mode = -1;  // 0 build-up, 1 the ailment's time
+            if (bits >> i & 1) mode = 0;
+            else if (time > 0.f) mode = 1;
+            else if (!(bits & 0x10) && left < max) mode = 0;
+            if (mode < 0) continue;
+            float frac = 0.f;
+            if (mode == 1) frac = whole > 0.f ? time / whole : 0.f;
+            else if (max > 0) frac = 1.f - float(left) / float(max);
+            put(kGauge0 + 3 * g, kResistIcon[i]);
+            put(kGauge0 + 3 * g + 1, mode);
+            put(kGauge0 + 3 * g + 2, int32_t(std::clamp(frac, 0.f, 1.f) * 1000.f + 0.5f));
+            g++;
+        }
+    }
+    put(kGaugeCount, g);
+}
+
 void UpdateStatus(uint8_t* player, uint8_t* pgd) {
     if (!player || !pgd) {
         g_status_valid.store(false, std::memory_order_relaxed);
@@ -179,6 +248,7 @@ void UpdateStatus(uint8_t* player, uint8_t* pgd) {
     const int32_t chr_type = *At<int32_t>(pgd, 0xa4);
     put(kChrType, chr_type);
     UpdateEquipment(pgd, put);
+    UpdateEffects(player, pgd, put);
     if (chr_type != g_chr_type_logged) {
         g_chr_type_logged = chr_type;
         LOGI(kTag, "second screen: character form (ChrType) %d%s", chr_type,
@@ -237,11 +307,59 @@ bool GetStatus(PlayerStatus* out) {
     out->item_count = get(kItemCount);
     out->spell = get(kSpell);
     out->spell_uses = get(kSpellUses);
+    out->effect_count = std::clamp(get(kEffectCount), 0, int32_t(kMaxEffects));
+    for (int i = 0; i < out->effect_count; i++) out->effects[i] = get(kEffect0 + i);
+    out->gauge_count = std::clamp(get(kGaugeCount), 0, int32_t(kMaxGauges));
+    for (int i = 0; i < out->gauge_count; i++) {
+        out->gauges[i].icon = get(kGauge0 + 3 * i);
+        out->gauges[i].mode = get(kGauge0 + 3 * i + 1);
+        out->gauges[i].permille = get(kGauge0 + 3 * i + 2);
+    }
     return true;
 }
 
 const char* const kKeys[kToggles] = {"cheat_inf_hp",     "cheat_inf_stamina", "cheat_items_kept", "cheat_inf_spells",
                                      "cheat_durability", "cheat_humanity99",  "cheat_keep_souls"};
+
+// The two offsets of the status effects (UpdateEffects), from the code that reads them:
+//   the walk over the player's effects for the HUD (1.0.0 main+0x33ed3c):
+//     stp x20, x19, [sp, #-0x20]! / stp x29, x30, [sp, #0x10] / add x29, sp, #0x10 / mov x19, x1 / cbz x19 /
+//     ldr x20, [x0, #8] / cbz x20 / mov x0, x20 / mov x1, x19 / bl / ldr x20, [x20, #0x38]
+//   reached by a tail call `b` right after `ldr x0, [x19, #kSpEffect]` (x19: the player);
+//   the resistance bars' update (main+0x515440): ldr s0, [x8, #kResist] / scvtf s0, s0 /
+//     ldrb w9, [x8, #kResist + 0x30] / str / ldr s0, [x8, #kResist + 4].
+static void FindEffectOffsets(const uint32_t* t, size_t n) {
+    g_sp_effect = g_resist = 0;
+    size_t walker = 0;
+    for (size_t i = 0; i + 12 < n && !walker; i++)
+        if (t[i] == 0xa9be4ff4 && t[i + 1] == 0xa9017bfd && t[i + 2] == 0x910043fd && t[i + 3] == 0xaa0103f3 &&
+            (t[i + 4] & 0xff00001f) == 0xb4000013 && t[i + 5] == 0xf9400414 && (t[i + 6] & 0xff00001f) == 0xb4000014 &&
+            t[i + 7] == 0xaa1403e0 && t[i + 8] == 0xaa1303e1 && (t[i + 9] >> 26) == 0x25 && t[i + 10] == 0xf9401e94)
+            walker = i;
+    if (walker) {
+        for (size_t j = 8; j < n && !g_sp_effect; j++) {
+            if ((t[j] >> 26) != 0x05) continue;  // b
+            int64_t off = t[j] & 0x3ffffff;
+            if (off & 0x2000000) off -= 0x4000000;
+            if (int64_t(j) + off != int64_t(walker)) continue;
+            for (size_t k = 1; k <= 8; k++)
+                if ((t[j - k] & 0xffc003ff) == 0xf9400260) {  // ldr x0, [x19, #imm]
+                    g_sp_effect = ((t[j - k] >> 10) & 0xfff) * 8;
+                    break;
+                }
+        }
+    }
+    for (size_t i = 0; i + 5 < n && !g_resist; i++) {
+        const uint32_t w = t[i];
+        if ((w & 0xffc003ff) != 0xbd400100 || t[i + 1] != 0x5e21d800 || (t[i + 2] & 0xffc003ff) != 0x39400109 ||
+            (t[i + 4] & 0xffc003ff) != 0xbd400100)
+            continue;
+        const size_t r = ((w >> 10) & 0xfff) * 4;
+        if (((t[i + 2] >> 10) & 0xfff) == r + 0x30 && ((t[i + 4] >> 10) & 0xfff) * 4 == r + 4) g_resist = r;
+    }
+    LOGI(kTag, "second screen: status effects at player + 0x%zx, ailment bars at PlayerGameData + 0x%zx%s",
+         g_sp_effect, g_resist, g_sp_effect && g_resist ? "" : " (0: not found, not shown)");
+}
 
 bool Init() {
     const Runtime& rt = GetRuntime();
@@ -260,6 +378,8 @@ bool Init() {
             }
             g_b = &b;
             LOGI(kTag, "built-in cheats available (build %s)", b.id);
+            FindEffectOffsets(reinterpret_cast<const uint32_t*>(g_base + rt.main_nso.text.mem_offset),
+                              rt.main_nso.text.size / 4);
             return true;
         }
     LOGI(kTag, "built-in cheats: not available for this game build");
