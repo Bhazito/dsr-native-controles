@@ -878,8 +878,8 @@ final class Companion {
             // Titles, placed in the free space around the cross like the game's HUD names its spell and item.
             final int col = PARCHMENT;
             if (mSpell >= 0) title(c, GameItems.spellName(mSpell), 408, 642, 452, 30, col, Paint.Align.LEFT);
-            if (mRight >= 0) title(c, GameItems.weaponName(mRight), 566, 796, 296, 30, col, Paint.Align.LEFT);
-            if (mItem >= 0) title(c, GameItems.goodsName(mItem), 408, 938, 452, 30, col, Paint.Align.LEFT);
+            if (mRight >= 0) sideTitle(c, GameItems.weaponName(mRight), 566, 796, col);
+            if (mItem >= 0) sideTitle(c, GameItems.goodsName(mItem), 408, 938, col);
             if (mLeft >= 0) {
                 // Above the left slot, centred on it: two lines if the name is long.
                 String n = GameItems.weaponName(mLeft);
@@ -912,6 +912,26 @@ final class Companion {
             if (count >= 0) text(c, String.valueOf(count), r.right - 18, r.bottom - 22, 34, PARCHMENT, Paint.Align.RIGHT, false, 0f);
         }
 
+        /**
+         * A title right of its slot, clear of the souls box and the Menu button (both start at SOULS_PLAQUE.left): one
+         * line at baseline y, or two around it if the name is long. A line still too wide is drawn smaller.
+         */
+        private void sideTitle(Canvas c, String s, float x, float y, int color) {
+            if (s == null || s.isEmpty()) return;
+            final float max = SOULS_PLAQUE.left - 14 - x, gap = 34;
+            String[] lines = wrap(s, max, 30);
+            y -= (lines.length - 1) * gap / 2f;
+            for (String line : lines) {
+                float size = 30;
+                mText.setTypeface(mSerif);
+                mText.setLetterSpacing(0.02f);
+                mText.setTextSize(size);
+                while (size > 22 && mText.measureText(line) > max) mText.setTextSize(--size);
+                title(c, line, x, y, max, size, color, Paint.Align.LEFT);
+                y += gap;
+            }
+        }
+
         /** A one-line title, shortened with "…" to fit maxWidth. */
         private void title(Canvas c, String s, float x, float y, float maxWidth, float size, int color, Paint.Align align) {
             if (s == null || s.isEmpty()) return;
@@ -931,6 +951,10 @@ final class Companion {
             mText.setTextSize(size);
             mText.setLetterSpacing(0.02f);
             if (mText.measureText(s) <= maxWidth) return new String[] {s};
+            if (s.indexOf(' ') < 0 && s.charAt(0) >= 0x2E80) {  // Japanese, Chinese: no spaces, any character ends a line
+                int n = Math.max(1, mText.breakText(s, true, maxWidth, null));
+                return n >= s.length() ? new String[] {s} : new String[] {s.substring(0, n), s.substring(n)};
+            }
             String[] words = s.split(" ");
             StringBuilder first = new StringBuilder();
             int i = 0;
