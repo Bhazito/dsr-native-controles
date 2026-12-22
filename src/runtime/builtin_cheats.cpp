@@ -1,11 +1,15 @@
 #include "runtime/builtin_cheats.h"
+#include "runtime/hud_hide.h"
 #include "runtime/cheats.h"
 #include "runtime/trophy_guard.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <functional>
+#include <string>
 #include <unordered_map>
 
 #include "common/log.h"
@@ -85,7 +89,156 @@ std::unordered_map<int32_t, Worn> g_worn;  // inventory index -> item and its hi
 uint8_t* g_last_player = nullptr;
 int32_t g_alive_souls = -1, g_alive_humanity = -1;
 bool g_was_dead = false;
+
+// The second screen's snapshot (GetStatus): written on the game's main thread, read by the UI thread. A torn
+// read across fields only lasts one poll; each field is whole.
+enum { kHp, kMaxHp, kSp, kMaxSp, kSouls, kHumanity, kEstus, kEstusLevel, kChrType, kLeft, kRight, kItem, kItemCount,
+       kSpell, kSpellUses, kStatusFields };
+int32_t g_chr_type_logged = -1000;
+std::atomic<int32_t> g_status[kStatusFields];
+std::atomic<bool> g_status_valid{false};
+uint32_t g_status_frame = 0;
+int32_t g_estus_logged = -2;
+uint8_t* g_status_player = nullptr;  // the Estus entry last logged (id * 100 + drinks), to log each change once
+
+// ---- equipment (second screen) ------------------------------------------------------------------------------
+//
+// EquipGameData (pgd + g_b->egd), as read by the game's own HUD (1.0.0: the update at 0x4da55c and its gear check
+// at 0x4daea8, whose offsets are from PlayerGameData; egd is pgd + 0x260 there):
+//   +0x24   the inventory index of each of 20 slots (0 left 1, 1 right 1, 2 left 2, 3 right 2, 4-7 arrows and bolts,
+//           8-11 armour, 12 -, 13-14 rings, 15-19 quick items)
+//   +0x8c / +0x90  which left / right weapon is in use (0 or 1: slot 2x / 2x + 1)
+//   +0xa4   the same 20 slots as item (param) ids, -1 empty
+//   +0x138 / +0x148 / +0x158 / +0x160  the inventory (see ForEachItem)
+//   +0x1a0  -> the attunement (MagicData): 12 entries of (spell id, uses) from +0x18, the selected one's index at
+//           +0x78 (the HUD: 0x4dad78, then 0x25dbcc which returns entry[i].id for i 0..11); uses are in
+//           thirds (shown / 3)
+//   +0x1d4  the inventory index of the quick item selected (the HUD: 0x4dabd4)
+void UpdateEquipment(uint8_t* pgd, const std::function<void(int, int32_t)>& put) {
+    uint8_t* egd = pgd + g_b->egd;
+    int32_t left = -1, right = -1, item = -1, count = -1, spell = -1, uses = -1;
+    if (Valid(egd, 0x1e0)) {
+        const auto slot_id = [&](int slot) { return *At<int32_t>(egd, 0xa4 + 4 * slot); };
+        const int32_t l = *At<int32_t>(egd, 0x8c), r = *At<int32_t>(egd, 0x90);
+        if (l == 0 || l == 1) left = slot_id(2 * l);
+        if (r == 0 || r == 1) right = slot_id(2 * r + 1);
+
+        // The quick item: its inventory entry, as the HUD reads it.
+        const int32_t index = *At<int32_t>(egd, 0x1d4);
+        const int32_t used = *At<int32_t>(egd, 0x138), split = *At<int32_t>(egd, 0x148);
+        if (index >= 0 && index < used && index < 8192) {
+            uint8_t* a = *At<uint8_t*>(egd, index >= split ? 0x160 : 0x158);
+            uint8_t* e = a ? a + size_t(index) * 0x1c : nullptr;
+            if (Valid(e, 0x1c) && *At<uint32_t>(e, 0) == 0x40000000) {
+                item = *At<int32_t>(e, 4);
+                count = *At<int32_t>(e, 8);
+            }
+        }
+
+        // The spell: the attunement's selected entry.
+        uint8_t* magic = Ptr(egd, 0x1a0);
+        if (magic && Valid(magic, 0x7c)) {
+            const int32_t sel = *At<int32_t>(magic, 0x78);
+            if (sel >= 0 && sel < 12) {
+                const int32_t id = *At<int32_t>(magic, 0x18 + 8 * sel);
+                if (id >= 0) {
+                    spell = id;
+                    // Uses are kept in thirds: attuning sets maxQuantity * 3 (0x25d474), so Fireball's 8 is 24.
+                    const int32_t thirds = *At<int32_t>(magic, 0x1c + 8 * sel);
+                    uses = thirds < 0 ? -1 : (thirds + 2) / 3;
+                }
+            }
+        }
+    }
+    put(kLeft, left);
+    put(kRight, right);
+    put(kItem, item);
+    put(kItemCount, count);
+    put(kSpell, spell);
+    put(kSpellUses, uses);
+}
+
+void UpdateStatus(uint8_t* player, uint8_t* pgd) {
+    if (!player || !pgd) {
+        g_status_valid.store(false, std::memory_order_relaxed);
+        g_status_player = nullptr;
+        return;
+    }
+    const auto put = [](int f, int32_t v) { g_status[f].store(v, std::memory_order_relaxed); };
+    const int32_t max_hp = *At<int32_t>(player, 0x38c), max_sp = *At<int32_t>(player, 0x39c);
+    if (max_hp <= 0 || max_hp >= 100000 || max_sp <= 0 || max_sp >= 10000) {  // not a loaded character yet
+        g_status_valid.store(false, std::memory_order_relaxed);
+        return;
+    }
+    put(kHp, std::clamp(*At<int32_t>(player, 0x388), 0, max_hp));
+    put(kMaxHp, max_hp);
+    put(kSp, std::clamp(*At<int32_t>(player, 0x398), 0, max_sp));
+    put(kMaxSp, max_sp);
+    put(kSouls, std::clamp(*At<int32_t>(pgd, 0x94), 0, 999999999));
+    put(kHumanity, std::clamp(*At<int32_t>(pgd, 0x84), 0, 99));
+    const int32_t chr_type = *At<int32_t>(pgd, 0xa4);
+    put(kChrType, chr_type);
+    UpdateEquipment(pgd, put);
+    if (chr_type != g_chr_type_logged) {
+        g_chr_type_logged = chr_type;
+        LOGI(kTag, "second screen: character form (ChrType) %d%s", chr_type,
+             chr_type == 8 ? " (hollow)" : chr_type == 0 ? " (human)" : "");
+    }
+    if (player != g_status_player) {  // a character loaded: its low goods once in the log (Estus diagnostics)
+        g_status_player = player;
+        std::string list;
+        int n = 0;
+        ForEachItem(pgd, [&](uint8_t* e, int32_t i, bool key) {
+            const int32_t id = *At<int32_t>(e, 4);
+            if (*At<uint32_t>(e, 0) != 0x40000000 || id >= 400 || n++ >= 40) return;
+            char b[48];
+            snprintf(b, sizeof b, " %d x%d%s@%d", id, *At<int32_t>(e, 8), key ? "k" : "", i);
+            list += b;
+        });
+        LOGI(kTag, "second screen: goods below 400 (id xqty, k = key items, @index):%s", list.c_str());
+    }
+    if (g_status_frame++ % 15 == 0) {
+        // The flask is a key item (it can't be dropped): both parts of the inventory are searched.
+        int32_t estus = -1, level = -1, seen = -1;
+        ForEachItem(pgd, [&](uint8_t* e, int32_t, bool) {
+            const int32_t id = *At<int32_t>(e, 4);
+            if (*At<uint32_t>(e, 0) != 0x40000000 || id < 200 || id > 215 || estus >= 0) return;
+            const int32_t qty = *At<int32_t>(e, 8);
+            level = (id - 200) / 2;
+            estus = (id & 1) ? qty : 0;
+            seen = id * 100 + std::min(qty, 99);
+        });
+        put(kEstus, estus);
+        put(kEstusLevel, level);
+        if (seen != g_estus_logged) {  // to check the id layout on a device: one line per change
+            g_estus_logged = seen;
+            if (seen >= 0) LOGI(kTag, "second screen: Estus Flask entry id %d, quantity %d", seen / 100, seen % 100);
+        }
+    }
+    g_status_valid.store(true, std::memory_order_release);
+}
 }  // namespace
+
+bool GetStatus(PlayerStatus* out) {
+    if (!g_status_valid.load(std::memory_order_acquire)) return false;
+    const auto get = [](int f) { return g_status[f].load(std::memory_order_relaxed); };
+    out->hp = get(kHp);
+    out->max_hp = get(kMaxHp);
+    out->sp = get(kSp);
+    out->max_sp = get(kMaxSp);
+    out->souls = get(kSouls);
+    out->humanity = get(kHumanity);
+    out->estus = get(kEstus);
+    out->estus_level = get(kEstusLevel);
+    out->chr_type = get(kChrType);
+    out->left_weapon = get(kLeft);
+    out->right_weapon = get(kRight);
+    out->item = get(kItem);
+    out->item_count = get(kItemCount);
+    out->spell = get(kSpell);
+    out->spell_uses = get(kSpellUses);
+    return true;
+}
 
 const char* const kKeys[kToggles] = {"cheat_inf_hp",     "cheat_inf_stamina", "cheat_items_kept", "cheat_inf_spells",
                                      "cheat_durability", "cheat_humanity99",  "cheat_keep_souls"};
@@ -136,6 +289,7 @@ void SetHumanity(int humanity) {
 }
 
 void Tick() {
+    hud::Tick();  // the second screen's HUD hiding, applied on the game's thread
     if (!g_b) return;
     // The Cheats tab's switch off: every switch acts as off (their flags cleared once), one-off actions dropped.
     const bool master = dsr::cheats::Master();
@@ -165,6 +319,7 @@ void Tick() {
         g_last_player = player;
         g_worn.clear();
     }
+    UpdateStatus(player, pgd);  // before any switch changes them: the second screen shows the game's own numbers
     if (player) {
         int32_t& hp = *At<int32_t>(player, 0x388);
         const int32_t max_hp = *At<int32_t>(player, 0x38c);

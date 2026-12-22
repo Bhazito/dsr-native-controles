@@ -27,6 +27,7 @@
 #include <atomic>
 
 #include "runtime/builtin_cheats.h"
+#include "runtime/hud_hide.h"
 #include "runtime/runtime.h"
 #include "arch/arch.h"
 #include "common/platform.h"
@@ -1427,6 +1428,7 @@ void InstallGameHooks() {
     }
     InstallSwipeCamera(rt, b);
     InstallAchievementLog(rt);
+    hud::Init(rt.main.base(), rt.main_nso);  // the HUD dialogs, for hiding the HUD on dual-screen devices
     const Hook hooks[] = {
         {b.log, reinterpret_cast<void*>(&EngineLog), "engine log"},
         {b.vlog, reinterpret_cast<void*>(&EngineLogV), "engine vlog"},

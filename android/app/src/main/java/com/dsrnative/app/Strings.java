@@ -2447,6 +2447,24 @@ final class Strings {
         put("save_logs_failed", "Could not save the zip to Downloads: %s", "Impossible d'enregistrer le zip dans Téléchargements : %s", "Zip konnte nicht im Download-Ordner gespeichert werden: %s", "Impossibile salvare lo zip in Download: %s", "No se pudo guardar el zip en Descargas: %s", "Não foi possível salvar o zip em Downloads: %s", "Не удалось сохранить zip в «Загрузки»: %s", "zip をダウンロードに保存できませんでした: %s", "zip을 다운로드에 저장하지 못했습니다: %s", "无法将 zip 保存到下载：%s", "無法將 zip 儲存到下載：%s");
         put("share_working", "Making the zip…", "Création du zip…", "Zip wird erstellt …", "Creazione dello zip…", "Creando el zip…", "Criando o zip…", "Создаётся zip…", "zip を作成中…", "zip 만드는 중…", "正在打包…", "正在打包…");
         put("share_none", "No log files found in %s.", "Aucun journal trouvé dans %s.", "Keine Logdateien in %s gefunden.", "Nessun file di log in %s.", "No se encontraron registros en %s.", "Nenhum log encontrado em %s.", "В %s нет файлов логов.", "%s にログファイルがありません。", "%s에 로그 파일이 없습니다.", "%s 中没有日志文件。", "%s 中沒有記錄檔。");
+        // Second screen (dual-screen devices: Companion.java)
+        put("sec_second", "Second screen", "Second écran", "Zweiter Bildschirm", "Secondo schermo", "Segunda pantalla", "Segunda tela", "Второй экран", "サブ画面", "보조 화면", "副屏", "副螢幕");
+        put("second_none", "No second screen was found on this device, so these settings are off. They work as soon as one is connected.", "Aucun second écran n'a été trouvé sur cet appareil : ces réglages sont désactivés. Ils fonctionnent dès qu'un écran est connecté.", "Auf diesem Gerät wurde kein zweiter Bildschirm gefunden, daher sind diese Einstellungen aus. Sie wirken, sobald einer verbunden ist.", "Nessun secondo schermo trovato su questo dispositivo, quindi queste impostazioni sono disattivate. Funzionano appena se ne collega uno.", "No se encontró una segunda pantalla en este dispositivo, así que estos ajustes están desactivados. Funcionan en cuanto se conecte una.", "Nenhuma segunda tela foi encontrada neste aparelho, então estas opções estão desligadas. Elas funcionam assim que uma for conectada.", "На этом устройстве не найден второй экран, поэтому эти настройки отключены. Они заработают, как только он будет подключён.", "この端末にはサブ画面が見つからないため、これらの設定はオフです。サブ画面をつなぐとすぐに使えます。", "이 기기에서 보조 화면을 찾지 못해 이 설정은 꺼져 있습니다. 보조 화면을 연결하면 바로 작동합니다.", "此设备上未找到副屏，这些设置已停用。连接副屏后即可使用。", "此裝置上未找到副螢幕，這些設定已停用。連接副螢幕後即可使用。");
+        put("second_t", "Second screen", "Second écran", "Zweiter Bildschirm", "Secondo schermo", "Segunda pantalla", "Segunda tela", "Второй экран", "サブ画面", "보조 화면", "副屏", "副螢幕");
+        put("second_n", "Your HP, stamina, humanity, equipment and souls on the second screen, with the time, the battery and a menu button. Off leaves the screen to Android.", "Vos PV, endurance, humanité, équipement et âmes sur le second écran, avec l'heure, la batterie et un bouton de menu. Désactivé laisse l'écran à Android.", "Eure TP, Ausdauer, Menschlichkeit, Ausrüstung und Seelen auf dem zweiten Bildschirm, mit Uhrzeit, Akku und Menütaste. Aus überlässt den Bildschirm Android.", "PS, vigore, umanità, equipaggiamento e anime sul secondo schermo, con ora, batteria e un pulsante del menu. Disattivato lascia lo schermo ad Android.", "Tus PS, aguante, humanidad, equipo y almas en la segunda pantalla, con la hora, la batería y un botón de menú. Desactivado deja la pantalla a Android.", "Seus PV, vigor, humanidade, equipamento e almas na segunda tela, com a hora, a bateria e um botão de menu. Desligado deixa a tela para o Android.", "Здоровье, выносливость, человечность, снаряжение и души на втором экране, с часами, зарядом батареи и кнопкой меню. Выключено — экран остаётся Android.", "HP、スタミナ、人間性、装備、ソウルをサブ画面に表示します。時刻、バッテリー、メニューボタン付き。オフにすると画面は Android に戻ります。", "HP, 스태미나, 인간성, 장비, 소울을 보조 화면에 표시합니다. 시간, 배터리, 메뉴 버튼 포함. 끄면 화면이 Android로 돌아갑니다.", "在副屏显示生命、耐力、人性、装备和灵魂，以及时间、电量和菜单按钮。关闭后屏幕交还 Android。", "在副螢幕顯示生命、耐力、人性、裝備和靈魂，以及時間、電量和選單按鈕。關閉後螢幕交還 Android。");
+        put("second_fps_t", "FPS on the second screen", "IPS sur le second écran", "FPS auf dem zweiten Bildschirm", "FPS sul secondo schermo", "FPS en la segunda pantalla", "FPS na segunda tela", "FPS на втором экране", "サブ画面に FPS を表示", "보조 화면에 FPS 표시", "在副屏显示 FPS", "在副螢幕顯示 FPS");
+        put("secbg_t", "Area backgrounds", "Fonds des zones", "Gebietshintergründe", "Sfondi delle aree", "Fondos de zona", "Fundos das áreas", "Фоны локаций", "エリア背景", "지역 배경", "区域背景", "區域背景");
+        put("secbg_n", "A blurred view of the area you are in, behind the numbers.", "Une vue floutée de la zone où vous êtes, derrière les chiffres.", "Eine verschwommene Ansicht des Gebiets, in dem Ihr seid, hinter den Zahlen.", "Una vista sfocata dell'area in cui ti trovi, dietro i numeri.", "Una vista difuminada de la zona en la que estás, detrás de los números.", "Uma vista desfocada da área onde você está, atrás dos números.", "Размытый вид локации, где вы находитесь, за цифрами.", "今いるエリアのぼかした風景を数字の後ろに表示します。", "현재 지역의 흐린 풍경을 숫자 뒤에 표시합니다.", "在数字后面显示所在区域的模糊画面。", "在數字後面顯示所在區域的模糊畫面。");
+        put("hidehud_t", "Hide the game's HUD", "Masquer l'interface du jeu", "Spiel-HUD ausblenden", "Nascondi l'HUD del gioco", "Ocultar el HUD del juego", "Ocultar o HUD do jogo", "Скрыть интерфейс игры", "ゲームの HUD を隠す", "게임 HUD 숨기기", "隐藏游戏 HUD", "隱藏遊戲 HUD");
+        put("hidehud_n", "While the companion is on the second screen. It comes back when the second screen is off or black.", "Tant que le compagnon est sur le second écran. Elle revient quand le second écran est éteint ou noir.", "Solange der Begleiter auf dem zweiten Bildschirm ist. Es kehrt zurück, wenn der zweite Bildschirm aus oder schwarz ist.", "Finché il compagno è sul secondo schermo. Torna quando il secondo schermo è spento o nero.", "Mientras el acompañante está en la segunda pantalla. Vuelve cuando la segunda pantalla está apagada o en negro.", "Enquanto o companheiro está na segunda tela. Volta quando a segunda tela está desligada ou preta.", "Пока компаньон на втором экране. Возвращается, когда второй экран погашен или чёрный.", "サブ画面にコンパニオンが表示されている間だけ。サブ画面がオフか黒のときは戻ります。", "보조 화면에 컴패니언이 표시되는 동안만. 보조 화면이 꺼지거나 검은 화면이면 다시 나타납니다.", "仅在副屏显示伴侣时。副屏熄灭或黑屏时恢复。", "僅在副螢幕顯示伴侶時。副螢幕關閉或黑屏時恢復。");
+        put("cmp_menu", "Menu", "Menu", "Menü", "Menu", "Menú", "Menu", "Меню", "メニュー", "메뉴", "菜单", "選單");
+        put("cmp_sleep", "Screen off", "Écran noir", "Bildschirm aus", "Schermo spento", "Apagar pantalla", "Desligar tela", "Погасить", "画面オフ", "화면 끄기", "熄屏", "關閉畫面");
+        put("cmp_humanity", "Humanity", "Humanité", "Menschlichkeit", "Umanità", "Humanidad", "Humanidade", "Человечность", "人間性", "인간성", "人性", "人性");
+        put("cmp_hp", "HP", "PV", "LP", "PS", "PS", "HP", "ОЗ", "HP", "HP", "HP", "HP");
+        put("cmp_stamina", "Stamina", "Endurance", "Ausdauer", "Stamina", "Aguante", "Estamina", "Выносливость", "スタミナ", "스태미나", "精力", "精力");
+        put("cmp_estus", "Estus Flask", "Fiole d'Estus", "Estus-Flakon", "Fiaschetta di Estus", "Frasco de Estus", "Frasco de Estus", "Фляга с эстусом", "エスト瓶", "에스트 병", "原素瓶", "原素瓶");
+        put("cmp_souls", "Souls", "Âmes", "Seelen", "Anime", "Almas", "Almas", "Души", "ソウル", "소울", "灵魂", "靈魂");
+        put("cmp_waiting", "Waiting for your character…", "En attente de votre personnage…", "Warte auf deinen Charakter …", "In attesa del tuo personaggio…", "Esperando a tu personaje…", "Aguardando seu personagem…", "Ожидание персонажа…", "キャラクターを待っています…", "캐릭터를 기다리는 중…", "等待你的角色…", "等待你的角色…");
         put("share_failed", "Could not make the zip: %s", "Impossible de créer le zip : %s", "Zip konnte nicht erstellt werden: %s", "Impossibile creare lo zip: %s", "No se pudo crear el zip: %s", "Não foi possível criar o zip: %s", "Не удалось создать zip: %s", "zip を作成できませんでした：%s", "zip을 만들 수 없습니다: %s", "无法创建 zip：%s", "無法建立 zip：%s");
         appFolderStrings();
         updateStrings();
@@ -2519,6 +2537,9 @@ final class Strings {
         put("af_system", "Use system folder", "Dossier système", "Systemordner verwenden", "Cartella di sistema",
                 "Carpeta del sistema", "Pasta do sistema", "Системная папка", "システムフォルダー", "시스템 폴더 사용",
                 "使用系统文件夹", "使用系統資料夾");
+        // Shown instead when the files are somewhere else now.
+        put("af_downloads_move", "Downloads", "Download", "Download", "Download", "Download", "Download", "Download",
+                "Download", "Download", "Download", "Download");
         put("af_downloads", "Continue using Downloads", "Garder Download", "Weiter Download nutzen",
                 "Continua con Download", "Seguir con Download", "Continuar em Download", "Оставить Download",
                 "Download を使い続ける", "Download 계속 사용", "继续使用 Download", "繼續使用 Download");
@@ -2576,17 +2597,6 @@ final class Strings {
                 "ein Ordner liegt im anderen", "una cartella è dentro l'altra", "una carpeta está dentro de la otra",
                 "uma pasta está dentro da outra", "одна папка находится внутри другой", "一方のフォルダーがもう一方の中にあります",
                 "한 폴더가 다른 폴더 안에 있습니다", "一个文件夹位于另一个文件夹内", "一個資料夾位於另一個資料夾內");
-        put("af_same", "DSR Native already keeps its files in that folder.",
-                "DSR Native garde déjà ses fichiers dans ce dossier.",
-                "DSR Native speichert seine Dateien bereits in diesem Ordner.",
-                "DSR Native tiene già i suoi file in quella cartella.",
-                "DSR Native ya guarda sus archivos en esa carpeta.",
-                "O DSR Native já guarda os arquivos nessa pasta.",
-                "DSR Native уже хранит файлы в этой папке.",
-                "DSR Native はすでにそのフォルダーにファイルを保存しています。",
-                "DSR Native는 이미 그 폴더에 파일을 보관하고 있습니다.",
-                "DSR Native 已将文件保存在该文件夹中。",
-                "DSR Native 已將檔案儲存在該資料夾中。");
         put("af_restart_t", "Move app files", "Déplacer les fichiers de l'app", "App-Dateien verschieben",
                 "Sposta i file dell'app", "Mover los archivos de la app", "Mover os arquivos do app",
                 "Переместить файлы приложения", "アプリのファイルを移動", "앱 파일 이동", "移动应用文件", "移動應用程式檔案");

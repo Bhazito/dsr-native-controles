@@ -3609,13 +3609,15 @@ private:
         static bool logged = false;
         if (dir.empty()) return;
         shader::ShaderDiskCache& c = shader::DiskCache();
-        const bool ok = c.Open(dir + "/shaders_spirv.bin", DSR_BUILD_ID, dsr::spv::g_safe_spirv ? 1u : 0u);
+        // Stamped with the translator's version (CMake: a hash of its sources), not the build: test builds and
+        // updates that leave the translator alone keep their translated shaders (and so their pipeline preloads).
+        const bool ok = c.Open(dir + "/shaders_spirv.bin", DSR_TRANSLATOR_ID, dsr::spv::g_safe_spirv ? 1u : 0u);
         if (!logged) {
             logged = true;
             if (!ok) LOGW(kTag, "shader disk cache: %s/shaders_spirv.bin cannot be opened: shaders translated each session",
                           dir.c_str());
             else LOGI(kTag, "shader disk cache: %zu translated shaders on disk%s", c.Entries(),
-                      c.StartedOver() ? " (started over: written by another build or setting)" : "");
+                      c.StartedOver() ? " (started over: written by another shader translator version or setting)" : "");
         }
     }
     // New translations written on a background thread (with the 10 s report).

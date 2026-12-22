@@ -146,7 +146,8 @@ final class AppFolder {
                 .setCancelable(true)
                 .setPositiveButton(Strings.tl(lang, "af_pick"), (dd, w) -> pick(a, true))
                 .setNegativeButton(Strings.tl(lang, "af_system"), (dd, w) -> fromMenu(a, systemDir(a)))
-                .setNeutralButton(Strings.tl(lang, "af_downloads"), (dd, w) -> fromMenu(a, downloadsDir()))
+                .setNeutralButton(Strings.tl(lang, cur != null && same(cur, downloadsDir()) ? "af_downloads"
+                        : "af_downloads_move"), (dd, w) -> fromMenu(a, downloadsDir()))
                 .create();
         GameActivity.showImmersive(d);
     }
@@ -194,10 +195,7 @@ final class AppFolder {
     private static void fromMenu(final Activity a, final String to) {
         final int lang = lang(a);
         String cur = sDir == null ? currentDir(a) : sDir;
-        if (cur != null && same(cur, to)) {
-            popup(a, Strings.tl(lang, "af_title"), Strings.tl(lang, "af_same"), null);
-            return;
-        }
+        if (cur != null && same(cur, to)) return;  // the folder in use: nothing to do
         String why = checkTarget(a, cur, to);
         if (why != null) {
             popup(a, Strings.tl(lang, "af_failed_t"), Strings.tl(lang, "af_failed", to, why, cur), null);

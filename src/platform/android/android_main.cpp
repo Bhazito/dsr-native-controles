@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <iterator>
 #include <atomic>
+#include <functional>
 #include <cerrno>
 #include <cstring>
 #include <vector>
@@ -52,7 +53,9 @@
 #include "hle/nvn/backend.h"
 #include "hle/nvn/hud_layout.h"
 #include "hle/video.h"
+#include "runtime/area.h"
 #include "runtime/builtin_cheats.h"
+#include "runtime/hud_hide.h"
 #include "runtime/runtime.h"
 #include "runtime/cheats.h"
 
@@ -1665,6 +1668,43 @@ jint JNICALL MenuFrameGraph(JNIEnv* env, jclass, jint series, jfloatArray out) {
     if (n > 0) env->SetFloatArrayRegion(out, 0, n, buf);
     return n;
 }
+// Second screen (Companion.java): the player's numbers into `out` (hp, max hp, stamina, max stamina, souls, humanity,
+// Estus drinks, Estus level, form: 8 hollow / 0 human; then, if `out` has room, left weapon, right weapon, quick
+// item, its count, spell, its uses: param ids, -1 none); returns 0 when there is no player (title screen, loading).
+jint JNICALL MenuStatus(JNIEnv* env, jclass, jintArray out) {
+    dsr::cheats::builtin::PlayerStatus st{};
+    if (!out || env->GetArrayLength(out) < 9 || !g_game_started || !dsr::cheats::builtin::GetStatus(&st)) return 0;
+    const jint v[16] = {st.hp,          st.max_hp,       st.sp,   st.max_sp,         st.souls,
+                        st.humanity,    st.estus,        st.estus_level, st.chr_type, st.left_weapon,
+                        st.right_weapon, st.item,        st.item_count,  st.spell,    st.spell_uses,
+                        dsr::area::current.load(std::memory_order_relaxed)};  // optional background ID
+    env->SetIntArrayRegion(out, 0, std::min<jint>(16, env->GetArrayLength(out)), v);
+    return 1;
+}
+
+// Second screen: hide the game's HUD (0 shown, 1 gauges and souls, 2 all; runtime/hud_hide.h).
+void JNICALL MenuSetHudLevel(JNIEnv*, jclass, jint level) { dsr::hud::SetLevel(level); }
+
+int32_t HandlePadKey(android_app* app, int32_t device, int32_t src, int32_t code, int32_t action);
+int32_t HandlePadStick(android_app* app, int32_t device, const std::function<float(int32_t)>& axis_of);
+
+// Second screen: a controller key / stick event that reached the page because Android moved the focus to its screen
+// (a tap there); handled as if the game's window had it. Returns 1 if used.
+jint JNICALL MenuInjectKey(JNIEnv*, jclass, jint device, jint source, jint code, jint action) {
+    if (!g_game_started) return 0;
+    return HandlePadKey(nullptr, device, source, code, action);
+}
+// `axes`: MotionEvent axis values by axis id (0..47).
+jint JNICALL MenuInjectMotion(JNIEnv* env, jclass, jint device, jint source, jfloatArray axes) {
+    if (!g_game_started || !axes || env->GetArrayLength(axes) < 48) return 0;
+    float v[48];
+    env->GetFloatArrayRegion(axes, 0, 48, v);
+    (void)source;
+    return HandlePadStick(nullptr, device, [&v](int32_t a) { return a >= 0 && a < 48 ? v[a] : 0.f; });
+}
+
+// Second screen: what the game shows (0 other, 1 loading screen, 2 playing, 3 active title; runtime/hud_hide.h).
+jint JNICALL MenuPhase(JNIEnv*, jclass) { return g_game_started ? dsr::hud::CurrentPhase() : 0; }
 // 1: the GPU samples BC textures itself, 0: it does not (converted on the CPU), -1: not known yet.
 jint JNICALL MenuGpuHasBc(JNIEnv*, jclass) { return jint(dsr::GpuHasBc()); }
 jstring JNICALL MenuBuildId(JNIEnv* env, jclass) { return env->NewStringUTF(DSR_BUILD_ID); }
@@ -1789,6 +1829,11 @@ void StartSettingsMenu(android_app* app, const std::string& base, const dsr::Run
         {const_cast<char*>("nativeGpuHasBc"), const_cast<char*>("()I"), reinterpret_cast<void*>(&MenuGpuHasBc)},
         {const_cast<char*>("nativeBuildId"), const_cast<char*>("()Ljava/lang/String;"), reinterpret_cast<void*>(&MenuBuildId)},
         {const_cast<char*>("nativeFrameAspect"), const_cast<char*>("()F"), reinterpret_cast<void*>(&MenuFrameAspect)},
+        {const_cast<char*>("nativeStatus"), const_cast<char*>("([I)I"), reinterpret_cast<void*>(&MenuStatus)},
+        {const_cast<char*>("nativeSetHudLevel"), const_cast<char*>("(I)V"), reinterpret_cast<void*>(&MenuSetHudLevel)},
+        {const_cast<char*>("nativePhase"), const_cast<char*>("()I"), reinterpret_cast<void*>(&MenuPhase)},
+        {const_cast<char*>("nativeInjectKey"), const_cast<char*>("(IIII)I"), reinterpret_cast<void*>(&MenuInjectKey)},
+        {const_cast<char*>("nativeInjectMotion"), const_cast<char*>("(II[F)I"), reinterpret_cast<void*>(&MenuInjectMotion)},
         {const_cast<char*>("nativeCheats"), const_cast<char*>("()[B"), reinterpret_cast<void*>(&CheatList)},
         {const_cast<char*>("nativeCheatSet"), const_cast<char*>("(IZ)Z"), reinterpret_cast<void*>(&CheatSet)},
         {const_cast<char*>("nativeCheatAdd"), const_cast<char*>("([B)[B"), reinterpret_cast<void*>(&CheatAdd)},
@@ -2365,31 +2410,90 @@ void TrackEdgeSwipe(android_app* app, AInputEvent* ev) {
         g_edge.pointer = -1;
 }
 
-int32_t OnInput(android_app* app, AInputEvent* ev) {
+// Controller input, from the game's window (OnInput) or forwarded by the second screen's page when Android gave it
+// the focus (Companion.java -> nativeInjectKey / nativeInjectMotion, on the UI thread): one lock, one code path.
+// `app` is null for forwarded events (the touch controls are then not hidden for the controller: that needs the
+// game's thread).
+std::mutex g_input_mutex;
+
+// Controller trace: for 30 s after the app comes back to the front, what the controller sends, to which window, how
+// late, and what the game is given (a Thor's controller misbehaved for a while after some wakes). `app` null: the
+// second screen's page.
+std::atomic<int64_t> g_trace_until_ms{0};
+std::atomic<uint32_t> g_trace_gen{0};
+struct TraceSide {
+    int keys = 0, moves = 0;
+    float late_ms = 0;  // longest time between the event and its arrival here
+};
+TraceSide g_trace[2];           // 0 the game's window, 1 the second screen's page (under g_input_mutex)
+int g_trace_lines = 0;          // key lines left
+int32_t g_trace_device = -1;    // the last event's
+float g_trace_axes[4] = {};     // X Y Z RZ as sent
+int64_t TraceNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+bool Tracing() { return TraceNowMs() < g_trace_until_ms.load(std::memory_order_relaxed); }
+void TraceLate(int side, int64_t event_ns) {
+    if (!Tracing()) return;
+    const float ms = float(std::chrono::steady_clock::now().time_since_epoch().count() - event_ns) / 1e6f;
+    std::lock_guard<std::mutex> lk(g_input_mutex);
+    g_trace[side].late_ms = std::max(g_trace[side].late_ms, ms);
+}
+void StartControllerTrace() {
+    const uint32_t gen = ++g_trace_gen;
+    g_trace_until_ms = TraceNowMs() + 30000;
+    {
+        std::lock_guard<std::mutex> lk(g_input_mutex);
+        g_trace[0] = g_trace[1] = {};
+        g_trace_lines = 120;
+    }
+    std::thread([gen] {
+        uint64_t polls = dsr::input::PollCount();
+        for (int sec = 1; sec <= 30; sec++) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            if (g_trace_gen != gen) return;
+            const uint64_t now_polls = dsr::input::PollCount();
+            std::lock_guard<std::mutex> lk(g_input_mutex);
+            const TraceSide g = g_trace[0], p = g_trace[1];
+            g_trace[0] = g_trace[1] = {};
+            LOGI(kTag, "controller trace %d s: game window %d keys %d moves (%.0f ms late), second screen %d keys %d moves; "
+                 "device %d axes %.2f %.2f %.2f %.2f; game given buttons 0x%llx sticks %d,%d %d,%d, read %llu times%s",
+                 sec, g.keys, g.moves, g.late_ms, p.keys, p.moves, int(g_trace_device), g_trace_axes[0], g_trace_axes[1],
+                 g_trace_axes[2], g_trace_axes[3], (unsigned long long)g_pad.buttons, g_pad.lx, g_pad.ly, g_pad.rx,
+                 g_pad.ry, (unsigned long long)(now_polls - polls), g_menu_open ? " (menu open)" : "");
+            polls = now_polls;
+        }
+    }).detach();
+}
+
+int32_t HandlePadKey(android_app* app, int32_t device, int32_t src, int32_t code, int32_t action) {
     using namespace dsr::input;
-    const int32_t type = AInputEvent_getType(ev);
-    if (type == AINPUT_EVENT_TYPE_MOTION && (AInputEvent_getSource(ev) & AINPUT_SOURCE_TOUCHSCREEN) == AINPUT_SOURCE_TOUCHSCREEN) {
-        if (g_menu_cls) TrackEdgeSwipe(app, ev);
-        return 0;
+    std::lock_guard<std::mutex> lk(g_input_mutex);
+    if (Tracing()) {
+        g_trace[app ? 0 : 1].keys++;
+        g_trace_device = device;
+        if (g_trace_lines-- > 0)
+            LOGI(kTag, "controller trace: key %d %s, device %d source 0x%x, on the %s", int(code),
+                 action == AKEY_EVENT_ACTION_DOWN ? "down" : "up", int(device), unsigned(src),
+                 app ? "game window" : "second screen");
     }
     // Back (button, or the system's back gesture, itself a swipe in from an edge on gesture navigation) opens the
     // settings menu once the game runs, instead of closing the app.
-    if (type == AINPUT_EVENT_TYPE_KEY && AKeyEvent_getKeyCode(ev) == AKEYCODE_BACK && g_menu_cls) {
-        if (AKeyEvent_getAction(ev) == AKEY_EVENT_ACTION_UP) {
+    if (code == AKEYCODE_BACK && g_menu_cls) {
+        if (action == AKEY_EVENT_ACTION_UP) {
             LOGI(kTag, "Back: opening the settings menu");
             g_menu_request = true;
         }
         return 1;
     }
-    if (type == AINPUT_EVENT_TYPE_KEY) {
-        const int32_t src = AInputEvent_getSource(ev);
-        if (g_touch_visible && KeyToButton(AKeyEvent_getKeyCode(ev)) &&
+    {
+        if (app && g_touch_visible && KeyToButton(code) &&
             ((src & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD || (src & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK ||
              (src & AINPUT_SOURCE_DPAD) == AINPUT_SOURCE_DPAD))
             HideTouchControlsForController(app);
-        const int32_t code = AKeyEvent_getKeyCode(ev);
         uint64_t b = KeyToButton(code);
-        if (const auto pad = PadFor(AInputEvent_getDeviceId(ev))) {
+        if (const auto pad = PadFor(device)) {
             // The player's remapping: a remapped source wins; a key whose default button was remapped elsewhere
             // no longer gives it.
             const auto it = pad->keys.find(code);
@@ -2397,24 +2501,37 @@ int32_t OnInput(android_app* app, AInputEvent* ev) {
             else if (b & pad->remapped) b = 0;
         }
         if (!b) return 0;
-        if (AKeyEvent_getAction(ev) == AKEY_EVENT_ACTION_DOWN)
+        if (action == AKEY_EVENT_ACTION_DOWN)
             g_pad.buttons |= b;
-        else if (AKeyEvent_getAction(ev) == AKEY_EVENT_ACTION_UP)
+        else if (action == AKEY_EVENT_ACTION_UP)
             g_pad.buttons &= ~b;
         SetPad(g_pad);
         g_pad_buttons = g_pad.buttons;
         CheckCaptureCombo("controller");
         return 1;
     }
-    if (type == AINPUT_EVENT_TYPE_MOTION && (AInputEvent_getSource(ev) & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK) {
-        if (g_touch_visible) {
+    return 0;
+}
+
+int32_t HandlePadStick(android_app* app, int32_t device, const std::function<float(int32_t)>& axis_of) {
+    using namespace dsr::input;
+    std::lock_guard<std::mutex> lk(g_input_mutex);
+    if (Tracing()) {
+        g_trace[app ? 0 : 1].moves++;
+        g_trace_device = device;
+        int k = 0;
+        for (int32_t axis : {AMOTION_EVENT_AXIS_X, AMOTION_EVENT_AXIS_Y, AMOTION_EVENT_AXIS_Z, AMOTION_EVENT_AXIS_RZ})
+            g_trace_axes[k++] = axis_of(axis);
+    }
+    {
+        if (app && g_touch_visible) {
             float m = 0;
             for (int32_t axis : {AMOTION_EVENT_AXIS_X, AMOTION_EVENT_AXIS_Y, AMOTION_EVENT_AXIS_Z, AMOTION_EVENT_AXIS_RZ})
-                m = std::fmax(m, std::fabs(AMotionEvent_getAxisValue(ev, axis, 0)));
+                m = std::fmax(m, std::fabs(axis_of(axis)));
             if (m > 0.5f) HideTouchControlsForController(app);  // a real push, not stick noise
         }
-        const auto pad = PadFor(AInputEvent_getDeviceId(ev));
-        auto axis = [ev](int32_t a) { return AMotionEvent_getAxisValue(ev, a, 0); };
+        const auto pad = PadFor(device);
+        const auto& axis = axis_of;
         g_pad.lx = AxisToStick(axis(AMOTION_EVENT_AXIS_X));
         g_pad.ly = -AxisToStick(axis(AMOTION_EVENT_AXIS_Y));
         // The right stick: per controller (#148: RX / RY on pads Android lists as "Generic X-Box pad").
@@ -2444,6 +2561,22 @@ int32_t OnInput(android_app* app, AInputEvent* ev) {
         g_pad_buttons = g_pad.buttons;
         return 1;
     }
+    return 0;
+}
+
+int32_t OnInput(android_app* app, AInputEvent* ev) {
+    const int32_t type = AInputEvent_getType(ev);
+    if (type == AINPUT_EVENT_TYPE_MOTION && (AInputEvent_getSource(ev) & AINPUT_SOURCE_TOUCHSCREEN) == AINPUT_SOURCE_TOUCHSCREEN) {
+        if (g_menu_cls) TrackEdgeSwipe(app, ev);
+        return 0;
+    }
+    TraceLate(0, type == AINPUT_EVENT_TYPE_KEY ? AKeyEvent_getEventTime(ev) : AMotionEvent_getEventTime(ev));
+    if (type == AINPUT_EVENT_TYPE_KEY)
+        return HandlePadKey(app, AInputEvent_getDeviceId(ev), AInputEvent_getSource(ev), AKeyEvent_getKeyCode(ev),
+                            AKeyEvent_getAction(ev));
+    if (type == AINPUT_EVENT_TYPE_MOTION && (AInputEvent_getSource(ev) & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK)
+        return HandlePadStick(app, AInputEvent_getDeviceId(ev),
+                              [ev](int32_t a) { return AMotionEvent_getAxisValue(ev, a, 0); });
     return 0;
 }
 
@@ -2479,6 +2612,7 @@ void OnCmd(android_app* app, int32_t cmd) {
             break;
         case APP_CMD_RESUME:
             dsr::platform::SetPaused(g_menu_open.load());  // still held while the settings menu shows
+            if (g_game_started) StartControllerTrace();
             if (app->window) StartGame(app);  // back from the storage access screen
             break;
         case APP_CMD_GAINED_FOCUS:
@@ -2487,6 +2621,13 @@ void OnCmd(android_app* app, int32_t cmd) {
         case APP_CMD_PAUSE:
             // Home, app switcher, screen off: the game is held (no frames, sound or busy threads) until RESUME.
             if (g_game_started) dsr::platform::SetPaused(true);
+            {
+                // Their releases go elsewhere: buttons and sticks held now are let go, not stuck after a wake.
+                std::lock_guard<std::mutex> lk(g_input_mutex);
+                g_pad = {};
+                g_pad_buttons = 0;
+                dsr::input::SetPad(g_pad);
+            }
             break;
         case APP_CMD_TERM_WINDOW:
             LOGI(kTag, "window lost");
