@@ -714,6 +714,22 @@ public class GameActivity extends NativeActivity {
             else if (sStorage == 0) showStorageDialog();
         }
         hideSystemBars();
+        logControllerScreen();
+    }
+
+    /**
+     * Which screen a two-screen AYN device gives the controller to (its own system setting), noted at every return to
+     * the game for the controller trace: after some wakes no controller input reaches the app for a few seconds.
+     */
+    private void logControllerScreen() {
+        String v;
+        try {
+            v = android.provider.Settings.System.getString(getContentResolver(), "focus_change");
+        } catch (Exception e) {
+            v = "not readable (" + e.getClass().getSimpleName() + ")";
+        }
+        if (v == null) return;  // no such setting: not one of these devices
+        android.util.Log.i("DSRNative", "controller trace: back in the game, focus_change = " + v);
     }
 
     @Override
