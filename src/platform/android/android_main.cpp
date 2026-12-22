@@ -1603,7 +1603,7 @@ jint JNICALL MenuInjectMotion(JNIEnv* env, jclass, jint device, jint source, jfl
     return HandlePadStick(nullptr, device, [&v](int32_t a) { return a >= 0 && a < 48 ? v[a] : 0.f; });
 }
 
-// Second screen: what the game shows (0 title / other, 1 loading screen, 2 playing; runtime/hud_hide.h).
+// Second screen: what the game shows (0 other, 1 loading screen, 2 playing, 3 active title; runtime/hud_hide.h).
 jint JNICALL MenuPhase(JNIEnv*, jclass) { return g_game_started ? dsr::hud::CurrentPhase() : 0; }
 // 1: the GPU samples BC textures itself, 0: it does not (converted on the CPU), -1: not known yet.
 jint JNICALL MenuGpuHasBc(JNIEnv*, jclass) { return jint(dsr::GpuHasBc()); }

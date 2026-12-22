@@ -418,6 +418,9 @@ int CurrentPhase() {
     // Otherwise unchanged: menus or a pause can stop an update for a while.
     if (g_phase != before)
         LOGI(kTag, "screen: %s", g_phase == kLoading ? "loading" : g_phase == kPlaying ? "playing" : "title / other");
+    // Keep the latched display phase unchanged. Only allow title interactions while the
+    // title probe is live and neither a loading screen nor gameplay has been observed recently.
+    if (g_phase == kOther && active[kProbeTitle] && !active[kProbeGauge]) return kTitle;
     return g_phase;
 }
 

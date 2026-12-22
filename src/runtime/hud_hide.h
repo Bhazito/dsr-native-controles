@@ -24,9 +24,9 @@ void SetLevel(int level);
 // Once a game frame, on the game's main thread: applies the level to the live HUD.
 void Tick();
 
-// What the game is showing: kOther (boot logos, the title screen, menus before play), kLoading (a loading screen),
-// kPlaying (in the world, the HUD running). From any thread.
-enum Phase { kOther = 0, kLoading = 1, kPlaying = 2 };
+// What the game is showing: kOther (boot logos, menus before play), kLoading (a loading screen),
+// kPlaying (in the world, the HUD running), kTitle (active title probe only). From any thread.
+enum Phase { kOther = 0, kLoading = 1, kPlaying = 2, kTitle = 3 };
 int CurrentPhase();
 
 }  // namespace hud

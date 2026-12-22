@@ -351,6 +351,9 @@ final class Companion {
         private int mView = VIEW_UNLIT;
         private long mViewAt;  // when mView last changed (the numbers fade in)
         private final BonfireCycle mFire = new BonfireCycle();
+        private static final int PHASE_TITLE = 3;
+        private TitleSparks mSparks;
+        private boolean mSparking;
         private boolean mInGame;
         private int mHp, mMaxHp = 1, mSp, mMaxSp = 1, mSouls, mHumanity, mEstus = -1, mEstusLevel = -1;
         // Equipment (param ids, -1 none): weapon in each hand, the quick item and spell selected, their counts.
@@ -409,6 +412,8 @@ final class Companion {
         @Override
         protected void onDetachedFromWindow() {
             sHandler.removeCallbacks(mTick);
+            mSparks = null;
+            mSparking = false;
             mArea.clear();
             super.onDetachedFromWindow();
         }
@@ -447,6 +452,11 @@ final class Companion {
             }
             int view = phase == 1 ? VIEW_LIT : phase == 2 && inGame ? VIEW_PLAY
                     : phase == 2 && mView == VIEW_PLAY ? VIEW_PLAY : VIEW_UNLIT;
+            if (phase != PHASE_TITLE && mSparks != null) {
+                dirty = true;
+                mSparks = null;
+                mSparking = false;
+            }
             if (view == VIEW_PLAY && inGame && sBackgrounds) mArea.select(this, mSt[15]);
             if (view != mView) {
                 // Leaving a death (the page faded to black) for the loading or title screen: fade back in quickly.
@@ -627,6 +637,13 @@ final class Companion {
                 c.translate(mOffX, mOffY);
                 c.scale(mScale, mScale);
                 drawBonfire(c, now, mView == VIEW_LIT);
+                if (mView == VIEW_UNLIT && mSparking && mSparks != null) {
+                    c.save();
+                    c.clipRect(0, 115, W, H);
+                    mSparking = titleReady(now) && mSparks.draw(c, now);
+                    c.restore();
+                    if (mSparking) postInvalidateOnAnimation();
+                }
                 drawTopBar(c, false);
                 c.restore();
                 if (now - mFromBlackAt < BACK_IN_MS) {  // back from a death: out of the black
@@ -1370,6 +1387,17 @@ final class Companion {
 
         // ---- touch --------------------------------------------------------------------------------------------
 
+        // The unlit view is also used during boot and pre-game menus. Recheck the
+        // live phase between polls, and leave extinguishing and its smoke alone.
+        private boolean titleReady(long now) {
+            if (mView != VIEW_UNLIT || mFire.active(now)) return false;
+            try {
+                return SettingsMenu.nativePhase() == PHASE_TITLE;
+            } catch (UnsatisfiedLinkError unavailable) {
+                return false;
+            }
+        }
+
         private int hit(MotionEvent e) {
             float x = (e.getX() - mOffX) / mScale, y = (e.getY() - mOffY) / mScale;
             if (inflate(mMenuBtn).contains(x, y)) return 0;
@@ -1387,7 +1415,21 @@ final class Companion {
         @Override
         public boolean onTouchEvent(MotionEvent e) {
             if (MODE_BLACK.equals(mMode)) return true;  // kept black: touches do nothing
-            if (mView != VIEW_PLAY && !mSleeping) return true;  // title / loading: nothing to press
+            if (mView != VIEW_PLAY && !mSleeping) {
+                int action = e.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+                    long now = SystemClock.uptimeMillis();
+                    if (titleReady(now)) {
+                        int i = e.getActionIndex();
+                        if (mSparks == null) mSparks = new TitleSparks();
+                        if (mSparks.strike((e.getX(i) - mOffX) / mScale, (e.getY(i) - mOffY) / mScale, now)) {
+                            mSparking = true;
+                            invalidate();
+                        }
+                    }
+                }
+                return true;
+            }
             if (mSleeping) {
                 if (e.getActionMasked() == MotionEvent.ACTION_UP) {
                     mSleeping = false;  // a tap wakes the page

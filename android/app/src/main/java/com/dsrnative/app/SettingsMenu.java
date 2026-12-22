@@ -70,7 +70,7 @@ public final class SettingsMenu {
     static native String nativeBuildId();
     static native int nativeStatus(int[] out);
     static native void nativeSetHudLevel(int level);
-    static native int nativePhase();  // second screen: 0 title / other, 1 loading screen, 2 playing
+    static native int nativePhase();  // second screen: 0 other, 1 loading screen, 2 playing, 3 active title
     // Second screen: controller events that reached its window (Android moved the focus there), for the game.
     static native int nativeInjectKey(int device, int source, int keyCode, int action);
     static native int nativeInjectMotion(int device, int source, float[] axes);  // second screen: 0 HUD shown, 1 gauges + souls hidden, 2 all  // second screen: the player's numbers (Companion), 0 without a player
