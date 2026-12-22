@@ -265,12 +265,6 @@ public final class SettingsMenu {
         return null;
     }
 
-    /** The menu is open on the second screen (it has the controller then). */
-    static boolean openOnSecondScreen() {
-        final SettingsMenu m = sOpen;
-        return m != null && m.mPresentation != null;
-    }
-
     /**
      * The companion page on the second screen is going away (sleep, home screen, the screen removed): a menu
      * opened on that screen goes with it, and the game is let go as if the menu had been closed.

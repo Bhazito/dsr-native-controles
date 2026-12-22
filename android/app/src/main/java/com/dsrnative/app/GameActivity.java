@@ -686,11 +686,8 @@ public class GameActivity extends NativeActivity {
         Companion.setStarted(this, true);
     }
 
-    private boolean mWasStopped;  // sleep, the home screen or another app since the last onResume
-
     @Override
     protected void onStop() {
-        mWasStopped = true;
         Companion.setStarted(this, false);
         super.onStop();
     }
@@ -710,8 +707,6 @@ public class GameActivity extends NativeActivity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (mWasStopped) Companion.focusGame(this);
-        mWasStopped = false;
         // Back from the "All files access" settings screen: on, the game starts; still off, asked again.
         if (mAsked && mPausedSinceAsk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             mAsked = false;

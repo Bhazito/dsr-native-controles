@@ -2416,9 +2416,68 @@ void TrackEdgeSwipe(android_app* app, AInputEvent* ev) {
 // game's thread).
 std::mutex g_input_mutex;
 
+// Controller trace: for 30 s after the app comes back to the front, what the controller sends, to which window, how
+// late, and what the game is given (a Thor's controller misbehaved for a while after some wakes). `app` null: the
+// second screen's page.
+std::atomic<int64_t> g_trace_until_ms{0};
+std::atomic<uint32_t> g_trace_gen{0};
+struct TraceSide {
+    int keys = 0, moves = 0;
+    float late_ms = 0;  // longest time between the event and its arrival here
+};
+TraceSide g_trace[2];           // 0 the game's window, 1 the second screen's page (under g_input_mutex)
+int g_trace_lines = 0;          // key lines left
+int32_t g_trace_device = -1;    // the last event's
+float g_trace_axes[4] = {};     // X Y Z RZ as sent
+int64_t TraceNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+bool Tracing() { return TraceNowMs() < g_trace_until_ms.load(std::memory_order_relaxed); }
+void TraceLate(int side, int64_t event_ns) {
+    if (!Tracing()) return;
+    const float ms = float(std::chrono::steady_clock::now().time_since_epoch().count() - event_ns) / 1e6f;
+    std::lock_guard<std::mutex> lk(g_input_mutex);
+    g_trace[side].late_ms = std::max(g_trace[side].late_ms, ms);
+}
+void StartControllerTrace() {
+    const uint32_t gen = ++g_trace_gen;
+    g_trace_until_ms = TraceNowMs() + 30000;
+    {
+        std::lock_guard<std::mutex> lk(g_input_mutex);
+        g_trace[0] = g_trace[1] = {};
+        g_trace_lines = 120;
+    }
+    std::thread([gen] {
+        uint64_t polls = dsr::input::PollCount();
+        for (int sec = 1; sec <= 30; sec++) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            if (g_trace_gen != gen) return;
+            const uint64_t now_polls = dsr::input::PollCount();
+            std::lock_guard<std::mutex> lk(g_input_mutex);
+            const TraceSide g = g_trace[0], p = g_trace[1];
+            g_trace[0] = g_trace[1] = {};
+            LOGI(kTag, "controller trace %d s: game window %d keys %d moves (%.0f ms late), second screen %d keys %d moves; "
+                 "device %d axes %.2f %.2f %.2f %.2f; game given buttons 0x%llx sticks %d,%d %d,%d, read %llu times%s",
+                 sec, g.keys, g.moves, g.late_ms, p.keys, p.moves, int(g_trace_device), g_trace_axes[0], g_trace_axes[1],
+                 g_trace_axes[2], g_trace_axes[3], (unsigned long long)g_pad.buttons, g_pad.lx, g_pad.ly, g_pad.rx,
+                 g_pad.ry, (unsigned long long)(now_polls - polls), g_menu_open ? " (menu open)" : "");
+            polls = now_polls;
+        }
+    }).detach();
+}
+
 int32_t HandlePadKey(android_app* app, int32_t device, int32_t src, int32_t code, int32_t action) {
     using namespace dsr::input;
     std::lock_guard<std::mutex> lk(g_input_mutex);
+    if (Tracing()) {
+        g_trace[app ? 0 : 1].keys++;
+        g_trace_device = device;
+        if (g_trace_lines-- > 0)
+            LOGI(kTag, "controller trace: key %d %s, device %d source 0x%x, on the %s", int(code),
+                 action == AKEY_EVENT_ACTION_DOWN ? "down" : "up", int(device), unsigned(src),
+                 app ? "game window" : "second screen");
+    }
     // Back (button, or the system's back gesture, itself a swipe in from an edge on gesture navigation) opens the
     // settings menu once the game runs, instead of closing the app.
     if (code == AKEYCODE_BACK && g_menu_cls) {
@@ -2457,6 +2516,13 @@ int32_t HandlePadKey(android_app* app, int32_t device, int32_t src, int32_t code
 int32_t HandlePadStick(android_app* app, int32_t device, const std::function<float(int32_t)>& axis_of) {
     using namespace dsr::input;
     std::lock_guard<std::mutex> lk(g_input_mutex);
+    if (Tracing()) {
+        g_trace[app ? 0 : 1].moves++;
+        g_trace_device = device;
+        int k = 0;
+        for (int32_t axis : {AMOTION_EVENT_AXIS_X, AMOTION_EVENT_AXIS_Y, AMOTION_EVENT_AXIS_Z, AMOTION_EVENT_AXIS_RZ})
+            g_trace_axes[k++] = axis_of(axis);
+    }
     {
         if (app && g_touch_visible) {
             float m = 0;
@@ -2504,6 +2570,7 @@ int32_t OnInput(android_app* app, AInputEvent* ev) {
         if (g_menu_cls) TrackEdgeSwipe(app, ev);
         return 0;
     }
+    TraceLate(0, type == AINPUT_EVENT_TYPE_KEY ? AKeyEvent_getEventTime(ev) : AMotionEvent_getEventTime(ev));
     if (type == AINPUT_EVENT_TYPE_KEY)
         return HandlePadKey(app, AInputEvent_getDeviceId(ev), AInputEvent_getSource(ev), AKeyEvent_getKeyCode(ev),
                             AKeyEvent_getAction(ev));
@@ -2545,6 +2612,7 @@ void OnCmd(android_app* app, int32_t cmd) {
             break;
         case APP_CMD_RESUME:
             dsr::platform::SetPaused(g_menu_open.load());  // still held while the settings menu shows
+            if (g_game_started) StartControllerTrace();
             if (app->window) StartGame(app);  // back from the storage access screen
             break;
         case APP_CMD_GAINED_FOCUS:

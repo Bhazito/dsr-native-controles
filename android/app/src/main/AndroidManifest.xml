@@ -12,8 +12,6 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />
-    <!-- Two-screen devices: the game's screen gets the controller back after sleep (Companion.focusGame). -->
-    <uses-permission android:name="android.permission.REORDER_TASKS" />
     <!-- Settings > Updates: the latest release is looked up on GitHub (can be turned off), and Download installs its
          APK through Android's installer (the player confirms it). -->
     <uses-permission android:name="android.permission.INTERNET" />

@@ -47,7 +47,10 @@ bool TouchSwipeActive() {
     std::lock_guard<std::mutex> lk(g_mutex);
     return g_touch_rx != 0.0f || g_touch_ry != 0.0f;
 }
+static std::atomic<uint64_t> g_polls{0};
+uint64_t PollCount() { return g_polls.load(std::memory_order_relaxed); }
 PadState GetPad(int64_t* sampling) {
+    g_polls.fetch_add(1, std::memory_order_relaxed);
     if (sampling) *sampling = dsr::hle::os::NowNs() / 4'000'000;  // ~250 Hz sampling counter
     std::lock_guard<std::mutex> lk(g_mutex);
     PadState s = g_state;
