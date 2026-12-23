@@ -20,6 +20,7 @@
 #include "hle/nvn/backend.h"
 #include "hle/nvn/draw_bindings.h"
 #include "hle/nvn/mailbox_feedback.h"
+#include "hle/nvn/geometry_spill.h"
 #include "platform/android/pause_state.h"
 #include "hle/nvn/state.h"
 #include "hle/nvn/layout.h"
@@ -1060,6 +1061,21 @@ static void TestFlatMapSweep() {
     CHECK(m.size() == 1 && m.Find(1) && *m.Find(1) == 10);
 }
 
+static void TestGeometrySpill() {
+    using dsr::hle::nvn::GeometrySpill;
+    GeometrySpill spill;
+    constexpr uint64_t room = GeometrySpill::kReserve + 64 + 15;
+    CHECK(!spill.Try(64, room - 1));
+    CHECK(!spill.Try(UINT64_MAX, room));
+    CHECK(!spill.bytes);
+    CHECK(spill.Try(64, room));
+    CHECK(spill.Try(GeometrySpill::kLimit - 64, 48ull << 20));
+    CHECK(!spill.Try(64, 48ull << 20));
+    CHECK(spill.bytes == GeometrySpill::kLimit);
+    spill = {};
+    CHECK(spill.Try(GeometrySpill::kLimit, 48ull << 20));
+}
+
 static void TestAndroidPauseReasons() {
     using State = dsr::android::PauseState;
     using R = State::Reason;
@@ -1861,6 +1877,7 @@ int main() {
         {"mailbox_feedback", TestMailboxFeedback},
         {"mailbox_predictive", TestMailboxPredictive},
         {"android_pause_reasons", TestAndroidPauseReasons},
+        {"geometry_spill", TestGeometrySpill},
         {"bc_decode_rows", TestBcDecodeRows},
         {"tex_disk_cache", TestTexDiskCache},
         {"cheats", TestCheats},

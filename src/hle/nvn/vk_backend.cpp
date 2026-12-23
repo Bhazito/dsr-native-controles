@@ -56,6 +56,7 @@
 #include "hle/nvn/backend.h"
 #include "hle/nvn/draw_bindings.h"
 #include "hle/nvn/mailbox_feedback.h"
+#include "hle/nvn/geometry_spill.h"
 #include "hle/nvn/bc_decode.h"
 #include "hle/nvn/astc_encode.h"
 #include "hle/nvn/postfx_spv.h"
@@ -731,6 +732,8 @@ public:
     // Work timed as it happens, for the slow-list breakdown (never reset: a slow list takes differences). The draw
     // phases time one draw in 8, which misses or multiplies a single expensive one (an area's textures).
     struct ListWork {
+        double geometry_wait_ms = 0;
+        uint64_t geometry_waits = 0;
         double upload_ms = 0, convert_ms = 0, check_ms = 0, create_ms = 0, hash_ms = 0, copy_ms = 0;
         uint64_t convert_levels = 0, checks = 0, creates = 0, hash_bytes = 0, copy_bytes = 0;
     };
@@ -1108,6 +1111,7 @@ public:
         if (Lost()) return;  // RecoveringBackend restarts the renderer before the next list
         MsTimer timer(exec_ms_);
         const ListMarks marks = Marks();
+        geo_spill_ = {};
         ListTrace trace;
         if (!EnsureDevice()) return;
         StartRecorder();
@@ -1159,6 +1163,11 @@ public:
         if (capture_active_) FinishCapture();
         if (geo_cleanup_.active) CleanGeometry(true);
         CheckSlowList(marks, trace);
+        if (geo_spill_.bytes || lw_.geometry_waits != marks.work.geometry_waits)
+            LOGI(kTag, "geometry pressure: list %llu, %.2f MiB requested from stream, %llu full waits (%.2f ms)",
+                 (unsigned long long)list_counter_, geo_spill_.bytes / 1048576.0,
+                 (unsigned long long)(lw_.geometry_waits - marks.work.geometry_waits),
+                 lw_.geometry_wait_ms - marks.work.geometry_wait_ms);
         last_list_draws_ = drawn_ - list_start_draws_;
         list_start_draws_ = drawn_;
     }
@@ -9857,6 +9866,7 @@ private:
     uint32_t geo_seg_gen_[kGeoMaxSegs] = {};
     uint64_t geo_seg_free_after_[kGeoMaxSegs] = {};  // submission after whose completion the segment may be rewritten
     uint64_t geo_drains_ = 0, geo_drain_waits_ = 0, geo_compactions_ = 0;
+    GeometrySpill geo_spill_;
     size_t geo_live_after_thin_ = 0;
     struct GeoCleanup {
         FlatMap<GeoEntry>::Sweep sweep;
@@ -9911,6 +9921,12 @@ private:
         if (geo_seg_off_ + need > geo_seg_size_) {
             const int next = (geo_cur_seg_ + 1) % geo_segs_;
             if (geo_seg_free_after_[next] > completed_seq_) {
+                // Both vertex and index callers already stream VK_WHOLE_SIZE results.
+                // Leave the ring, its generations and GPU ownership untouched on this path.
+                if (dsr::GetRuntime().config.geo_spill && geo_spill_.Try(need, StreamRemaining()))
+                    return VK_WHOLE_SIZE;
+                MsTimer timer(lw_.geometry_wait_ms);
+                lw_.geometry_waits++;
                 // Rare (copies filling a segment and a half within one list): the GPU must be done with it first.
                 if (geo_seg_free_after_[next] > submit_seq_) Flush();
                 WaitGpuIdle();
