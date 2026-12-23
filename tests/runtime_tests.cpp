@@ -1059,6 +1059,41 @@ static void TestFlatMapSweep() {
     CHECK(m.size() == 1 && m.Find(1) && *m.Find(1) == 10);
 }
 
+static void TestMailboxPredictive() {
+    using dsr::hle::nvn::MailboxFeedback;
+    MailboxFeedback f;
+    // Two ordinary reports, both heavier than typical and finishing closer to the compositor.
+    auto report = [&](uint32_t id, double gpu, double margin, int64_t start, int64_t now) {
+        return f.Predict(16.7, 9, margin, false, id, gpu, 11, start, now);
+    };
+    CHECK(!report(1, 14, 6, 10, 50).correction_ms);
+    auto s = report(2, 14, 5, 20, 60);
+    CHECK(s.predicted && s.correction_ms == -1.25 && !s.error_ms);
+    // Already queued reports cannot stack corrections, even once the old cooldown expires.
+    for (int i = 3; i <= 6; ++i) {
+        s = report(i, 14, 1, i * 10, 70);
+        CHECK(s.in_flight && !s.correction_ms && !s.error_ms);
+    }
+    s = report(7, 14, 1, 80, 120);
+    CHECK(!s.in_flight && !s.predicted && s.correction_ms == -3);
+    // A sustained shift can act on the first fresh report even within three reports.
+    CHECK(report(8, 14, 6, 130, 160).predicted);
+    f = {};
+    CHECK(!report(1, 8, 12, 10, 50).predicted);
+    CHECK(!report(3, 8, 12, 30, 70).predicted);  // skipped ID breaks the trend
+    CHECK(!report(4, -1, 12, 40, 80).predicted);
+    CHECK(!report(5, 8, 12, 50, 90).predicted);
+    s = report(6, 8, 12, 60, 100);
+    CHECK(s.predicted && s.correction_ms > 0 && s.correction_ms <= 1.25);
+    f = {};
+    CHECK(!report(1, 14, 12, 10, 50).predicted);  // GPU and margin disagree
+    CHECK(!report(2, 14, 6, 20, 60).predicted);
+    CHECK(!report(3, 14, 6, 0, 70).predicted);
+    CHECK(!report(4, 14, 6, 90, 80).predicted);
+    CHECK(!report(5, 14, 6, 1, 400000000).predicted);
+    CHECK(!f.Predict(16.7, 9, 6, true, 6, 14, 11, 400000010, 400000050).predicted);
+}
+
 static void TestMailboxFeedback() {
     dsr::hle::nvn::MailboxFeedback f;
     auto s = f.Update(16.7, 9, 10, false);
@@ -1802,6 +1837,7 @@ int main() {
         {"guest_range_after_destroy", TestGuestRangeAfterDestroy},
         {"guest_range_collisions", TestGuestRangeCollisions},
         {"mailbox_feedback", TestMailboxFeedback},
+        {"mailbox_predictive", TestMailboxPredictive},
         {"bc_decode_rows", TestBcDecodeRows},
         {"tex_disk_cache", TestTexDiskCache},
         {"cheats", TestCheats},

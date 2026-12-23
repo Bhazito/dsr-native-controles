@@ -2633,7 +2633,7 @@ private:
                 last_fed_id_ = past_[k].presentID;
                 last_fed_ns_ = t;
                 PinLearn(past_[k]);
-                FeedDisplayMargin(past_[k], vp, early);
+                FeedDisplayMargin(past_[k], vp, early, prev);
                 ExplainFrame(past_[k], prev, vp, early);
             }
             if (last_shown_ns_ && t > last_shown_ns_) {
@@ -2680,7 +2680,7 @@ private:
         return int(std::llround(slots) - int64_t(p.presentID - prev_id));
     }  // steady ns of the last fed margin (MailboxHold stands down while it is fresh)
     std::atomic<uint64_t> margin_n_{0}, margin_sum_us_{0}, margin_edge_{0}, shown_missing_{0};
-    void FeedDisplayMargin(const VkPastPresentationTimingGOOGLE& p, int64_t vp, bool early) {
+    void FeedDisplayMargin(const VkPastPresentationTimingGOOGLE& p, int64_t vp, bool early, uint32_t prev) {
         if (!mailbox_ || vp <= 0 || !p.earliestPresentTime) return;  // no compositor timestamps for it
         const double rd = vp / 1e6;
         const bool pinned = PinnedSlot(p.presentID);
@@ -2715,8 +2715,10 @@ private:
         // (SlotShift); at half a refresh plus a tenth it takes 7.
 
         double parts[5];
+        double gpu = -1;
         if (FrameParts(p.presentID, parts, 0) && parts[4] > 0 && parts[4] < 4.0 * rd) {
             const double g = parts[4];
+            gpu = g;
             gpu_typ_ = gpu_typ_ > 0 ? gpu_typ_ + 0.05 * (g - gpu_typ_) : g;
             const double up = std::max(0.0, g - gpu_typ_);  // heavier than typical
             // Rises quickly (a heavier stretch), falls back over a few seconds.
@@ -2745,9 +2747,20 @@ private:
         const bool one_to_one = !fifo_hold_ && std::abs(rd * dsr::FrameRateNow() - 1000.0) <= 30.0;
         if (one_to_one && dsr::GetRuntime().config.mailbox_smoothing) {
             const auto now = SteadyNs();
-            if (now - display_fed_at_ > 300'000'000) feedback_ = {};
+            if (now - display_fed_at_ > 300'000'000) {
+                feedback_ = {};
+                prev = 0;
+            }
             display_fed_at_ = now;
-            const auto step = feedback_.Update(rd, aim, margin, early);
+            const bool predictive = dsr::GetRuntime().config.mailbox_predictive;
+            FrameRec& rec = frame_recs_[p.presentID % kFrameRecs];
+            const int64_t start = rec.id == p.presentID ? rec.frame_start : 0;
+            const auto step = predictive ?
+                feedback_.Predict(rd, aim, margin, early, p.presentID, gpu, gpu_typ_, start, now) :
+                feedback_.Update(rd, aim, margin, early);
+            if (predictive) predictive_samples_++;
+            if (step.predicted) predicted_n_++;
+            if (step.in_flight) pending_n_++;
             dsr::ReportPresentSlack(1.5 + step.error_ms);
             if (early) early_n_++;
             if (step.suppressed) suppressed_n_++;
@@ -2757,6 +2770,13 @@ private:
                 if (step.correction_ms < 0) advance_n_++;
                 else delay_n_++;
             }
+            if (rec.id == p.presentID) {
+                rec.margin = float(margin);
+                rec.aim = float(aim);
+                rec.move = float(step.correction_ms);
+                rec.reason = step.in_flight ? 'I' : step.predicted ? 'P' : early ? 'E' : step.suppressed ? 'C' : 'R';
+            }
+            if (prev && p.presentID > prev + 1) TraceReplacement(prev, p.presentID, now);
             return;
         }
         feedback_ = {};
@@ -2974,6 +2994,7 @@ private:
     }
     int margin_cooldown_ = 0;
     MailboxFeedback feedback_;
+    std::atomic<uint64_t> predictive_samples_{0}, predicted_n_{0}, pending_n_{0};
     std::atomic<uint64_t> age_n_{0}, age_us_{0};
     std::atomic<uint64_t> advance_n_{0}, delay_n_{0}, suppressed_n_{0};
     double gpu_typ_ = 0, gpu_swing_ = 0;  // typical GPU time of a frame, and how far above it frames go (ms)
@@ -2987,6 +3008,8 @@ private:
         uint32_t id = 0;
         uint64_t seq = 0;
         int64_t frame_start = 0, game_present = 0, render_present = 0, submit = 0;
+        float margin = -1, aim = -1, move = 0;
+        char reason = '-';
     };
     static constexpr int kFrameRecs = 128;
     FrameRec frame_recs_[kFrameRecs];
@@ -3021,6 +3044,32 @@ private:
             if (all) parts[4] = sum;
         }
         return true;
+    }
+    int64_t trace_window_ns_ = 0;
+    unsigned traces_ = 0;
+    void TraceReplacement(uint32_t prev, uint32_t id, int64_t now) {
+        if (now - trace_window_ns_ >= 10'000'000'000) {
+            trace_window_ns_ = now;
+            traces_ = 0;
+        }
+        if (traces_++ >= 8) return;
+        // The last six presents, including skipped IDs. Use the existing ring, no per-frame allocation.
+        char history[768] = {};
+        size_t used = 0;
+        for (int back = 5; back >= 0; --back) {
+            if (id <= uint32_t(back)) continue;
+            const uint32_t k = id - back;
+            const FrameRec& rec = frame_recs_[k % kFrameRecs];
+            double parts[5];
+            if (!FrameParts(k, parts, 0)) continue;
+            const int n = snprintf(history + used, sizeof(history) - used,
+                                   " %u%c:%.1f/%.1f/%.1f/%.1f/%.1f/%+.2f", k, rec.reason,
+                                   parts[0], parts[1], parts[4], rec.margin, rec.aim, rec.move);
+            if (n < 0 || size_t(n) >= sizeof(history) - used) break;
+            used += size_t(n);
+        }
+        LOGI(kTag, "mailbox gap %u..%u (ms game/render/GPU/margin/aim/nudge; P predicted, I in-flight, "
+             "E early, C cooldown, R regular, - no report):%s", prev, id, history);
     }
     void ExplainFrame(const VkPastPresentationTimingGOOGLE& p, uint32_t prev_id, int64_t vp, bool early) {
         if (!mailbox_ || vp <= 0 || !p.earliestPresentTime) return;
@@ -3148,6 +3197,7 @@ private:
         SubmitSlot(i, acquire_sem_, render_sem_);
         {
             FrameRec& fr = frame_recs_[(present_id_ + 1) % kFrameRecs];  // the ID this present gets below
+            fr = {};
             fr.id = present_id_ + 1;
             fr.seq = pj.seq;
             fr.frame_start = pj.frame_start;
@@ -10520,6 +10570,12 @@ private:
                 if (advances || delays || suppressed)
                     LOGI(kTag, "mailbox corrections: %llu earlier, %llu later, %llu suppressed during cooldown",
                          (unsigned long long)advances, (unsigned long long)delays, (unsigned long long)suppressed);
+                const auto predictions = predicted_n_.exchange(0), in_flight = pending_n_.exchange(0),
+                           prediction_samples = predictive_samples_.exchange(0);
+                if (prediction_samples)
+                    LOGI(kTag, "mailbox predictive: %llu reports, %llu predictive nudges, %llu in-flight reports ignored",
+                         (unsigned long long)prediction_samples, (unsigned long long)predictions,
+                         (unsigned long long)in_flight);
                 std::string causes;
                 for (int c = 0; c < 5; c++)
                     if (const uint64_t v = cause_n_[c].exchange(0)) causes += (causes.empty() ? "" : ", ") + std::to_string(v) + " " + kPartNames[c];
