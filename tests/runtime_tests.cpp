@@ -21,6 +21,7 @@
 #include "hle/nvn/draw_bindings.h"
 #include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/geometry_spill.h"
+#include "hle/nvn/depth_pass.h"
 #include "platform/android/pause_state.h"
 #include "hle/nvn/state.h"
 #include "hle/nvn/layout.h"
@@ -1061,6 +1062,34 @@ static void TestFlatMapSweep() {
     CHECK(m.size() == 1 && m.Find(1) && *m.Find(1) == 10);
 }
 
+static void TestDepthPass() {
+    using dsr::hle::nvn::DepthPass;
+    DepthPass images[5];
+    // Reference the former per-frame serial tables even across splits and skipped frames.
+    for (uint64_t frame = 0; frame < 40; ++frame) {
+        uint32_t count[5] = {}, seg[5] = {};
+        for (int i = 0; i < 1600; ++i) {
+            const unsigned j = (i * 7 + frame) % (1 + frame % 5);
+            const bool resumed = i < 400 || i % 13 == 0;
+            CHECK(images[j].Count(frame) == count[j]);
+            if (resumed && count[j]) seg[j] = std::min<uint32_t>(seg[j] + 1, 255);
+            else {
+                ++count[j];
+                seg[j] = 0;
+            }
+            const uint64_t serial = 100 + j;
+            const uint64_t ordinal = std::min<uint32_t>(count[j] - 1, 255);
+            const uint64_t key = ((serial << 16) | (ordinal << 8) | seg[j]) + 1;
+            CHECK(images[j].Begin(serial, frame, resumed) == key);
+            CHECK(images[j].Count(frame) == count[j]);
+        }
+    }
+    auto parked = images[0];
+    CHECK(parked.Count(39) == images[0].Count(39));
+    CHECK(!parked.Count(40));
+    CHECK(parked.Begin(100, 42, true) == (100ull << 16) + 1);
+}
+
 static void TestGeometrySpill() {
     using dsr::hle::nvn::GeometrySpill;
     GeometrySpill spill;
@@ -1878,6 +1907,7 @@ int main() {
         {"mailbox_predictive", TestMailboxPredictive},
         {"android_pause_reasons", TestAndroidPauseReasons},
         {"geometry_spill", TestGeometrySpill},
+        {"depth_pass", TestDepthPass},
         {"bc_decode_rows", TestBcDecodeRows},
         {"tex_disk_cache", TestTexDiskCache},
         {"cheats", TestCheats},

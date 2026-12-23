@@ -57,6 +57,7 @@
 #include "hle/nvn/draw_bindings.h"
 #include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/geometry_spill.h"
+#include "hle/nvn/depth_pass.h"
 #include "hle/nvn/bc_decode.h"
 #include "hle/nvn/astc_encode.h"
 #include "hle/nvn/postfx_spv.h"
@@ -616,6 +617,7 @@ struct Image {
     // depth_discard: the depth this image's last pass left, until its next use shows whether it was needed (0 = none
     // pending); store_dropped: that pass did not store it (predicted unneeded).
     uint64_t store_key = 0;
+    DepthPass depth_pass;
     bool store_dropped = false;
     // Ever had depth written by a fragment shader (gl_FragDepth): depth tests against it are done in the shader.
     bool fragdepth_written = false;
@@ -1774,8 +1776,6 @@ public:
         if (Lost() || !EnsureDevice()) return;
         hud_menu_seen_ = false;
         marker_follow_ = 99;
-        depth_pass_ord_.clear();
-        depth_pass_seg_.clear();
         present_count_++;
         frame_world_draws_ = 0;
         hud_prev_group_ = -1;
@@ -6929,8 +6929,6 @@ private:
         bool never = false;   // after 4 of them
     };
     std::unordered_map<uint64_t, DepthSlot> depth_slots_;
-    std::unordered_map<uint64_t, uint32_t> depth_pass_ord_;  // image serial -> its passes this frame (not resumed ones)
-    std::unordered_map<uint64_t, uint32_t> depth_pass_seg_;  // image serial -> part of its current pass (splits)
     bool begin_resumed_ = false;  // the pass being started continues the one just split
     uint64_t depth_stores_ = 0, depth_unneeded_ = 0, depth_dropped_ = 0, depth_mispredicted_ = 0;
     double depth_dropped_mb_ = 0, depth_unneeded_mb_ = 0;
@@ -6960,16 +6958,7 @@ private:
         // The pass's identity: which of this image's passes this frame (passes resumed after a split not counted,
         // so a split elsewhere does not renumber the rest), and which part of it (0, or the part after the n-th
         // split: only the last part's depth can go unread).
-        uint32_t& n = depth_pass_ord_[depth.serial];
-        uint32_t& seg = depth_pass_seg_[depth.serial];
-        if (begin_resumed_ && n) {
-            seg = std::min<uint32_t>(seg + 1, 255);
-        } else {
-            n++;
-            seg = 0;
-        }
-        const uint32_t ord = std::min<uint32_t>(n - 1, 255);
-        const uint64_t key = ((depth.serial << 16) | (uint64_t(ord) << 8) | seg) + 1;
+        const uint64_t key = depth.depth_pass.Begin(depth.serial, present_count_, begin_resumed_);
         depth.store_key = key;
         depth.store_dropped = false;
         depth_stores_++;
@@ -7449,7 +7438,7 @@ private:
         if (gen != depth_gen_ + 1 && rendering_ && InOpenPass(&depth) && !capture_active_) {
             // About to split the open pass for a copy: copy at the start of this pass next frame instead (exact
             // when nothing writes depth before this point; checked by depth_gen_ above).
-            const uint32_t ord = depth_pass_ord_[depth.serial];
+            const uint32_t ord = depth.depth_pass.Count(present_count_);
             EarlyDepth& e = early_depth_[depth.serial];
             e.ord = ord ? ord - 1 : 0;
             e.snap = snap_ref.addr;
@@ -7537,8 +7526,7 @@ private:
         if (it == early_depth_.end()) return;
         EarlyDepth& e = it->second;
         if (present_count_ < e.off_until || present_count_ > e.frame + 120) return;  // resting, or not needed lately
-        auto ord = depth_pass_ord_.find(depth->serial);
-        if ((ord == depth_pass_ord_.end() ? 0u : ord->second) != e.ord) return;  // not the pass that needs it
+        if (depth->depth_pass.Count(present_count_) != e.ord) return;  // not the pass that needs it
         if (depth->clear_pending || !depth->written) return;  // the pass starts from a clear: not this depth
         auto sn = images_.find(e.snap);
         if (sn == images_.end() || sn->second.serial != e.snap_serial || sn->second.width != depth->width ||
