@@ -25,6 +25,7 @@
 #include <sys/system_properties.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cctype>
@@ -52,6 +53,7 @@
 #include "common/profiler.h"
 #include "common/platform.h"
 #include "hle/nvn/backend.h"
+#include "hle/nvn/draw_bindings.h"
 #include "hle/nvn/bc_decode.h"
 #include "hle/nvn/astc_encode.h"
 #include "hle/nvn/postfx_spv.h"
@@ -558,7 +560,11 @@ struct Key64 {
 };
 struct VecHash {
     size_t operator()(const std::vector<uint32_t>& v) const { return size_t(Fnv(v.data(), v.size() * 4)); }
+    template <size_t N>
+    size_t operator()(const std::array<uint32_t, N>& v) const { return size_t(Fnv(v.data(), N * 4)); }
 };
+using SetLayoutKey = std::array<uint32_t, 5>;
+using PipelineLayoutKey = std::array<uint32_t, 4>;
 
 // ---- objects ------------------------------------------------------------------------------------------------
 struct Image {
@@ -778,7 +784,9 @@ public:
                 case CmdType::SetRenderTargets:
                     if (capture_active_) CaptureEndOfPass();
                     st_.num_rt = c.num_rt;
-                    st_.rts = c.rts ? *c.rts : std::vector<TexRef>{};
+                    // Reuse the previous target list's storage across pass changes.
+                    if (c.rts) st_.rts.assign(c.rts->begin(), c.rts->end());
+                    else st_.rts.clear();
                     for (size_t i = 0; i < st_.rts.size(); i++)
                         if (st_.rts[i].valid && IsWatchedTexture(st_.rts[i].addr) && watch_logs_++ < 40)
                             LOGI(kTag, "face texture diagnostics: @%llx set as render target %zu (list %llu)",
@@ -2128,6 +2136,8 @@ private:
         compiling_ = {};
         post_pipes_ = {};
         pipeline_layouts_ = {};
+        last_pl_ = VK_NULL_HANDLE;
+        last_pl_vs_ = last_pl_fs_ = VK_NULL_HANDLE;
         set_layouts_ = {};
         set_layouts_fast_ = {};
         shaders_ = {};
@@ -5594,9 +5604,7 @@ private:
         bound_layout_ = VK_NULL_HANDLE;
         bound_sets_[0] = bound_sets_[1] = VK_NULL_HANDLE;
         dyn_valid_ = false;
-        for (auto& b : bound_vb_) b = {VK_NULL_HANDLE, 0};
-        bound_ib_ = {VK_NULL_HANDLE, 0};
-        bound_ib_type_ = VK_INDEX_TYPE_MAX_ENUM;
+        bindings_ = {};
         push_valid_ = false;
     }
     // Starts the current slot's command buffer (on the recorder: cmd_ is the recorder's).
@@ -7173,15 +7181,14 @@ private:
         const uint64_t fast_key = (uint64_t(info.cbuf_mask) << 40) ^ (uint64_t(info.texture_mask) << 20) ^
                                   (uint64_t(info.shadow_mask) * 0x9E3779B97F4A7C15ull) ^ (uint64_t(info.image_mask) << 58) ^
                                   uint64_t(stage_key);
+        const SetLayoutKey key = {stage_key, info.cbuf_mask, info.texture_mask, info.shadow_mask, info.image_mask};
         auto fast = set_layouts_fast_.find(fast_key);
-        if (fast != set_layouts_fast_.end() && fast->second.first.size() == 5 && fast->second.first[0] == stage_key &&
-            fast->second.first[1] == info.cbuf_mask && fast->second.first[2] == info.texture_mask &&
-            fast->second.first[3] == info.shadow_mask && fast->second.first[4] == info.image_mask)
-            return fast->second.second;
-        std::vector<uint32_t> key = {stage_key, info.cbuf_mask, info.texture_mask, info.shadow_mask, info.image_mask};
+        if (fast != set_layouts_fast_.end() && fast->second.first == key) return fast->second.second;
         auto it = set_layouts_.find(key);
-        if (it != set_layouts_.end()) set_layouts_fast_[fast_key] = {key, it->second};
-        if (it != set_layouts_.end()) return it->second;
+        if (it != set_layouts_.end()) {
+            set_layouts_fast_[fast_key] = {key, it->second};
+            return it->second;
+        }
         std::vector<VkDescriptorSetLayoutBinding> b;
         for (uint32_t i = 0; i < 18; i++)
             if (info.cbuf_mask >> i & 1)
@@ -7199,6 +7206,7 @@ private:
         VkDescriptorSetLayout l = VK_NULL_HANDLE;
         vkCreateDescriptorSetLayout(device_, &ci, nullptr, &l);
         set_layouts_[key] = l;
+        set_layouts_fast_[fast_key] = {key, l};
         return l;
     }
 
@@ -7210,8 +7218,8 @@ private:
         return last_pl_;
     }
     VkPipelineLayout PipelineLayoutLookup(VkDescriptorSetLayout vs, VkDescriptorSetLayout fs) {
-        std::vector<uint32_t> key = {uint32_t(reinterpret_cast<uintptr_t>(vs)), uint32_t(uint64_t(reinterpret_cast<uintptr_t>(vs)) >> 32),
-                                     uint32_t(reinterpret_cast<uintptr_t>(fs)), uint32_t(uint64_t(reinterpret_cast<uintptr_t>(fs)) >> 32)};
+        const uint64_t a = reinterpret_cast<uintptr_t>(vs), b = reinterpret_cast<uintptr_t>(fs);
+        const PipelineLayoutKey key = {uint32_t(a), uint32_t(a >> 32), uint32_t(b), uint32_t(b >> 32)};
         auto it = pipeline_layouts_.find(key);
         if (it != pipeline_layouts_.end()) return it->second;
         VkDescriptorSetLayout sets[2] = {vs, fs};
@@ -8903,12 +8911,10 @@ private:
             bound_dyn_count_ = dyn_count;
             memcpy(bound_dyn_, dyn_offsets, dyn_count * 4);
         }
-        for (uint32_t i = 0; i < d.n_vb; i++) {
-            auto& bound = bound_vb_[vb[i].binding];
-            if (bound.first == vb[i].buf && bound.second == vb[i].off) continue;
-            vkCmdBindVertexBuffers(cb, vb[i].binding, 1, &vb[i].buf, &vb[i].off);
-            bound = {vb[i].buf, vb[i].off};
-        }
+        saved_vertex_binds_ += bindings_.Vertices(vb, d.n_vb,
+            [cb](uint32_t first, uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets) {
+                vkCmdBindVertexBuffers(cb, first, count, buffers, offsets);
+            });
         if (!push_valid_ || memcmp(d.push, bound_push_, sizeof(d.push)) != 0) {
             vkCmdPushConstants(cb, d.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(d.push), d.push);
             memcpy(bound_push_, d.push, sizeof(d.push));
@@ -8918,12 +8924,10 @@ private:
         if (d.query != UINT32_MAX) vkCmdBeginQuery(cb, query_pool_, d.query, 0);
         if (d.occ_pool) vkCmdBeginQuery(cb, d.occ_pool, d.occ_q, 0);
         if (d.indexed) {
-            if (bound_ib_.first != d.index_buf || bound_ib_.second != d.index_off || bound_ib_type_ != d.index_type) {
-                vkCmdBindIndexBuffer(cb, d.index_buf, d.index_off, d.index_type);
-                bound_ib_ = {d.index_buf, d.index_off};
-                bound_ib_type_ = d.index_type;
-            }
-            vkCmdDrawIndexed(cb, d.count, d.instances, 0, d.vertex_offset, d.base_instance);
+            const uint32_t stride = d.index_type == VK_INDEX_TYPE_UINT16 ? 2 : d.index_type == VK_INDEX_TYPE_UINT32 ? 4 : 0;
+            saved_index_binds_ += bindings_.Indices(d.index_buf, d.index_off, d.index_type, stride, d.count,
+                [cb](VkBuffer buf, VkDeviceSize off, VkIndexType type) { vkCmdBindIndexBuffer(cb, buf, off, type); });
+            vkCmdDrawIndexed(cb, d.count, d.instances, bindings_.first, d.vertex_offset, d.base_instance);
         } else {
             vkCmdDraw(cb, d.count, d.instances, d.first_vertex, d.base_instance);
         }
@@ -10355,6 +10359,9 @@ private:
         if (now - last_report_ < std::chrono::seconds(10)) return;
         last_report_ = now;
         Drain();  // the recorder's counters below
+        LOGI(kTag, "buffer binds saved (last 10 s): %llu vertex, %llu index",
+             (unsigned long long)saved_vertex_binds_, (unsigned long long)saved_index_binds_);
+        saved_vertex_binds_ = saved_index_binds_ = 0;
         if (rec_started_) {
             LOGI(kTag, "recorder thread: busy %.0f ms in the last 10 s; render thread waited %.0f ms for it; %llu batches "
                  "(%llu woke it); %llu extra descriptor pools; %llu draws without descriptor sets",
@@ -12904,8 +12911,8 @@ private:
     std::unordered_map<int, std::pair<VkFormat, VkFormatFeatureFlags>> format_cache_;
     std::unordered_map<VkFormat, bool> vertex_format_ok_;
     std::unordered_map<std::vector<uint32_t>, Shader, VecHash> shaders_;
-    std::unordered_map<std::vector<uint32_t>, VkDescriptorSetLayout, VecHash> set_layouts_;
-    std::unordered_map<std::vector<uint32_t>, VkPipelineLayout, VecHash> pipeline_layouts_;
+    std::unordered_map<SetLayoutKey, VkDescriptorSetLayout, VecHash> set_layouts_;
+    std::unordered_map<PipelineLayoutKey, VkPipelineLayout, VecHash> pipeline_layouts_;
     std::unordered_map<std::vector<uint32_t>, VkPipeline, VecHash> pipelines_;
     std::map<std::vector<uint32_t>, VkSampler> samplers_;
     // A texture -> buffer copy: the GPU copies into the slot's stream; once the slot's work has finished the
@@ -12956,7 +12963,7 @@ private:
     FlatMap<VkSampler> samplers_fast_;
     FlatMap<Shader*> shaders_fast_;
     FlatMap<VkPipeline> pipelines_fast_;
-    std::unordered_map<uint64_t, std::pair<std::vector<uint32_t>, VkDescriptorSetLayout>> set_layouts_fast_;
+    std::unordered_map<uint64_t, std::pair<SetLayoutKey, VkDescriptorSetLayout>> set_layouts_fast_;
     VkDescriptorSetLayout last_pl_vs_ = VK_NULL_HANDLE, last_pl_fs_ = VK_NULL_HANDLE;
     VkPipelineLayout last_pl_ = VK_NULL_HANDLE;
     FlatMap<std::pair<VkDescriptorSet, VkDescriptorSet>> desc_cache_;
@@ -12972,9 +12979,8 @@ private:
     bool dyn_valid_ = false;
     std::atomic<bool> persist_full_{false};  // set by the recorder; the render thread empties the pool
     uint64_t skipped_desc_ = 0, desc_pools_added_ = 0;
-    std::pair<VkBuffer, VkDeviceSize> bound_vb_[16] = {};
-    std::pair<VkBuffer, VkDeviceSize> bound_ib_ = {};
-    VkIndexType bound_ib_type_ = VK_INDEX_TYPE_MAX_ENUM;
+    DrawBindings<VkBuffer, VkDeviceSize, VkIndexType> bindings_;
+    uint64_t saved_vertex_binds_ = 0, saved_index_binds_ = 0;
     float bound_push_[4] = {};
     bool push_valid_ = false;
     VkPipelineLayout bound_layout_ = VK_NULL_HANDLE;

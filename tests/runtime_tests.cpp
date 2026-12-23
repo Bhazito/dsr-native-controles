@@ -18,6 +18,7 @@
 #include "hle/movie_source.h"
 #include "hle/nvn.h"
 #include "hle/nvn/backend.h"
+#include "hle/nvn/draw_bindings.h"
 #include "hle/nvn/state.h"
 #include "hle/nvn/layout.h"
 #include "hle/nvn/shader/translator.h"
@@ -1601,10 +1602,80 @@ static void TestMovieSource() {
     close(file);
 }
 
+static void TestDrawBindings() {
+    dsr::hle::nvn::DrawBindings<uint32_t, uint64_t, int> state;
+    struct Binding { uint32_t binding, buf; uint64_t off; };
+    // Compare the result of the new range binds with individual slot updates.
+    uint32_t buffers[16]{}, expected[16]{};
+    uint64_t offsets[16]{}, expected_offsets[16]{};
+    auto draw = [&](const Binding* inputs, uint32_t n) {
+        uint32_t changes = 0, calls = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            auto [slot, buf, off] = inputs[i];
+            if (expected[slot] != buf || expected_offsets[slot] != off) ++changes;
+            expected[slot] = buf;
+            expected_offsets[slot] = off;
+        }
+        auto saved = state.Vertices(inputs, n, [&](uint32_t first, uint32_t count, const auto* b, const auto* o) {
+            ++calls;
+            CHECK(count && first + count <= 16);
+            for (uint32_t i = 0; i < count; ++i) {
+                CHECK(buffers[first + i] != b[i] || offsets[first + i] != o[i]);
+                buffers[first + i] = b[i];
+                offsets[first + i] = o[i];
+            }
+        });
+        CHECK(calls + saved == changes);
+        CHECK(!memcmp(buffers, expected, sizeof buffers));
+        CHECK(!memcmp(offsets, expected_offsets, sizeof offsets));
+        return calls;
+    };
+    Binding vb[16] = {{0, 1, 0}, {1, 2, 64}, {2, 1, 128}, {15, 3, 0}};
+    CHECK(draw(vb, 4) == 2);
+    CHECK(draw(vb, 4) == 0);
+    vb[0].off = vb[2].off = 256;
+    CHECK(draw(vb, 4) == 2);  // unchanged middle slot
+    std::mt19937 rng(173);
+    for (int i = 0; i < 4096; ++i) {
+        uint32_t n = 0;
+        for (uint32_t slot = 0; slot < 16; ++slot)
+            if (rng() & 1) vb[n++] = {slot, uint32_t(1 + rng() % 3), (rng() % 4) * 16};
+        draw(vb, n);
+    }
+
+    uint32_t bound = 0, calls = 0;
+    int format = 0;
+    uint64_t base = 0;
+    auto indexed = [&](uint32_t buf, uint64_t off, int type, uint32_t stride) {
+        bool saved = state.Indices(buf, off, type, stride, 12, [&](auto b, auto o, auto t) {
+            ++calls;
+            bound = b;
+            base = o;
+            format = t;
+        });
+        CHECK(bound == buf && format == type);
+        CHECK(base + uint64_t(state.first) * stride == off);
+        return saved;
+    };
+    CHECK(!indexed(1, 128, 1, 2) && calls == 1);
+    CHECK(indexed(1, 0, 1, 2) && calls == 1);
+    CHECK(!indexed(1, 0, 1, 2) && calls == 1);
+    CHECK(!indexed(1, 128, 2, 4) && calls == 2);
+    CHECK(indexed(1, 512, 2, 4) && calls == 2);
+    CHECK(!indexed(2, 512, 2, 4) && calls == 3);
+    CHECK(!indexed(2, uint64_t(UINT32_MAX - 1) * 4, 2, 4) && state.first == 0);
+    CHECK(!indexed(2, 7, 2, 4) && state.first == 0);
+    CHECK(!indexed(2, 32, 3, 0) && state.first == 0);
+    state = {};  // a new command buffer must rebind everything
+    CHECK(!indexed(2, 32, 3, 0) && calls == 7);
+    CHECK(state.buffers[15] == 0);
+}
+
 int main() {
     struct T { const char* name; void (*fn)(); } tests[] = {
         {"area_background", TestAreaBackground},
         {"movie_source", TestMovieSource},
+        {"draw_bindings", TestDrawBindings},
         {"lz4", TestLz4},
         {"shader_disk_cache", TestShaderDiskCache},
         {"sha256", TestSha256},
