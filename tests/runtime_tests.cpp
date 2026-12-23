@@ -1001,6 +1001,64 @@ struct BitWriter {
     }
 };
 static int Interp(int a, int c, int w) { return (a * (64 - w) + c * w + 32) >> 6; }
+static void TestFlatMapSweep() {
+    using Map = dsr::hle::nvn::FlatMap<uint64_t>;
+    // At the growth threshold key 1 would migrate after the first 32 slots, undoing its update.
+    Map full(128);
+    for (uint64_t k = 0; k < 64; ++k) full.Insert(k, k);
+    full.Insert(1, 99);
+    for (uint64_t k = 64; k < 72; ++k) full.Insert(k, k);
+    CHECK(full.size() == 72 && full.Find(1) && *full.Find(1) == 99);
+    Map::Sweep sweep;
+    const auto live = [](uint64_t v) { return v % 3 != 0; };
+    // Put half a table on one chain crossing slot zero. Check every live key after each deletion.
+    Map chain(32);
+    uint64_t keys[16];
+    int n = 0;
+    for (uint64_t k = 1; n < 16; ++k) {
+        if ((k * 0x9E3779B97F4A7C15ull >> 59) != 29) continue;
+        keys[n] = k;
+        chain.Insert(k, uint64_t(n++));
+    }
+    bool done = false;
+    for (int step = 0; step < 100 && !done; ++step) {
+        done = chain.RetainSome(sweep, 1, live);
+        for (int i = 0; i < n; ++i) {
+            auto* v = chain.Find(keys[i]);
+            CHECK(v ? *v == uint64_t(i) : !live(i));
+        }
+    }
+    CHECK(done && chain.size() == 10);
+    // Start during a grow, force further growth between slices and replace stale keys with live values.
+    Map m(1024);
+    for (uint64_t k = 0; k <= 512; ++k) m.Insert(k, k);
+    CHECK(!m.RetainSome(sweep, 4, live));
+    for (uint64_t k = 513; k < 8192; ++k) {
+        m.Insert(k, k);
+        if (k % 37 == 0) m.RetainSome(sweep, 64, live);
+        if (k % 3 == 0) m.Insert(k - 513, k + 1);
+    }
+    // A fresh pass also covers entries inserted behind the first pass.
+    sweep = {};
+    done = false;
+    for (int step = 0; step < 10000 && !done; ++step) done = m.RetainSome(sweep, 31, live);
+    CHECK(done);
+    size_t count = 0;
+    for (uint64_t k = 0; k < 8192; ++k) {
+        const uint64_t expected = !live(k) && k + 513 < 8192 ? k + 514 : k;
+        const auto* v = m.Find(k);
+        if (live(expected)) ++count;
+        CHECK(v ? *v == expected && live(expected) : !live(expected));
+    }
+    CHECK(m.size() == count);
+    CHECK(!m.RetainSome(sweep, 1, live));
+    m.Clear();
+    m.Insert(1, 10);
+    sweep = {};
+    CHECK(m.RetainSome(sweep, 65536, live));
+    CHECK(m.size() == 1 && m.Find(1) && *m.Find(1) == 10);
+}
+
 static void TestMailboxFeedback() {
     dsr::hle::nvn::MailboxFeedback f;
     auto s = f.Update(16.7, 9, 10, false);
@@ -1738,6 +1796,7 @@ int main() {
         {"bc1_to_astc", TestBc1ToAstc},
         {"bc3_to_astc", TestBc3ToAstc},
         {"flat_map", TestFlatMap},
+        {"flat_map_sweep", TestFlatMapSweep},
         {"astc_block_sizes", TestAstcBlockSizes},
         {"bc7_bc6h", TestBc7Bc6h},
         {"guest_range_after_destroy", TestGuestRangeAfterDestroy},

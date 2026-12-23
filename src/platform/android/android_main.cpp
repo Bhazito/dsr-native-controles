@@ -811,6 +811,7 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "compositor_scaling")) cfg->compositor_scaling = v != 0;
             else if (!strcmp(key, "max_anisotropy")) cfg->max_anisotropy = v;
             else if (!strcmp(key, "geo_cache_mb")) cfg->geo_cache_mb = std::clamp(v, 32, 512);
+            else if (!strcmp(key, "geo_incremental")) cfg->geo_incremental = v != 0;
             else if (!strcmp(key, "geo_watch")) cfg->geo_watch = v != 0;
             else if (!strcmp(key, "pipeline_preload")) cfg->pipeline_preload = v != 0;
             else if (!strcmp(key, "anisotropy")) cfg->anisotropy = v < 0 ? -1 : std::min(v, 16);

@@ -199,6 +199,7 @@ struct RuntimeConfig {
     // data kept on the GPU across frames), 32-512 MB. Smaller uses less RAM but fills sooner (emptied and refilled: a
     // short stall). Performance mode sets 64.
     int geo_cache_mb = 192;
+    bool geo_incremental = true;  // 0 times the original full geometry table rebuild for comparison.
     // geo_watch: geometry ranges that stayed the same are watched for writes (page protection, hle/os/write_watch.h)
     // instead of being hashed again every frame; 0 = hash them every frame as before.
     bool geo_watch = true;

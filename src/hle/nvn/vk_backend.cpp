@@ -1157,6 +1157,7 @@ public:
         }
         FinishCopies();  // the game may reuse the memory once the list is done
         if (capture_active_) FinishCapture();
+        if (geo_cleanup_.active) CleanGeometry(true);
         CheckSlowList(marks, trace);
         last_list_draws_ = drawn_ - list_start_draws_;
         list_start_draws_ = drawn_;
@@ -9807,8 +9808,51 @@ private:
     uint64_t geo_seg_free_after_[kGeoMaxSegs] = {};  // submission after whose completion the segment may be rewritten
     uint64_t geo_drains_ = 0, geo_drain_waits_ = 0, geo_compactions_ = 0;
     size_t geo_live_after_thin_ = 0;
+    struct GeoCleanup {
+        FlatMap<GeoEntry>::Sweep sweep;
+        bool active = false;
+        size_t removed = 0, initial = 0;
+        uint64_t first = 0, peak_list = 0, steps = 0;
+        double total_ms = 0, peak_ms = 0;
+    } geo_cleanup_;
     bool GeoLive(const GeoEntry& e) const {
         return e.changes >= 2 || e.seg_gen == geo_seg_gen_[std::min<int>(int(e.off / geo_seg_size_), geo_segs_ - 1)];
+    }
+    // Only the render thread accesses the map. Helpers get copies of keys and ranges.
+    // GeoCached still checks the segment generation until the sweep reaches an expired entry.
+    void CleanGeometry(bool incremental) {
+        auto& c = geo_cleanup_;
+        const size_t before = geo_.size();
+        const auto live = [this](const GeoEntry& e) { return GeoLive(e); };
+        const int64_t start = SteadyNs();
+        bool done = false;
+        if (incremental) {
+            // At most 2048 probes per list plus the final chain repair. Check the soft
+            // 200 us budget between chunks, never in Find or inside a draw.
+            for (int i = 0; i < 8; ++i) {
+                done = geo_.RetainSome(c.sweep, 256, live);
+                if (done || SteadyNs() - start >= 200'000) break;
+            }
+        } else {
+            geo_.Retain(live);
+            done = true;
+        }
+        const double ms = (SteadyNs() - start) / 1e6;
+        c.removed += before - geo_.size();
+        c.total_ms += ms;
+        if (++c.steps == 1 || ms > c.peak_ms) {
+            c.peak_ms = ms;
+            c.peak_list = list_counter_;
+        }
+        if (!done) return;
+        c.active = false;
+        geo_live_after_thin_ = geo_.size();
+        geo_compactions_++;
+        LOGI(kTag, "geometry cleanup %s: lists %llu..%llu, %llu steps, %zu initial, %zu removed, %zu now, "
+             "%.3f ms total, %.3f ms peak on list %llu",
+             incremental ? "incremental" : "full", (unsigned long long)c.first,
+             (unsigned long long)list_counter_, (unsigned long long)c.steps, c.initial, c.removed,
+             geo_.size(), c.total_ms, c.peak_ms, (unsigned long long)c.peak_list);
     }
     // Space for `need` bytes (a multiple of 64), or VK_WHOLE_SIZE (larger than a segment: streamed). Sets *stalled
     // when it had to submit and wait for the GPU (the draw is then redone: see Draw).
@@ -9834,10 +9878,12 @@ private:
             // Forgotten copies stay in the table until they are looked up again: thinned out now and then.
             // Only once it has grown well past what was live last time: a rebuild of a big table costs the render
             // thread several ms (done at every segment switch, it made the frames uneven).
-            if (geo_.size() > std::max<size_t>(65536, geo_live_after_thin_ * 3)) {
-                geo_.Retain([this](const GeoEntry& e) { return GeoLive(e); });
-                geo_live_after_thin_ = geo_.size();
-                geo_compactions_++;
+            if (!geo_cleanup_.active && geo_.size() > std::max<size_t>(65536, geo_live_after_thin_ * 3)) {
+                geo_cleanup_ = {};
+                geo_cleanup_.active = true;
+                geo_cleanup_.first = list_counter_;
+                geo_cleanup_.initial = geo_.size();
+                if (!dsr::GetRuntime().config.geo_incremental) CleanGeometry(false);
             }
         }
         const VkDeviceSize off = VkDeviceSize(geo_cur_seg_) * geo_seg_size_ + geo_seg_off_;
@@ -9930,7 +9976,7 @@ private:
         size_t count = 0;
         for (uint64_t key : geo_used_prev_) {
             const GeoEntry* e = geo_.Find(key);
-            if (!e || e->changes >= 2 || !e->src) continue;
+            if (!e || e->changes >= 2 || !e->src || !GeoLive(*e)) continue;
             PrehashJob& j = prehash_jobs_[count];
             j.key = key;
             j.src = e->src;
