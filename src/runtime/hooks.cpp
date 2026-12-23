@@ -1176,8 +1176,10 @@ bool LimiterPacedRecently() {
     return std::chrono::steady_clock::now().time_since_epoch().count() - g_limiter_paced_at.load(std::memory_order_relaxed) <
            100'000'000;
 }
-void NudgePacingPhase(double ms) {
-    g_phase_nudge_us.fetch_add(int(ms * 1000.0), std::memory_order_relaxed);
+void NudgePacingPhase(double ms, bool replace_pending) {
+    // Several display reports can arrive before the next limiter tick.
+    if (replace_pending) g_phase_nudge_us.store(int(ms * 1000.0), std::memory_order_relaxed);
+    else g_phase_nudge_us.fetch_add(int(ms * 1000.0), std::memory_order_relaxed);
     g_present_slack_ms.store(float(kPacingSlackMs), std::memory_order_relaxed);
 }
 void SetThermalStatus(int status) {

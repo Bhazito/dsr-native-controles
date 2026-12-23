@@ -890,6 +890,8 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 g_button_icons = value;
             } else if (!strcmp(key, "mailbox_pacing")) {
                 cfg->mailbox_pacing = v != 0;
+            } else if (!strcmp(key, "mailbox_smoothing")) {
+                cfg->mailbox_smoothing = v != 0;
             } else if (!strcmp(key, "split_submit")) {
                 cfg->split_submit = std::clamp(v, 0, 2);
             } else if (!strcmp(key, "mailbox_margin")) {

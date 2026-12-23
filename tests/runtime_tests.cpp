@@ -19,6 +19,7 @@
 #include "hle/nvn.h"
 #include "hle/nvn/backend.h"
 #include "hle/nvn/draw_bindings.h"
+#include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/state.h"
 #include "hle/nvn/layout.h"
 #include "hle/nvn/shader/translator.h"
@@ -1000,8 +1001,26 @@ struct BitWriter {
     }
 };
 static int Interp(int a, int c, int w) { return (a * (64 - w) + c * w + 32) >> 6; }
-// The row-copy BcDecode against the earlier texel-by-texel one: random blocks of every kind, sizes with and without
-// edge blocks.
+static void TestMailboxFeedback() {
+    dsr::hle::nvn::MailboxFeedback f;
+    auto s = f.Update(16.7, 9, 10, false);
+    CHECK(s.error_ms == 1 && s.correction_ms == 0 && !s.suppressed);
+    s = f.Update(16.7, 9, 1, true);
+    CHECK(s.correction_ms == -3 && s.error_ms == 0);
+    // A batch of delayed reports must not undo or stack the first correction.
+    CHECK(f.Update(16.7, 9, 1, true).suppressed);
+    CHECK(f.Update(16.7, 9, 16, false).suppressed);
+    CHECK(f.Update(16.7, 9, 10, false).error_ms == 0);
+    CHECK(f.Update(16.7, 9, 16, false).correction_ms == 3);
+    f = {};
+    CHECK(f.Update(16.7, 9, 8, true).correction_ms == -1);
+    f = {};
+    CHECK(f.Update(16.7, 9, 2, false).correction_ms == -3);
+    f = {};
+    s = f.Update(8.33, 4.2, 0, true);
+    CHECK(s.correction_ms < 0 && s.correction_ms >= -1.5);
+}
+
 static void TestGuestRangeCollisions() {
     using namespace dsr::hle::nvn;
     // Two disjoint pools on the same page always share a primary cache slot.
@@ -1068,6 +1087,8 @@ static void TestGuestRangeAfterDestroy() {
     CHECK(!GuestRangeValid(at(0, 16), 64));
 }
 
+// The row-copy BcDecode against the earlier texel-by-texel one: random blocks of every kind, sizes with and without
+// edge blocks.
 static void TestBcDecodeRows() {
     using dsr::hle::nvn::BcKind;
     uint32_t seed = 12345;
@@ -1721,6 +1742,7 @@ int main() {
         {"bc7_bc6h", TestBc7Bc6h},
         {"guest_range_after_destroy", TestGuestRangeAfterDestroy},
         {"guest_range_collisions", TestGuestRangeCollisions},
+        {"mailbox_feedback", TestMailboxFeedback},
         {"bc_decode_rows", TestBcDecodeRows},
         {"tex_disk_cache", TestTexDiskCache},
         {"cheats", TestCheats},

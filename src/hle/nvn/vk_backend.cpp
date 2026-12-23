@@ -19,6 +19,7 @@
 #include <android/choreographer.h>
 #include <android/looper.h>
 #include <pthread.h>
+#include <time.h>
 #include <vulkan/vulkan.h>
 #include <adrenotools/bcenabler.h>
 #include <adrenotools/driver.h>
@@ -54,6 +55,7 @@
 #include "common/platform.h"
 #include "hle/nvn/backend.h"
 #include "hle/nvn/draw_bindings.h"
+#include "hle/nvn/mailbox_feedback.h"
 #include "hle/nvn/bc_decode.h"
 #include "hle/nvn/astc_encode.h"
 #include "hle/nvn/postfx_spv.h"
@@ -1027,15 +1029,36 @@ public:
     }
     int slow_lists_logged_ = 0;
     std::chrono::steady_clock::time_point slow_window_;
-    void CheckSlowList(const ListMarks& a) {
+    struct ListTrace {
+        using Clock = std::chrono::steady_clock;
+        static int64_t ThreadNs() {
+            timespec t{};
+            if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) != 0) return -1;
+            return int64_t(t.tv_sec) * 1'000'000'000 + t.tv_nsec;
+        }
+        int64_t cpu_start = ThreadNs();
+        Clock::time_point setup, checks, prep, commands, writeback, submit;
+    };
+    void CheckSlowList(const ListMarks& a, const ListTrace& trace) {
         const ListMarks b = Marks();
         const double ms = std::chrono::duration<double, std::milli>(b.t - a.t).count();
-        if (ms < 25) return;
+        if (ms < (sc_mailbox_ ? 16.67 : 25.0)) return;
+        const int64_t cpu_end = ListTrace::ThreadNs();
         if (b.t - slow_window_ > std::chrono::seconds(10)) {
             slow_window_ = b.t;
             slow_lists_logged_ = 0;
         }
         if (slow_lists_logged_++ >= 8) return;
+        const double cpu = trace.cpu_start >= 0 && cpu_end >= trace.cpu_start ?
+                           (cpu_end - trace.cpu_start) / 1e6 : -1.0;
+        auto elapsed = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
+        // Inclusive wall times. Off-CPU includes blocking waits as well as descheduling.
+        LOGI(kTag, "slow list stages (ms): list %llu, CPU %.2f off-CPU %.2f | setup %.2f checks/readbacks %.2f "
+             "geometry prep %.2f commands %.2f writeback %.2f end/submit %.2f finish %.2f",
+             (unsigned long long)list_counter_, cpu, cpu < 0 ? -1.0 : std::max(0.0, ms - cpu),
+             elapsed(a.t, trace.setup), elapsed(trace.setup, trace.checks), elapsed(trace.checks, trace.prep),
+             elapsed(trace.prep, trace.commands), elapsed(trace.commands, trace.writeback),
+             elapsed(trace.writeback, trace.submit), elapsed(trace.submit, b.t));
         LOGI(kTag, "slow list: %.1f ms, %llu draws, %llu passes, %llu barriers | waited %.1f ms for the recorder, %.1f ms "
              "for the GPU | %llu pipelines new (%.1f ms compiling, %llu draws waited) | %llu texture uploads (%llu "
              "re-uploads), %.2f MB geometry copied, %.2f MB streamed, %llu flushes",
@@ -1085,6 +1108,7 @@ public:
         if (Lost()) return;  // RecoveringBackend restarts the renderer before the next list
         MsTimer timer(exec_ms_);
         const ListMarks marks = Marks();
+        ListTrace trace;
         if (!EnsureDevice()) return;
         StartRecorder();
         ResetTransient();
@@ -1093,12 +1117,14 @@ public:
         // command buffer had bound): sampler ids then resolve as before pools were tracked. Lists it calls
         // inherit its pool.
         st_.sampler_pool = 0;
+        trace.setup = ListTrace::Clock::now();
         ApplyBgConversions();
         MaybeArmCapture();
         ApplyDirtyMarks();
         CheckWatchedTextures();
         if (!watched_copies_.empty()) CheckWatchedCopies();
         PollReadbacks();
+        trace.checks = ListTrace::Clock::now();
         geo_token_list_ = ++geo_token_;
         geo_lo_ = UINTPTR_MAX;
         geo_hi_ = 0;
@@ -1108,9 +1134,12 @@ public:
         splits_in_list_ = 0;
         ProfListStart();
         prof_frame_start_ = false;
+        trace.prep = ListTrace::Clock::now();
         ExecuteCommands(cmds, 0);
+        trace.commands = ListTrace::Clock::now();
         if (capture_active_) CaptureEndOfPass();
         if (recording_) WriteBackSmallTargets();
+        trace.writeback = ListTrace::Clock::now();
         if (recording_) {
             EndRendering();
             FlushLateDepth();
@@ -1120,6 +1149,7 @@ public:
             SubmitAndWait(VK_NULL_HANDLE, VK_NULL_HANDLE);
             recording_ = false;
         }
+        trace.submit = ListTrace::Clock::now();
         if (persist_full_) {  // the recorder found the kept descriptor sets full: empty them (GPU idle)
             WaitGpuIdle();
             ResetPersistentSets();
@@ -1127,7 +1157,7 @@ public:
         }
         FinishCopies();  // the game may reuse the memory once the list is done
         if (capture_active_) FinishCapture();
-        CheckSlowList(marks);
+        CheckSlowList(marks, trace);
         last_list_draws_ = drawn_ - list_start_draws_;
         list_start_draws_ = drawn_;
     }
@@ -2583,6 +2613,15 @@ private:
             if (last_fed_id_ && past_[k].presentID > last_fed_id_ + 1)
                 shown_missing_ += past_[k].presentID - last_fed_id_ - 1;
             if (past_[k].presentID > last_fed_id_) {
+                // Proxy for presentation latency, not an input timestamp. Skip stale records and pauses.
+                const auto& rec = frame_recs_[past_[k].presentID % kFrameRecs];
+                if (rec.id == past_[k].presentID && rec.frame_start > 0 && t > uint64_t(rec.frame_start)) {
+                    const uint64_t age = t - uint64_t(rec.frame_start);
+                    if (age < 500'000'000) {
+                        age_us_ += age / 1000;
+                        age_n_++;
+                    }
+                }
                 const uint32_t prev = last_fed_id_;
                 const int slot = SlotShift(past_[k], prev, last_fed_ns_, vp);
                 // Early only if the frame shown before it was on its own refresh: after one shown a refresh late,
@@ -2701,6 +2740,25 @@ private:
         }
         // Slack as the limiter takes it (positive: earlier than its aim; it settles at kPacingSlackMs = 1.5, which
         // this cancels): margin over the aim = early, start later; under = late, start earlier.
+        // Only change one-frame-per-refresh Mailbox. Leave divided rates and FIFO holds alone.
+        const bool one_to_one = !fifo_hold_ && std::abs(rd * dsr::FrameRateNow() - 1000.0) <= 30.0;
+        if (one_to_one && dsr::GetRuntime().config.mailbox_smoothing) {
+            const auto now = SteadyNs();
+            if (now - display_fed_at_ > 300'000'000) feedback_ = {};
+            display_fed_at_ = now;
+            const auto step = feedback_.Update(rd, aim, margin, early);
+            dsr::ReportPresentSlack(1.5 + step.error_ms);
+            if (early) early_n_++;
+            if (step.suppressed) suppressed_n_++;
+            if (step.correction_ms != 0) {
+                dsr::NudgePacingPhase(step.correction_ms, true);
+                margin_nudges_++;
+                if (step.correction_ms < 0) advance_n_++;
+                else delay_n_++;
+            }
+            return;
+        }
+        feedback_ = {};
         dsr::ReportPresentSlack(1.5 + (margin - aim));
         display_fed_at_ = SteadyNs();
         // Within a fifth of a refresh of either edge: the phase moves 3 ms at once instead of easing over a dozen
@@ -2914,6 +2972,9 @@ private:
         return uint64_t(std::max<int64_t>(1, meant - pin_bias_));
     }
     int margin_cooldown_ = 0;
+    MailboxFeedback feedback_;
+    std::atomic<uint64_t> age_n_{0}, age_us_{0};
+    std::atomic<uint64_t> advance_n_{0}, delay_n_{0}, suppressed_n_{0};
     double gpu_typ_ = 0, gpu_swing_ = 0;  // typical GPU time of a frame, and how far above it frames go (ms)
     std::atomic<uint64_t> margin_nudges_{0}, aim_sum_us_{0}, early_n_{0};
     // ---- late-frame diagnostics: where the time went for frames that nearly missed the compositor or were never
@@ -3727,6 +3788,8 @@ private:
         if (device_) vkDeviceWaitIdle(device_);
         last_shown_ns_ = 0;
         last_fed_id_ = 0;
+        last_fed_late_ = false;
+        feedback_ = {};
         TouchReleaseSwapchain();
         if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
         swapchain_ = VK_NULL_HANDLE;
@@ -10402,6 +10465,15 @@ private:
                      (unsigned long long)pin_moves_later_.exchange(0), (unsigned long long)pin_moves_earlier_.exchange(0),
                      dsr::GetRuntime().config.mailbox_pacing ? "synced" : "classic",
                      DisplayFed() ? " (steered by display timing)" : "");
+                const auto samples = age_n_.exchange(0), age_us = age_us_.exchange(0);
+                if (samples)
+                    LOGI(kTag, "game frame start to display: %.2f ms average (%llu frames)",
+                         age_us / (1000.0 * samples), (unsigned long long)samples);
+                const auto advances = advance_n_.exchange(0), delays = delay_n_.exchange(0),
+                           suppressed = suppressed_n_.exchange(0);
+                if (advances || delays || suppressed)
+                    LOGI(kTag, "mailbox corrections: %llu earlier, %llu later, %llu suppressed during cooldown",
+                         (unsigned long long)advances, (unsigned long long)delays, (unsigned long long)suppressed);
                 std::string causes;
                 for (int c = 0; c < 5; c++)
                     if (const uint64_t v = cause_n_[c].exchange(0)) causes += (causes.empty() ? "" : ", ") + std::to_string(v) + " " + kPartNames[c];
