@@ -6193,12 +6193,8 @@ private:
         // early clear was never a pass load again, even when it could have been.
         if (why == 0) img.clear_early = rendering_;
         if (rendering_) clears_breaking_++;
-        {
-            char k[48];
-            snprintf(k, sizeof(k), "%ux%u fmt %d %s", img.width, img.height, img.nvn_format,
-                     why ? "early" : rendering_ ? "ended a pass" : "no pass open");
-            separate_clears_[k]++;
-        }
+        const auto reason = why ? ClearReason::Early : rendering_ ? ClearReason::EndedPass : ClearReason::NoPass;
+        ++separate_clears_[{uint32_t(img.width), uint32_t(img.height), img.nvn_format, reason}];
         EndRendering();
         const VkImageLayout dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         if (img.layout != dst) {
@@ -6242,7 +6238,9 @@ private:
         }
         early_clears_.clear();
     }
-    std::map<std::string, uint64_t> separate_clears_;  // clears not done as a pass load, by image and why (log)
+    // Count numeric keys per event. Format each distinct label only when reporting.
+    enum class ClearReason { Early, EndedPass, NoPass };
+    std::map<std::tuple<uint32_t, uint32_t, int, ClearReason>, uint64_t> separate_clears_;
     uint64_t clears_deferred_ = 0, clears_flushed_ = 0, clears_in_pass_ = 0, pass_barriers_ = 0, lrz_touches_ = 0,
              shader_depth_draws_ = 0;
     // The render pass currently open: its colour images (and subresources) and depth image.
@@ -7964,10 +7962,8 @@ private:
                 }
                 if (img->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || img->clear_pending) {
                     if (rendering_) {
-                        char k[96];
-                        snprintf(k, sizeof(k), "fmt %d %dx%d from layout %d%s", img->nvn_format, img->width,
-                                 img->height, int(img->layout), img == depth ? " (depth target)" : "");
-                        sampled_breaks_[k]++;
+                        ++sampled_breaks_[{img->nvn_format, int(img->width), int(img->height),
+                                           int(img->layout), img == depth}];
                     }
                     EndRendering();
                     Transition(*img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -10430,9 +10426,10 @@ private:
             uint64_t added = 0, removed = 0, evicted = 0;
             TakeGuestRangeStats(&slow, &outside, &pools, &blocks, &added, &removed, &evicted);
             LOGI(kTag, "game memory checks (last 10 s): %llu not answered by the per-thread cache, %llu of them outside "
-                 "every memory pool, %llu replaced another pool's entry (%zu pools: %llu created, %llu destroyed)",
+                 "every memory pool, %llu replaced another pool's entry (%zu pools: %llu created, %llu destroyed), "
+                 "%llu victim cache hits",
                  (unsigned long long)slow, (unsigned long long)outside, (unsigned long long)evicted, pools,
-                 (unsigned long long)added, (unsigned long long)removed);
+                 (unsigned long long)added, (unsigned long long)removed, (unsigned long long)TakeGuestRangeVictimHits());
             uint64_t kept = 0, dropped = 0;
             TakeGuestRangeKeepStats(&kept, &dropped);
             if (kept || dropped)
@@ -10514,7 +10511,13 @@ private:
         }
         if (!sampled_breaks_.empty()) {
             std::vector<std::pair<uint64_t, std::string>> v;
-            for (auto& [k, n] : sampled_breaks_) v.push_back({n, k});
+            for (const auto& [key, n] : sampled_breaks_) {
+                const auto& [fmt, w, h, layout, depth] = key;
+                char k[96];
+                snprintf(k, sizeof(k), "fmt %d %dx%d from layout %d%s", fmt, w, h, layout,
+                         depth ? " (depth target)" : "");
+                v.push_back({n, k});
+            }
             std::sort(v.rbegin(), v.rend());
             std::string top;
             for (size_t i = 0; i < v.size() && i < 8; i++) top += " [" + v[i].second + "]: " + std::to_string(v[i].first) + ";";
@@ -10655,7 +10658,13 @@ private:
         clears_early_ = clears_breaking_ = 0;
         if (!separate_clears_.empty()) {
             std::vector<std::pair<uint64_t, std::string>> v;
-            for (auto& [k, n] : separate_clears_) v.push_back({n, k});
+            for (const auto& [key, n] : separate_clears_) {
+                const auto& [w, h, fmt, reason] = key;
+                char k[48];
+                snprintf(k, sizeof(k), "%ux%u fmt %d %s", w, h, fmt, reason == ClearReason::Early ? "early" :
+                         reason == ClearReason::EndedPass ? "ended a pass" : "no pass open");
+                v.push_back({n, k});
+            }
             std::sort(v.rbegin(), v.rend());
             std::string top;
             for (size_t i = 0; i < v.size() && i < 8; i++) top += " " + v[i].second + ": " + std::to_string(v[i].first) + ";";
@@ -12758,7 +12767,7 @@ private:
     uint32_t ts_count_ = 0, ts_pass_[kMaxTimestamps] = {};
     uint64_t render_passes_ = 0, barriers_ = 0;
     std::map<int, uint64_t> pass_breaks_;
-    std::map<std::string, uint64_t> sampled_breaks_;
+    std::map<std::tuple<int, int, int, int, bool>, uint64_t> sampled_breaks_;
     std::vector<uint32_t> query_pass_;
     uint64_t ubo_desc_draw_ = ~0ull;
     int world_draws_logged_ = 0;

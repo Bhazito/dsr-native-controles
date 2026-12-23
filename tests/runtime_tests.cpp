@@ -1002,6 +1002,33 @@ struct BitWriter {
 static int Interp(int a, int c, int w) { return (a * (64 - w) + c * w + 32) >> 6; }
 // The row-copy BcDecode against the earlier texel-by-texel one: random blocks of every kind, sizes with and without
 // edge blocks.
+static void TestGuestRangeCollisions() {
+    using namespace dsr::hle::nvn;
+    // Two disjoint pools on the same page always share a primary cache slot.
+    alignas(4096) static uint8_t storage[4096];
+    static uint8_t builders[2][64], pools[2][256];
+    for (int i = 0; i < 2; ++i) {
+        Nvn<void (*)(void*)>("nvnMemoryPoolBuilderSetDefaults")(builders[i]);
+        Nvn<void (*)(void*, void*, size_t)>("nvnMemoryPoolBuilderSetStorage")(builders[i], storage + i * 2048, 1024);
+        CHECK(Nvn<bool (*)(void*, const void*)>("nvnMemoryPoolInitialize")(pools[i], builders[i]));
+    }
+    const uint64_t a = uintptr_t(storage), b = a + 2048;
+    CHECK(GuestRangeValid(a, 64));
+    CHECK(GuestRangeValid(b, 64));
+    TakeGuestRangeVictimHits();
+    for (int i = 0; i < 1000; ++i) CHECK(GuestRangeValid((i & 1) ? b : a, 1024));
+    CHECK(TakeGuestRangeVictimHits() == 1000);
+    CHECK(!GuestRangeValid(a + 1023, 2));
+    CHECK(!GuestRangeValid(a + 1500, 1));
+    CHECK(!GuestRangeValid(a, SIZE_MAX));
+    auto finalize = Nvn<void (*)(void*)>("nvnMemoryPoolFinalize");
+    finalize(pools[0]);  // a is the victim
+    CHECK(!GuestRangeValid(a, 64));
+    CHECK(GuestRangeValid(b, 64));
+    finalize(pools[1]);
+    CHECK(!GuestRangeValid(b, 64));
+}
+
 // Game memory checks after pools are destroyed: only the destroyed memory stops being valid, whether the thread's
 // cache entries are carried over or the pool list is rebuilt (more removals than are kept pending).
 static void TestGuestRangeAfterDestroy() {
@@ -1693,6 +1720,7 @@ int main() {
         {"astc_block_sizes", TestAstcBlockSizes},
         {"bc7_bc6h", TestBc7Bc6h},
         {"guest_range_after_destroy", TestGuestRangeAfterDestroy},
+        {"guest_range_collisions", TestGuestRangeCollisions},
         {"bc_decode_rows", TestBcDecodeRows},
         {"tex_disk_cache", TestTexDiskCache},
         {"cheats", TestCheats},
