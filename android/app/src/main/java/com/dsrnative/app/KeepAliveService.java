@@ -107,6 +107,7 @@ public class KeepAliveService extends Service {
     @Override
     public void onTaskRemoved(Intent rootIntent) {
         super.onTaskRemoved(rootIntent);
+        if (!((android.os.PowerManager) getSystemService(Context.POWER_SERVICE)).isInteractive()) return;
         stopSelf();
         Process.killProcess(Process.myPid());
     }
