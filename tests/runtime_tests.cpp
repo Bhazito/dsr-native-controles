@@ -20,6 +20,7 @@
 #include "hle/nvn/backend.h"
 #include "hle/nvn/draw_bindings.h"
 #include "hle/nvn/mailbox_feedback.h"
+#include "platform/android/pause_state.h"
 #include "hle/nvn/state.h"
 #include "hle/nvn/layout.h"
 #include "hle/nvn/shader/translator.h"
@@ -1059,6 +1060,27 @@ static void TestFlatMapSweep() {
     CHECK(m.size() == 1 && m.Find(1) && *m.Find(1) == 10);
 }
 
+static void TestAndroidPauseReasons() {
+    using State = dsr::android::PauseState;
+    using R = State::Reason;
+    State state;
+    CHECK(state.Set(R::Menu, false));
+    CHECK(!state.Set(R::Background, false));
+    CHECK(state.Set(R::Menu, true));
+    CHECK(state.Set(R::Background, true));  // PAUSE
+    CHECK(state.Set(R::Background, true));  // STOP
+    CHECK(state.Set(R::Menu, false));       // delayed settings dismissal
+    CHECK(state.Set(R::ScreenOff, true));
+    CHECK(state.Set(R::Background, false));
+    CHECK(!state.Set(R::ScreenOff, false));
+    CHECK(state.Set(R::ScreenOff, true));   // sleep without activity pause
+    CHECK(state.Set(R::Menu, true));
+    CHECK(state.Set(R::ScreenOff, false));
+    CHECK(state.Set(R::Background, true));
+    CHECK(state.Set(R::Background, false));
+    CHECK(!state.Set(R::Menu, false));
+}
+
 static void TestMailboxPredictive() {
     using dsr::hle::nvn::MailboxFeedback;
     MailboxFeedback f;
@@ -1838,6 +1860,7 @@ int main() {
         {"guest_range_collisions", TestGuestRangeCollisions},
         {"mailbox_feedback", TestMailboxFeedback},
         {"mailbox_predictive", TestMailboxPredictive},
+        {"android_pause_reasons", TestAndroidPauseReasons},
         {"bc_decode_rows", TestBcDecodeRows},
         {"tex_disk_cache", TestTexDiskCache},
         {"cheats", TestCheats},
