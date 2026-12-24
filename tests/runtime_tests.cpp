@@ -43,6 +43,7 @@ static int g_failures = 0;
 #include "hle/nvn/bc_decode.h"
 #include "hle/nvn/tex_disk_cache.h"
 #include "runtime/cheat_vm.h"
+#include "runtime/hud_markers.h"
 
 #define CHECK(cond)                                                              \
     do {                                                                         \
@@ -1062,6 +1063,28 @@ static void TestFlatMapSweep() {
     CHECK(m.size() == 1 && m.Find(1) && *m.Find(1) == 10);
 }
 
+static void TestHudMarkers() {
+    CHECK(dsr::HudSiteBuilds().size() == 3);
+    for (const auto& build : dsr::HudSiteBuilds())
+        for (const auto& s : build.sites)
+            for (int width : {512, 960, 1280, 1600, 1680, 1920}) {
+                uint32_t to[3];
+                s.Patched(width, to);
+                const uint32_t r = s.from[0] & 31;
+                // The sites load one register, used by all three instructions, in order.
+                CHECK((s.from[1] & 31) == r && (s.from[1] >> 5 & 31) == r && (s.from[2] >> 5 & 31) == r);
+                CHECK(s.at[0] < s.at[1] && s.at[1] < s.at[2]);
+                CHECK((to[0] & 0xFFE0001F) == (0x52A00000 | r) && (to[1] & 0xFFE0001F) == (0x72800000 | r));
+                const uint32_t bits = (to[0] >> 5 & 0xFFFF) << 16 | (to[1] >> 5 & 0xFFFF);
+                float value;
+                memcpy(&value, &bits, 4);
+                CHECK(value == (s.kind == dsr::HudSite::LimitX ? 1280.0f
+                                : s.kind == dsr::HudSite::LimitY ? 720.0f : width * 0.5625f));
+                CHECK((to[2] & 0x3FF) == (r << 5 | (s.from[2] & 31)));
+                CHECK((to[2] >> 10) == ((s.from[2] >> 24) == 0x0D ? 0x4E0C1C00u >> 10 : 0x1E270000u >> 10));
+            }
+}
+
 static void TestDepthPass() {
     using dsr::hle::nvn::DepthPass;
     DepthPass images[5];
@@ -1908,6 +1931,7 @@ int main() {
         {"android_pause_reasons", TestAndroidPauseReasons},
         {"geometry_spill", TestGeometrySpill},
         {"depth_pass", TestDepthPass},
+        {"hud_markers", TestHudMarkers},
         {"bc_decode_rows", TestBcDecodeRows},
         {"tex_disk_cache", TestTexDiskCache},
         {"cheats", TestCheats},
