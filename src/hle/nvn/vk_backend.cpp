@@ -3816,8 +3816,14 @@ private:
         void* w = dsr::video::GetNativeWindow();
         if (w != window_) {
             if (window_) LOGI(kTag, "window changed (%p -> %p)", window_, w);
+            // The recorder may still be acquiring or presenting with the old swapchain.
+            Drain();
             DestroySwapchain(true);
+            // A reference is held while the surface uses the window: Android drops its own at TERM_WINDOW, and the
+            // held (paused) render thread only gets here after the app is back (SIGSEGV on returning otherwise).
+            if (window_) ANativeWindow_release(static_cast<ANativeWindow*>(window_));
             window_ = w;
+            if (window_) ANativeWindow_acquire(static_cast<ANativeWindow*>(window_));
         }
         if (!window_) return false;
         if (!surface_) {
