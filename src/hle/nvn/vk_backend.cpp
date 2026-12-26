@@ -1771,6 +1771,16 @@ public:
         capture_items_.clear();
     }
 
+    // Render thread: Android is taking the window away (the glue thread waits in TERM_WINDOW). The swapchain and
+    // surface go now, while the window is still valid; the next Present makes new ones for the new window.
+    void ReleaseSurface() override {
+        if (!window_ || dsr::video::GetNativeWindow() == window_) return;
+        Drain();
+        DestroySwapchain(true);
+        ANativeWindow_release(static_cast<ANativeWindow*>(window_));
+        window_ = nullptr;
+        LOGI(kTag, "surface released before the window went away");
+    }
     void Present(const TexRef& tex) override {
         std::lock_guard<std::mutex> lk(m_);
         if (Lost() || !EnsureDevice()) return;
@@ -3963,10 +3973,21 @@ private:
             if (window_) LOGI(kTag, "window changed (%p -> %p)", window_, w);
             // The recorder may still be acquiring or presenting with the old swapchain.
             Drain();
-            DestroySwapchain(true);
-            // A reference is held while the surface uses the window: Android drops its own at TERM_WINDOW, and the
-            // held (paused) render thread only gets here after the app is back (SIGSEGV on returning otherwise).
-            if (window_) ANativeWindow_release(static_cast<ANativeWindow*>(window_));
+            if (is_mali_ && surface_) {
+                // Only if ReleaseSurface did not run in time. Mali crashes destroying these once the window is
+                // gone, so they are left behind (with the window reference).
+                if (device_) vkDeviceWaitIdle(device_);
+                TouchReleaseSwapchain();
+                swapchain_ = VK_NULL_HANDLE;
+                surface_ = VK_NULL_HANDLE;
+                sc_images_.clear();
+                last_shown_ns_ = 0;
+                last_fed_id_ = 0;
+                LOGI(kTag, "Mali: old swapchain and surface left behind");
+            } else {
+                DestroySwapchain(true);
+                if (window_) ANativeWindow_release(static_cast<ANativeWindow*>(window_));
+            }
             window_ = w;
             if (window_) ANativeWindow_acquire(static_cast<ANativeWindow*>(window_));
         }
@@ -13206,6 +13227,7 @@ public:
     const char* Name() const override { return "vulkan"; }
     void Execute(const CmdList& cmds) override { Current()->Execute(cmds); }
     void Present(const TexRef& texture) override { Current()->Present(texture); }
+    void ReleaseSurface() override { static_cast<Backend*>(Current())->ReleaseSurface(); }
     void NoteGamePresent(int64_t fs, int64_t gp, int64_t slot) override {
         static_cast<Backend*>(Current())->NoteGamePresent(fs, gp, slot);
     }

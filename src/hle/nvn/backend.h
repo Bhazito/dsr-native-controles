@@ -174,6 +174,8 @@ public:
     virtual void Execute(const CmdList& cmds) = 0;
     // Show the window texture (null ref: nothing rendered yet).
     virtual void Present(const TexRef& texture) = 0;
+    // On the render thread, when the platform's window is about to go away.
+    virtual void ReleaseSurface() {}
     // Before Present, on the render thread: when the game's frame started and when it presented (steady ns), for
     // the late-frame diagnostics.
     // frame_slot_ns: the display refresh the frame limiter paced the frame on (0: not on the grid), read on the game

@@ -31,6 +31,7 @@
 #include <iterator>
 #include <atomic>
 #include <functional>
+#include <future>
 #include <cerrno>
 #include <cstring>
 #include <vector>
@@ -646,6 +647,22 @@ void UpdatePause(PauseReason reason, bool held) {
 }
 void JNICALL ScreenOff(JNIEnv*, jclass, jboolean off) {
     UpdatePause(PauseReason::ScreenOff, off != JNI_FALSE);
+}
+jboolean JNICALL WaitingContinue(JNIEnv*, jclass) {
+    std::lock_guard<std::mutex> lk(g_hold_mutex);
+    return g_holds.wait_continue ? JNI_TRUE : JNI_FALSE;
+}
+void JNICALL ContinueGame(JNIEnv*, jclass) { UpdatePause(PauseReason::Continue, false); }
+// Waits (at most 1.5 s, never an ANR) for the render thread to let go of the window that is going away.
+void ReleaseSurfaceNow() {
+    auto done = std::make_shared<std::promise<void>>();
+    std::future<void> f = done->get_future();
+    dsr::hle::nvn::GpuEnqueue([done] {
+        dsr::hle::nvn::GetBackend().ReleaseSurface();
+        done->set_value();
+    });
+    if (f.wait_for(std::chrono::milliseconds(1500)) != std::future_status::ready)
+        LOGW(kTag, "surface not released in time");
 }
 // Set by a swipe in from the left edge (no touch controls) or the Back key: MenuWatcher opens the menu.
 std::atomic<bool> g_menu_request{false};
@@ -1853,6 +1870,9 @@ void StartSettingsMenu(android_app* app, const std::string& base, const dsr::Run
          reinterpret_cast<void*>(&MenuApply)},
         {const_cast<char*>("nativeMenuOpen"), const_cast<char*>("(Z)V"), reinterpret_cast<void*>(&MenuOpen)},
         {const_cast<char*>("nativeScreenOff"), const_cast<char*>("(Z)V"), reinterpret_cast<void*>(&ScreenOff)},
+        {const_cast<char*>("nativeWaitingContinue"), const_cast<char*>("()Z"),
+         reinterpret_cast<void*>(&WaitingContinue)},
+        {const_cast<char*>("nativeContinue"), const_cast<char*>("()V"), reinterpret_cast<void*>(&ContinueGame)},
         {const_cast<char*>("nativeFrames"), const_cast<char*>("()J"), reinterpret_cast<void*>(&MenuFrames)},
         {const_cast<char*>("nativeFrameGraph"), const_cast<char*>("(I[F)I"), reinterpret_cast<void*>(&MenuFrameGraph)},
         {const_cast<char*>("nativeGpuHasBc"), const_cast<char*>("()I"), reinterpret_cast<void*>(&MenuGpuHasBc)},
@@ -2584,6 +2604,9 @@ void OnCmd(android_app* app, int32_t cmd) {
             if (app->window) StartGame(app);  // back from the storage access screen
             break;
         case APP_CMD_STOP:
+            if (g_game_started) UpdatePause(PauseReason::Continue, true);
+            UpdatePause(PauseReason::Background, true);
+            break;
         case APP_CMD_DESTROY:
             UpdatePause(PauseReason::Background, true);
             break;
@@ -2601,6 +2624,7 @@ void OnCmd(android_app* app, int32_t cmd) {
         case APP_CMD_TERM_WINDOW:
             LOGI(kTag, "window lost");
             dsr::video::SetNativeWindow(nullptr);
+            if (g_game_started) ReleaseSurfaceNow();
             break;
         default:
             break;

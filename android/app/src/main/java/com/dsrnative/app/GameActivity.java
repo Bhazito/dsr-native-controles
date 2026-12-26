@@ -714,8 +714,30 @@ public class GameActivity extends NativeActivity {
         super.onStop();
     }
 
+    private AlertDialog mContinueDialog;
+
+    /** Back from the background or a screen off: the game stays held until the player taps Continue. */
+    private void showContinueIfHeld() {
+        try {
+            if (!SettingsMenu.nativeWaitingContinue()) return;
+        } catch (UnsatisfiedLinkError e) {
+            return;  // the game has not started yet
+        }
+        if (mContinueDialog != null && mContinueDialog.isShowing()) return;
+        mContinueDialog = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Juego en pausa")
+                .setPositiveButton("Continuar", (d, which) -> {
+                    SettingsMenu.nativeContinue();
+                    hideSystemBars();
+                })
+                .setCancelable(false)
+                .create();
+        mContinueDialog.show();
+    }
+
     @Override
     protected void onDestroy() {
+        if (mContinueDialog != null) mContinueDialog.dismiss();
         if (watchingScreen) {
             watchingScreen = false;
             unregisterReceiver(screenReceiver);
@@ -734,6 +756,7 @@ public class GameActivity extends NativeActivity {
     protected void onResume() {
         if (watchingScreen) syncScreenState();
         super.onResume();
+        showContinueIfHeld();
         // Back from the "All files access" settings screen: on, the game starts; still off, asked again.
         if (mAsked && mPausedSinceAsk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             mAsked = false;

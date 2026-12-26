@@ -66,6 +66,8 @@ public final class SettingsMenu {
     /** Applies a setting now if it can be; false = at the next start. */
     static native boolean nativeApply(String key, String value);
     /** The menu opened (true) or closed: the game is held while it shows. */
+    static native boolean nativeWaitingContinue();
+    static native void nativeContinue();
     static native void nativeMenuOpen(boolean open);
     static native void nativeScreenOff(boolean off);
     /** Frames shown on screen so far (the FPS counter). */
