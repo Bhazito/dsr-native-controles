@@ -16,6 +16,9 @@ void SetLogLevel(LogLevel lvl);
 bool OpenLogFile(const char* path);
 // Same, but with a file descriptor that is already open for writing (takes ownership).
 void SetLogFileFd(int fd);
+// Keeps log lines in memory until OpenLogFile / SetLogFileFd (the log's folder is not known yet), then writes them
+// there first (at most 2 MB are kept).
+void StartLogBuffer();
 // File descriptor of the log file, or -1 (used by the crash handler, which must not allocate).
 int LogFileFd();
 

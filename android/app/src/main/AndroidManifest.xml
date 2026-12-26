@@ -12,6 +12,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Settings > Updates: the latest release is looked up on GitHub (can be turned off), and Download installs its
+         APK through Android's installer (the player confirms it). -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <uses-feature android:glEsVersion="0x00030002" android:required="true" />
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="false" />
@@ -49,6 +53,13 @@
         <provider
             android:name=".LogShare$Provider"
             android:authorities="com.dsrnative.app.logs"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <!-- Settings > Updates > Download: the downloaded APK, served read-only to Android's installer. -->
+        <provider
+            android:name=".UpdateCheck$Provider"
+            android:authorities="com.dsrnative.app.update"
             android:exported="false"
             android:grantUriPermissions="true" />
 

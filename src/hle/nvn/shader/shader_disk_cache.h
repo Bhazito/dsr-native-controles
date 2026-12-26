@@ -3,8 +3,9 @@
 // 13-22 ms frames whenever new effects came into view, Thor 16:27 log).
 //
 // One file in the cache folder, entries appended as shaders are translated: the key (the game shader's code hash
-// and the translation options), the ShaderInfo and the SPIR-V. The header names the build that wrote it and the
-// pvr_safe flag (both change the SPIR-V): a file from another build or setting is started over. Opening reads
+// and the translation options), the ShaderInfo and the SPIR-V. The header names the translator version that wrote it
+// (DSR_TRANSLATOR_ID, a hash of the translator's sources) and the pvr_safe flag (both change the SPIR-V): a file from
+// another translator or setting is started over. Opening reads
 // only the entries' keys and offsets; an entry is read when its shader is needed (pread, checksummed). A torn
 // last entry (the app killed mid-write) is cut off. Shared by every renderer of the process (a GPU recovery makes
 // a new one), thread-safe.

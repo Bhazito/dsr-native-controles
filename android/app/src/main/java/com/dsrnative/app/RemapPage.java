@@ -43,7 +43,33 @@ final class RemapPage {
         new RemapPage.Page(a, pads.get(0)).open();
     }
 
-    private static final class Page {
+    /**
+     * The same page inside the settings menu (sidebar style): its rows go into `into`; key and motion events reach
+     * it through onKey / onMotion while a row waits. Null when no controller is connected (a note is added instead).
+     */
+    static Page embed(Activity a, LinearLayout into, int text, int dim, int accent,
+            java.util.function.Supplier<android.graphics.drawable.Drawable> rowBg) {
+        List<InputDevice> pads = Controllers.connected();
+        if (pads.isEmpty()) {
+            TextView n = new TextView(a);
+            n.setText(Strings.t("remap_none_embedded"));
+            n.setTextSize(15);
+            n.setTextColor(dim);
+            int pad = Math.round(16 * a.getResources().getDisplayMetrics().density);
+            n.setPadding(pad, pad, pad, pad);
+            into.addView(n);
+            return null;
+        }
+        Page p = new Page(a, pads.get(0));
+        p.mText = text;
+        p.mDim = dim;
+        p.mAccent = accent;
+        p.mRowBg = rowBg;
+        p.buildInto(into);
+        return p;
+    }
+
+    static final class Page {
         final Activity mA;
         final InputDevice mDev;
         final Map<String, String> mMap;
@@ -52,6 +78,8 @@ final class RemapPage {
         TextView mPrompt;
         String mWaiting;  // the target being captured, or null
         float[] mRest;    // axis values when the capture started (index = axis id)
+        int mText = TEXT, mDim = DIM, mAccent = ACCENT;
+        java.util.function.Supplier<android.graphics.drawable.Drawable> mRowBg;  // embedded: native list rows
 
         Page(Activity a, InputDevice d) {
             mA = a;
@@ -117,7 +145,7 @@ final class RemapPage {
             mDialog.setContentView(root);
             // While a row waits: the next controller button, trigger or stick push is its new source. Otherwise the
             // controller moves through the page as usual (and B / Back closes it).
-            mDialog.setOnKeyListener((dlg, code, ev) -> {
+            mDialog.setOnKeyListener((dlg, code, ev) -> {  // (dialog only; embedded: onKey)
                 if (mWaiting == null || !fromDevice(ev.getDeviceId())) return false;
                 if (ev.getAction() != KeyEvent.ACTION_UP) return true;
                 if (code == KeyEvent.KEYCODE_BACK && (ev.getSource() & InputDevice.SOURCE_GAMEPAD) != InputDevice.SOURCE_GAMEPAD) {
@@ -134,6 +162,53 @@ final class RemapPage {
         }
 
         boolean fromDevice(int id) { return id == mDev.getId(); }
+
+        /** Embedded: the controller's name, the prompt, the rows and Reset into `into`. */
+        void buildInto(LinearLayout into) {
+            String name = mDev.getName() == null ? "" : mDev.getName();
+            TextView who = text(Strings.t("remap_for", name), 14, mDim, false);
+            who.setPadding(dp(16), dp(8), dp(16), 0);
+            into.addView(who);
+            mPrompt = text(Strings.t("remap_hint"), 14, mAccent, false);
+            mPrompt.setPadding(dp(16), dp(6), dp(16), dp(8));
+            // Takes the focus while a row waits, so the controller's sticks and triggers reach onMotion.
+            mPrompt.setFocusable(true);
+            mPrompt.setFocusableInTouchMode(true);
+            mPrompt.setOnGenericMotionListener((v, ev) -> onMotion(ev));
+            into.addView(mPrompt);
+            mList = new LinearLayout(mA);
+            mList.setOrientation(LinearLayout.VERTICAL);
+            into.addView(mList);
+            TextView reset = text(Strings.t("remap_reset"), 16, mText, false);
+            reset.setPadding(dp(16), dp(16), dp(16), dp(16));
+            reset.setFocusable(true);
+            reset.setClickable(true);
+            if (mRowBg != null) reset.setBackground(mRowBg.get());
+            reset.setOnClickListener(v -> {
+                mMap.clear();
+                mWaiting = null;
+                save();
+                mPrompt.setText(Strings.t("remap_reset_done"));
+                fill();
+            });
+            into.addView(reset);
+            fill();
+        }
+
+        /** Embedded: a key while a row waits (true: taken). */
+        boolean onKey(int code, KeyEvent ev) {
+            if (mWaiting == null) return false;
+            if (code == KeyEvent.KEYCODE_BACK && !fromDevice(ev.getDeviceId())) {  // the phone's Back: stop waiting
+                if (ev.getAction() == KeyEvent.ACTION_UP) cancel();
+                return true;
+            }
+            if (!fromDevice(ev.getDeviceId())) return false;
+            if (ev.getAction() != KeyEvent.ACTION_UP) return true;
+            assign("k" + code, KeyEvent.keyCodeToString(code).replace("KEYCODE_", ""));
+            return true;
+        }
+
+        boolean waiting() { return mWaiting != null; }
 
         TextView button(String s) {
             TextView t = text(s, 15, TEXT, true);
@@ -152,17 +227,24 @@ final class RemapPage {
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER_VERTICAL);
                 row.setPadding(dp(14), dp(10), dp(14), dp(10));
-                row.setBackground(rounded(t[0].equals(mWaiting) ? 0xFF4A4030 : CARD));
+                if (mRowBg != null) {  // embedded: a native list row; the waiting one tinted
+                    row.setPadding(dp(16), dp(16), dp(16), dp(16));
+                    row.setBackground(t[0].equals(mWaiting) ? rounded(0x33FFFFFF) : mRowBg.get());
+                } else {
+                    row.setBackground(rounded(t[0].equals(mWaiting) ? 0xFF4A4030 : CARD));
+                }
                 row.setFocusable(true);
                 row.setClickable(true);
-                String label = t[1] == null ? Strings.t("remap_rstick") : Strings.t("remap_button", t[1]);
-                row.addView(text(label, 15, TEXT, true), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+                String label = t[1] == null ? Strings.t("remap_rstick") : t[1];
+                row.addView(text(label, mRowBg != null ? 17 : 15, mText, mRowBg == null),
+                        new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
                 String src = mMap.get(t[0]);
-                row.addView(text(src == null ? Strings.t("remap_default") : describe(src), 14, src == null ? DIM : ACCENT, false));
+                row.addView(text(src == null ? Strings.t("remap_default") : describe(src), 15,
+                        src == null ? mDim : mAccent, false));
                 row.setOnClickListener(v -> start(t[0], label));
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT);
-                lp.topMargin = dp(6);
+                lp.topMargin = mRowBg != null ? 0 : dp(6);
                 mList.addView(row, lp);
             }
         }
@@ -190,7 +272,8 @@ final class RemapPage {
             mRest = null;
             mPrompt.setText("RSTICK".equals(target) ? Strings.t("remap_wait_stick") : Strings.t("remap_wait", label));
             fill();
-            mList.getRootView().requestFocus();
+            if (mDialog == null) mPrompt.requestFocus();
+            else mList.getRootView().requestFocus();
         }
 
         void cancel() {

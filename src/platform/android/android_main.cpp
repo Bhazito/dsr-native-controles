@@ -1,7 +1,8 @@
 // Android entry point (NativeActivity + native_app_glue).
 //
-// Files: everything lives in Download/DSRNative on the phone's shared storage (needs "All files access", asked
-// for on first launch; refused -> the app's private folder Android/data/com.dsrnative.app/files instead):
+// Files: everything lives in the app folder the player chose (AppFolder.java, issue #164): Download/DSRNative as
+// before, the system folder Android/data/com.dsrnative.app/files, or a folder of their own (needs "All files
+// access", asked for on first launch; refused -> the system folder):
 //   game/          the extracted game (the folder containing exefs/, dvdbnd0.bdt, ...); if it is not there, the
 //                  player picks a folder (system file picker), remembered as `game_dir` in settings.txt
 //   save/ cache/   save data, GPU pipeline cache
@@ -14,6 +15,7 @@
 #include <android_native_app_glue.h>
 #include <spawn.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <strings.h>
 #include <sys/stat.h>
@@ -28,6 +30,7 @@
 #include <algorithm>
 #include <iterator>
 #include <atomic>
+#include <functional>
 #include <cerrno>
 #include <cstring>
 #include <vector>
@@ -50,7 +53,10 @@
 #include "hle/nvn/backend.h"
 #include "hle/nvn/hud_layout.h"
 #include "hle/video.h"
+#include "runtime/area.h"
+#include "platform/android/pause_state.h"
 #include "runtime/builtin_cheats.h"
+#include "runtime/hud_hide.h"
 #include "runtime/runtime.h"
 #include "runtime/cheats.h"
 
@@ -205,6 +211,41 @@ void StartLogcatMirror(int fd) {
 }
 
 android_app* g_app_for_files = nullptr;
+// The folder logs/ is in when it is not Download/DSRNative (plain files there instead of MediaStore), and the
+// run log's name while it waits for the app folder to be chosen (lines kept in memory meanwhile).
+std::string g_log_dir;
+std::string g_log_pending_name;
+constexpr const char* kDownloadsDir = "/storage/emulated/0/Download/DSRNative";
+
+// GameActivity.appDir(): the app folder, or "" while the player chooses it (or its files are being moved).
+std::string JString(JNIEnv* env, jstring js);
+std::string AppDirFromJava(android_app* app) {
+    JavaVM* vm = app->activity->vm;
+    JNIEnv* env = nullptr;
+    bool attached_here = false;
+    if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK || !env) {
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return "";
+        attached_here = true;
+    }
+    std::string dir;
+    jclass cls = env->GetObjectClass(app->activity->clazz);
+    jmethodID m = cls ? env->GetStaticMethodID(cls, "appDir", "()Ljava/lang/String;") : nullptr;
+    if (m && !env->ExceptionCheck()) {
+        jstring js = static_cast<jstring>(env->CallStaticObjectMethod(cls, m));
+        if (!env->ExceptionCheck() && js) dir = JString(env, js);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (cls) env->DeleteLocalRef(cls);
+    if (attached_here) vm->DetachCurrentThread();
+    while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    return dir;
+}
+
+// A file in g_log_dir (frame captures, shader dumps, the logcat mirror): a writable fd, or -1.
+int CreateInLogDir(const char* name) {
+    MakeDirs(g_log_dir);
+    return open((g_log_dir + "/" + name).c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+}
 
 // The current activity (global ref), for threads that outlive one: Android can destroy the activity and create a
 // new one while the game keeps running, and the old android_app (and its activity) are gone then. Null between
@@ -330,6 +371,11 @@ int ReportAchievementImpl(int index) {
 int CreateUserFileImpl(const char* name, const char* mime_type) {
     if (!g_app_for_files) return -1;
     std::string why;
+    if (!g_log_dir.empty()) {
+        const int fd = CreateInLogDir(name);
+        if (fd < 0) LOGW(kTag, "could not create %s/%s: %s", g_log_dir.c_str(), name, strerror(errno));
+        return fd;
+    }
     int fd = CreateDownloadViaMediaStore(g_app_for_files, name, &why, mime_type);
     if (fd < 0) LOGW(kTag, "could not create %s: %s", name, why.c_str());
     return fd;
@@ -382,6 +428,16 @@ void ApplyLogMode(android_app* app, const dsr::RuntimeConfig& cfg, const std::st
         } else {
             LOGW(kTag, "logcat file not created: %s", why.c_str());
         }
+    } else if (!g_log_dir.empty()) {
+        char logcat_name[80];
+        strftime(logcat_name, sizeof(logcat_name), "dsr_%Y%m%d_%H%M%S_logcat.txt", &g_log_time);
+        const int lfd = CreateInLogDir(logcat_name);
+        if (lfd >= 0) {
+            LOGI(kTag, "logcat file: %s/%s", g_log_dir.c_str(), logcat_name);
+            StartLogcatMirror(lfd);
+        } else {
+            LOGW(kTag, "logcat file not created in %s: %s", g_log_dir.c_str(), strerror(errno));
+        }
     }
     if (cfg.detailed_logs) {
         LOGI(kTag, "detailed diagnostic files on: shader dump%s, all log files kept",
@@ -431,6 +487,28 @@ void SetupLogFile(android_app* app) {
     char name[64];
     strftime(name, sizeof(name), "dsr_%Y%m%d_%H%M%S.txt", &t);
 
+    // The run log goes into the app folder's logs/. Not chosen yet (first start of this version, or its files are
+    // being moved): the lines are kept until StartGame knows the folder (OpenPendingLog).
+    const std::string app_folder = AppDirFromJava(app);
+    if (app_folder.empty()) {
+        dsr::StartLogBuffer();
+        g_log_pending_name = name;
+        g_log_time = t;
+        return;
+    }
+    if (app_folder != kDownloadsDir) {
+        const std::string dir = app_folder + "/logs";
+        MakeDirs(dir);
+        if (dsr::OpenLogFile((dir + "/" + name).c_str())) {
+            g_log_dir = dir;
+            g_log_time = t;
+            g_log_via_media_store = false;
+            LOGI(kTag, "log file: %s/%s", dir.c_str(), name);
+            return;
+        }
+        LOGW(kTag, "log file not created in %s (%s): trying Download/DSRNative/logs", dir.c_str(), strerror(errno));
+    }
+    g_log_dir.clear();
     std::vector<std::string> failures;
     std::string why;
     int fd = CreateDownloadViaMediaStore(app, name, &why);
@@ -463,6 +541,35 @@ void SetupLogFile(android_app* app) {
     }
     for (const auto& f : failures) LOGW(kTag, "log location failed: %s", f.c_str());
     LOGW(kTag, "could not create a log file (logcat only)");
+}
+
+// The run log that waited for the app folder (SetupLogFile), now that StartGame knows it.
+void OpenPendingLog(android_app* app, const std::string& base) {
+    if (g_log_pending_name.empty()) return;
+    const std::string name = g_log_pending_name;
+    g_log_pending_name.clear();
+    if (base == kDownloadsDir) {
+        std::string why;
+        const int fd = CreateDownloadViaMediaStore(app, name.c_str(), &why);
+        if (fd >= 0) {
+            dsr::SetLogFileFd(fd);
+            g_log_dir.clear();
+            g_log_via_media_store = true;
+            LOGI(kTag, "log file: Download/DSRNative/logs/%s (via MediaStore)", name.c_str());
+            return;
+        }
+        LOGW(kTag, "log file not created through MediaStore: %s", why.c_str());
+    }
+    const std::string dir = base + "/logs";
+    MakeDirs(dir);
+    if (dsr::OpenLogFile((dir + "/" + name).c_str())) {
+        g_log_dir = dir;
+        g_log_via_media_store = false;
+        LOGI(kTag, "log file: %s/%s", dir.c_str(), name.c_str());
+    } else {
+        LOGW(kTag, "could not create the log file %s/%s: %s (logcat only)", dir.c_str(), name.c_str(), strerror(errno));
+        dsr::SetLogFileFd(-1);  // the kept lines are dropped
+    }
 }
 
 void LogDeviceInfo() {
@@ -526,6 +633,20 @@ std::atomic<bool> g_touch_visible{false};  // the on-screen controls show (set b
 std::atomic<uint64_t> g_pad_buttons{0};    // the controller's buttons (copy of g_pad.buttons, for other threads)
 std::atomic<uint64_t> g_touch_buttons{0};  // the on-screen buttons
 std::atomic<bool> g_menu_open{false};
+using PauseReason = dsr::android::PauseState::Reason;
+std::mutex g_hold_mutex;
+dsr::android::PauseState g_holds;
+void UpdatePause(PauseReason reason, bool held) {
+    std::lock_guard<std::mutex> lk(g_hold_mutex);
+    const bool pause = g_holds.Set(reason, held);
+    if (reason == PauseReason::Menu) g_menu_open = held;
+    if (g_game_started) dsr::platform::SetPaused(pause);
+    LOGI(kTag, "pause state: background=%d menu=%d screen_off=%d held=%d",
+         g_holds.background, g_holds.menu, g_holds.screen_off, pause);
+}
+void JNICALL ScreenOff(JNIEnv*, jclass, jboolean off) {
+    UpdatePause(PauseReason::ScreenOff, off != JNI_FALSE);
+}
 // Set by a swipe in from the left edge (no touch controls) or the Back key: MenuWatcher opens the menu.
 std::atomic<bool> g_menu_request{false};
 std::string g_custom_game_dir;  // settings.txt `game_dir`: a game folder the player picked
@@ -703,6 +824,8 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
             else if (!strcmp(key, "compositor_scaling")) cfg->compositor_scaling = v != 0;
             else if (!strcmp(key, "max_anisotropy")) cfg->max_anisotropy = v;
             else if (!strcmp(key, "geo_cache_mb")) cfg->geo_cache_mb = std::clamp(v, 32, 512);
+            else if (!strcmp(key, "geo_incremental")) cfg->geo_incremental = v != 0;
+            else if (!strcmp(key, "geo_spill")) cfg->geo_spill = v != 0;
             else if (!strcmp(key, "geo_watch")) cfg->geo_watch = v != 0;
             else if (!strcmp(key, "pipeline_preload")) cfg->pipeline_preload = v != 0;
             else if (!strcmp(key, "anisotropy")) cfg->anisotropy = v < 0 ? -1 : std::min(v, 16);
@@ -780,6 +903,10 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
                 g_button_icons = value;
             } else if (!strcmp(key, "mailbox_pacing")) {
                 cfg->mailbox_pacing = v != 0;
+            } else if (!strcmp(key, "mailbox_smoothing")) {
+                cfg->mailbox_smoothing = v != 0;
+            } else if (!strcmp(key, "mailbox_predictive")) {
+                cfg->mailbox_predictive = v != 0;
             } else if (!strcmp(key, "split_submit")) {
                 cfg->split_submit = std::clamp(v, 0, 2);
             } else if (!strcmp(key, "mailbox_margin")) {
@@ -962,9 +1089,6 @@ void LoadSettings(const std::string& path, dsr::RuntimeConfig* cfg) {
     if (cfg->profile) dsr::profiler::Enable();
 }
 
-// The app's folder for everything the player handles: game/, save/, cache/, settings.txt (logs, frame captures
-// and shader dumps go to logs/ inside it, through MediaStore).
-constexpr const char* kSharedDir = "/storage/emulated/0/Download/DSRNative";
 
 // GameActivity.storageAccess(): 0 = still waiting for the player's answer, 1 = granted, 2 = refused.
 int CallActivityStaticInt(android_app* app, const char* name, int fallback);
@@ -1535,16 +1659,15 @@ jboolean JNICALL MenuApply(JNIEnv* env, jclass, jstring jkey, jstring jvalue) {
 // The menu opened or closed: the game is held while it shows, and buttons held when it opened are let go (their
 // releases go to the menu).
 void JNICALL MenuOpen(JNIEnv*, jclass, jboolean open) {
-    g_menu_open = open != JNI_FALSE;
-    if (g_menu_open) {
+    UpdatePause(PauseReason::Menu, open != JNI_FALSE);
+    if (open) {
         g_pad.buttons = 0;
         g_pad_buttons = 0;
         dsr::input::SetPad(g_pad);
         g_touch_buttons = 0;
         dsr::input::SetTouch(0, 0, 0, 0, 0);
     }
-    if (g_game_started) dsr::platform::SetPaused(g_menu_open);
-    LOGI(kTag, "settings menu %s", g_menu_open ? "opened (game held)" : "closed");
+    LOGI(kTag, "settings menu %s", open ? "opened (game held)" : "closed");
 }
 
 // Frames shown so far, for the FPS counter (SettingsMenu polls it twice a second).
@@ -1558,6 +1681,58 @@ jint JNICALL MenuFrameGraph(JNIEnv* env, jclass, jint series, jfloatArray out) {
     if (n > 0) env->SetFloatArrayRegion(out, 0, n, buf);
     return n;
 }
+// Second screen (Companion.java): the player's numbers into `out` (hp, max hp, stamina, max stamina, souls, humanity,
+// Estus drinks, Estus level, form: 8 hollow / 0 human; then, if `out` has room, left weapon, right weapon, quick
+// item, its count, spell, its uses: param ids, -1 none; the area; then the status effects: see below); returns 0 when
+// there is no player (title screen, loading).
+jint JNICALL MenuStatus(JNIEnv* env, jclass, jintArray out) {
+    dsr::cheats::builtin::PlayerStatus st{};
+    if (!out || env->GetArrayLength(out) < 9 || !g_game_started || !dsr::cheats::builtin::GetStatus(&st)) return 0;
+    const jint v[16] = {st.hp,          st.max_hp,       st.sp,   st.max_sp,         st.souls,
+                        st.humanity,    st.estus,        st.estus_level, st.chr_type, st.left_weapon,
+                        st.right_weapon, st.item,        st.item_count,  st.spell,    st.spell_uses,
+                        dsr::area::current.load(std::memory_order_relaxed)};  // optional background ID
+    const jint len = env->GetArrayLength(out);
+    env->SetIntArrayRegion(out, 0, std::min<jint>(16, len), v);
+    // Then (if there is room): the effect icons (count, 19 ids) and the ailment bars (count, 4 x icon, mode, 1/1000).
+    jint more[1 + dsr::cheats::builtin::kMaxEffects + 1 + 3 * dsr::cheats::builtin::kMaxGauges] = {};
+    int k = 0;
+    more[k++] = st.effect_count;
+    for (int i = 0; i < dsr::cheats::builtin::kMaxEffects; i++) more[k++] = i < st.effect_count ? st.effects[i] : -1;
+    more[k++] = st.gauge_count;
+    for (int i = 0; i < dsr::cheats::builtin::kMaxGauges; i++) {
+        const bool on = i < st.gauge_count;
+        more[k++] = on ? st.gauges[i].icon : -1;
+        more[k++] = on ? st.gauges[i].mode : 0;
+        more[k++] = on ? st.gauges[i].permille : 0;
+    }
+    if (len > 16) env->SetIntArrayRegion(out, 16, std::min<jint>(k, len - 16), more);
+    return 1;
+}
+
+// Second screen: hide the game's HUD (0 shown, 1 gauges and souls, 2 all; runtime/hud_hide.h).
+void JNICALL MenuSetHudLevel(JNIEnv*, jclass, jint level) { dsr::hud::SetLevel(level); }
+
+int32_t HandlePadKey(android_app* app, int32_t device, int32_t src, int32_t code, int32_t action);
+int32_t HandlePadStick(android_app* app, int32_t device, const std::function<float(int32_t)>& axis_of);
+
+// Second screen: a controller key / stick event that reached the page because Android moved the focus to its screen
+// (a tap there); handled as if the game's window had it. Returns 1 if used.
+jint JNICALL MenuInjectKey(JNIEnv*, jclass, jint device, jint source, jint code, jint action) {
+    if (!g_game_started) return 0;
+    return HandlePadKey(nullptr, device, source, code, action);
+}
+// `axes`: MotionEvent axis values by axis id (0..47).
+jint JNICALL MenuInjectMotion(JNIEnv* env, jclass, jint device, jint source, jfloatArray axes) {
+    if (!g_game_started || !axes || env->GetArrayLength(axes) < 48) return 0;
+    float v[48];
+    env->GetFloatArrayRegion(axes, 0, 48, v);
+    (void)source;
+    return HandlePadStick(nullptr, device, [&v](int32_t a) { return a >= 0 && a < 48 ? v[a] : 0.f; });
+}
+
+// Second screen: what the game shows (0 other, 1 loading screen, 2 playing, 3 active title; runtime/hud_hide.h).
+jint JNICALL MenuPhase(JNIEnv*, jclass) { return g_game_started ? dsr::hud::CurrentPhase() : 0; }
 // 1: the GPU samples BC textures itself, 0: it does not (converted on the CPU), -1: not known yet.
 jint JNICALL MenuGpuHasBc(JNIEnv*, jclass) { return jint(dsr::GpuHasBc()); }
 jstring JNICALL MenuBuildId(JNIEnv* env, jclass) { return env->NewStringUTF(DSR_BUILD_ID); }
@@ -1677,11 +1852,17 @@ void StartSettingsMenu(android_app* app, const std::string& base, const dsr::Run
         {const_cast<char*>("nativeApply"), const_cast<char*>("(Ljava/lang/String;Ljava/lang/String;)Z"),
          reinterpret_cast<void*>(&MenuApply)},
         {const_cast<char*>("nativeMenuOpen"), const_cast<char*>("(Z)V"), reinterpret_cast<void*>(&MenuOpen)},
+        {const_cast<char*>("nativeScreenOff"), const_cast<char*>("(Z)V"), reinterpret_cast<void*>(&ScreenOff)},
         {const_cast<char*>("nativeFrames"), const_cast<char*>("()J"), reinterpret_cast<void*>(&MenuFrames)},
         {const_cast<char*>("nativeFrameGraph"), const_cast<char*>("(I[F)I"), reinterpret_cast<void*>(&MenuFrameGraph)},
         {const_cast<char*>("nativeGpuHasBc"), const_cast<char*>("()I"), reinterpret_cast<void*>(&MenuGpuHasBc)},
         {const_cast<char*>("nativeBuildId"), const_cast<char*>("()Ljava/lang/String;"), reinterpret_cast<void*>(&MenuBuildId)},
         {const_cast<char*>("nativeFrameAspect"), const_cast<char*>("()F"), reinterpret_cast<void*>(&MenuFrameAspect)},
+        {const_cast<char*>("nativeStatus"), const_cast<char*>("([I)I"), reinterpret_cast<void*>(&MenuStatus)},
+        {const_cast<char*>("nativeSetHudLevel"), const_cast<char*>("(I)V"), reinterpret_cast<void*>(&MenuSetHudLevel)},
+        {const_cast<char*>("nativePhase"), const_cast<char*>("()I"), reinterpret_cast<void*>(&MenuPhase)},
+        {const_cast<char*>("nativeInjectKey"), const_cast<char*>("(IIII)I"), reinterpret_cast<void*>(&MenuInjectKey)},
+        {const_cast<char*>("nativeInjectMotion"), const_cast<char*>("(II[F)I"), reinterpret_cast<void*>(&MenuInjectMotion)},
         {const_cast<char*>("nativeCheats"), const_cast<char*>("()[B"), reinterpret_cast<void*>(&CheatList)},
         {const_cast<char*>("nativeCheatSet"), const_cast<char*>("(IZ)Z"), reinterpret_cast<void*>(&CheatSet)},
         {const_cast<char*>("nativeCheatAdd"), const_cast<char*>("([B)[B"), reinterpret_cast<void*>(&CheatAdd)},
@@ -1838,9 +2019,19 @@ void StartGame(android_app* app) {
     StartState& st = g_start;
     dsr::RuntimeConfig& cfg = st.cfg;
     if (!st.prepared) {
+        // The app folder (issue #164): chosen by the player on the first start of this version, and moved there by
+        // the Java side before it is given here.
+        const std::string chosen = AppDirFromJava(app);
+        if (chosen.empty()) {
+            static bool logged = false;
+            if (!logged) LOGI(kTag, "waiting for the app folder to be chosen (or its files to be moved)");
+            logged = true;
+            g_start_retry = true;
+            return;
+        }
         st.prepared = true;
         st.old_dir = app->activity->externalDataPath ? app->activity->externalDataPath : "";
-        st.base = kSharedDir;
+        st.base = chosen;
         if (access == 1) MakeDirs(st.base);
         // Access granted but the folder not writable yet (shared storage still starting up right after the device
         // booted): retried for a few seconds before falling back to the private folder (which has no settings or
@@ -1850,7 +2041,7 @@ void StartGame(android_app* app) {
             const auto now = std::chrono::steady_clock::now();
             if (first_try.time_since_epoch().count() == 0) {
                 first_try = now;
-                LOGW(kTag, "%s not writable yet (%s): retrying", kSharedDir, strerror(errno));
+                LOGW(kTag, "%s not writable yet (%s): retrying", st.base.c_str(), strerror(errno));
             }
             if (now - first_try < std::chrono::seconds(8)) {
                 st.prepared = false;
@@ -1858,13 +2049,16 @@ void StartGame(android_app* app) {
                 return;
             }
         }
-        if (access != 1 || !CanWriteIn(st.base)) {
-            LOGW(kTag, "no access to %s (%s): using the app's private folder %s instead", kSharedDir,
-                 access == 1 ? strerror(errno) : "storage access refused", st.old_dir.c_str());
+        if (st.base != st.old_dir && (access != 1 || !CanWriteIn(st.base))) {
+            const std::string wanted = st.base;
             st.base = st.old_dir.empty() ? "/sdcard" : st.old_dir;
+            OpenPendingLog(app, st.base);
+            LOGW(kTag, "no access to %s (%s): using the app's private folder %s instead", wanted.c_str(),
+                 access == 1 ? strerror(errno) : "storage access refused", st.base.c_str());
         } else {
+            OpenPendingLog(app, st.base);
             LOGI(kTag, "app folder: %s", st.base.c_str());
-            MigrateFromAppFolder(st.old_dir, st.base);
+            if (st.base == kDownloadsDir) MigrateFromAppFolder(st.old_dir, st.base);
         }
         cfg.game_dir = st.base + "/game";
         cfg.save_dir = st.base + "/save";
@@ -1968,6 +2162,10 @@ void StartGame(android_app* app) {
         return;
     }
     if (g_game_started.exchange(true)) return;
+    {
+        std::lock_guard<std::mutex> lk(g_hold_mutex);
+        dsr::platform::SetPaused(g_holds.background || g_holds.menu || g_holds.screen_off);
+    }
     cfg.game_dir = game;
     LOGI(kTag, "game dir: %s", cfg.game_dir.c_str());
     StartTouchControls(app);
@@ -2245,31 +2443,31 @@ void TrackEdgeSwipe(android_app* app, AInputEvent* ev) {
         g_edge.pointer = -1;
 }
 
-int32_t OnInput(android_app* app, AInputEvent* ev) {
+// Controller input, from the game's window (OnInput) or forwarded by the second screen's page when Android gave it
+// the focus (Companion.java -> nativeInjectKey / nativeInjectMotion, on the UI thread): one lock, one code path.
+// `app` is null for forwarded events (the touch controls are then not hidden for the controller: that needs the
+// game's thread).
+std::mutex g_input_mutex;
+
+int32_t HandlePadKey(android_app* app, int32_t device, int32_t src, int32_t code, int32_t action) {
     using namespace dsr::input;
-    const int32_t type = AInputEvent_getType(ev);
-    if (type == AINPUT_EVENT_TYPE_MOTION && (AInputEvent_getSource(ev) & AINPUT_SOURCE_TOUCHSCREEN) == AINPUT_SOURCE_TOUCHSCREEN) {
-        if (g_menu_cls) TrackEdgeSwipe(app, ev);
-        return 0;
-    }
+    std::lock_guard<std::mutex> lk(g_input_mutex);
     // Back (button, or the system's back gesture, itself a swipe in from an edge on gesture navigation) opens the
     // settings menu once the game runs, instead of closing the app.
-    if (type == AINPUT_EVENT_TYPE_KEY && AKeyEvent_getKeyCode(ev) == AKEYCODE_BACK && g_menu_cls) {
-        if (AKeyEvent_getAction(ev) == AKEY_EVENT_ACTION_UP) {
+    if (code == AKEYCODE_BACK && g_menu_cls) {
+        if (action == AKEY_EVENT_ACTION_UP) {
             LOGI(kTag, "Back: opening the settings menu");
             g_menu_request = true;
         }
         return 1;
     }
-    if (type == AINPUT_EVENT_TYPE_KEY) {
-        const int32_t src = AInputEvent_getSource(ev);
-        if (g_touch_visible && KeyToButton(AKeyEvent_getKeyCode(ev)) &&
+    {
+        if (app && g_touch_visible && KeyToButton(code) &&
             ((src & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD || (src & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK ||
              (src & AINPUT_SOURCE_DPAD) == AINPUT_SOURCE_DPAD))
             HideTouchControlsForController(app);
-        const int32_t code = AKeyEvent_getKeyCode(ev);
         uint64_t b = KeyToButton(code);
-        if (const auto pad = PadFor(AInputEvent_getDeviceId(ev))) {
+        if (const auto pad = PadFor(device)) {
             // The player's remapping: a remapped source wins; a key whose default button was remapped elsewhere
             // no longer gives it.
             const auto it = pad->keys.find(code);
@@ -2277,24 +2475,30 @@ int32_t OnInput(android_app* app, AInputEvent* ev) {
             else if (b & pad->remapped) b = 0;
         }
         if (!b) return 0;
-        if (AKeyEvent_getAction(ev) == AKEY_EVENT_ACTION_DOWN)
+        if (action == AKEY_EVENT_ACTION_DOWN)
             g_pad.buttons |= b;
-        else if (AKeyEvent_getAction(ev) == AKEY_EVENT_ACTION_UP)
+        else if (action == AKEY_EVENT_ACTION_UP)
             g_pad.buttons &= ~b;
         SetPad(g_pad);
         g_pad_buttons = g_pad.buttons;
         CheckCaptureCombo("controller");
         return 1;
     }
-    if (type == AINPUT_EVENT_TYPE_MOTION && (AInputEvent_getSource(ev) & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK) {
-        if (g_touch_visible) {
+    return 0;
+}
+
+int32_t HandlePadStick(android_app* app, int32_t device, const std::function<float(int32_t)>& axis_of) {
+    using namespace dsr::input;
+    std::lock_guard<std::mutex> lk(g_input_mutex);
+    {
+        if (app && g_touch_visible) {
             float m = 0;
             for (int32_t axis : {AMOTION_EVENT_AXIS_X, AMOTION_EVENT_AXIS_Y, AMOTION_EVENT_AXIS_Z, AMOTION_EVENT_AXIS_RZ})
-                m = std::fmax(m, std::fabs(AMotionEvent_getAxisValue(ev, axis, 0)));
+                m = std::fmax(m, std::fabs(axis_of(axis)));
             if (m > 0.5f) HideTouchControlsForController(app);  // a real push, not stick noise
         }
-        const auto pad = PadFor(AInputEvent_getDeviceId(ev));
-        auto axis = [ev](int32_t a) { return AMotionEvent_getAxisValue(ev, a, 0); };
+        const auto pad = PadFor(device);
+        const auto& axis = axis_of;
         g_pad.lx = AxisToStick(axis(AMOTION_EVENT_AXIS_X));
         g_pad.ly = -AxisToStick(axis(AMOTION_EVENT_AXIS_Y));
         // The right stick: per controller (#148: RX / RY on pads Android lists as "Generic X-Box pad").
@@ -2324,6 +2528,21 @@ int32_t OnInput(android_app* app, AInputEvent* ev) {
         g_pad_buttons = g_pad.buttons;
         return 1;
     }
+    return 0;
+}
+
+int32_t OnInput(android_app* app, AInputEvent* ev) {
+    const int32_t type = AInputEvent_getType(ev);
+    if (type == AINPUT_EVENT_TYPE_MOTION && (AInputEvent_getSource(ev) & AINPUT_SOURCE_TOUCHSCREEN) == AINPUT_SOURCE_TOUCHSCREEN) {
+        if (g_menu_cls) TrackEdgeSwipe(app, ev);
+        return 0;
+    }
+    if (type == AINPUT_EVENT_TYPE_KEY)
+        return HandlePadKey(app, AInputEvent_getDeviceId(ev), AInputEvent_getSource(ev), AKeyEvent_getKeyCode(ev),
+                            AKeyEvent_getAction(ev));
+    if (type == AINPUT_EVENT_TYPE_MOTION && (AInputEvent_getSource(ev) & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK)
+        return HandlePadStick(app, AInputEvent_getDeviceId(ev),
+                              [ev](int32_t a) { return AMotionEvent_getAxisValue(ev, a, 0); });
     return 0;
 }
 
@@ -2358,15 +2577,26 @@ void OnCmd(android_app* app, int32_t cmd) {
             StartGame(app);
             break;
         case APP_CMD_RESUME:
-            dsr::platform::SetPaused(g_menu_open.load());  // still held while the settings menu shows
+            UpdatePause(PauseReason::Background, false);
             if (app->window) StartGame(app);  // back from the storage access screen
             break;
         case APP_CMD_GAINED_FOCUS:
             if (app->window) StartGame(app);  // back from the storage access screen
             break;
+        case APP_CMD_STOP:
+        case APP_CMD_DESTROY:
+            UpdatePause(PauseReason::Background, true);
+            break;
         case APP_CMD_PAUSE:
             // Home, app switcher, screen off: the game is held (no frames, sound or busy threads) until RESUME.
-            if (g_game_started) dsr::platform::SetPaused(true);
+            UpdatePause(PauseReason::Background, true);
+            {
+                // Their releases go elsewhere: buttons and sticks held now are let go, not stuck after a wake.
+                std::lock_guard<std::mutex> lk(g_input_mutex);
+                g_pad = {};
+                g_pad_buttons = 0;
+                dsr::input::SetPad(g_pad);
+            }
             break;
         case APP_CMD_TERM_WINDOW:
             LOGI(kTag, "window lost");
@@ -2377,6 +2607,20 @@ void OnCmd(android_app* app, int32_t cmd) {
     }
 }
 }  // namespace
+
+// Generated from black frames and silence, without any game files:
+// ffmpeg -f lavfi -i color=black:size=1920x1080:rate=30 -f lavfi -i anullsrc=r=48000:cl=stereo
+//   -t 0.6 -c:v libopenh264 -b:v 300k -pix_fmt yuv420p -c:a aac -b:a 64k -movflags +faststart movie_skip.mp4
+int dsr::platform::OpenMovieFallback(int64_t* offset, int64_t* length) {
+    AAsset* asset = g_assets ? AAssetManager_open(g_assets, "movie_skip.mp4", AASSET_MODE_RANDOM) : nullptr;
+    if (!asset) return -1;
+    off64_t start = 0, size = 0;
+    const int fd = AAsset_openFileDescriptor64(asset, &start, &size);
+    AAsset_close(asset);
+    *offset = start;
+    *length = size;
+    return fd;
+}
 
 void android_main(android_app* app) {
     dsr::SetLogLevel(dsr::LogLevel::Debug);
